@@ -171,6 +171,23 @@ bool cpu_avx1_ok() {
     return ok;
 }
 
+bool cpu_f16c_ok() {
+    static const bool ok = [] {
+        if (const char* v = std::getenv("STRATA_NO_F16C"); v != nullptr && v[0] == '1') return false;
+        if (cpu_isa_cap() < 1 || !cpu_avx1_ok()) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+        int x[4];
+        __cpuidex(x, 1, 0);
+        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+        __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
+#endif
+        return ((r[2] >> 29) & 1u) != 0;   // F16C
+    }();
+    return ok;
+}
+
 bool cpu_sse42_ok() {
     static const bool ok = [] {
         unsigned r[4] = {0, 0, 0, 0};

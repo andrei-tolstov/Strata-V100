@@ -69,6 +69,62 @@
 
 namespace strata::core {
 
+namespace {
+
+int current_cuda_pci_numa_node() {
+#if defined(__linux__)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    char bus_id[32] = {};
+    if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    return strata::kernels::cpu::gpu_numa_node_for_bus(bus_id);
+#else
+    return -1;
+#endif
+}
+
+void setup_arena_numa(const void* arena_ptr, uint64_t bytes, const char* tag,
+                      std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>& slot) {
+    slot.reset();
+#if defined(__linux__)
+    if (arena_ptr == nullptr || bytes == 0) return;
+    const auto topo = strata::kernels::cpu::host_numa_topology();
+    if (!topo.multi_node()) return;
+    const int gpu_node = current_cuda_pci_numa_node();
+    const auto policy = strata::kernels::cpu::parse_numa_policy();
+    const auto cpu_topo = strata::kernels::cpu::detect_cpu_topology(true);
+    const auto pool_plan = strata::kernels::cpu::plan_pool_workers(strata::kernels::cpu::pool_plan_input(cpu_topo));
+    const uint32_t workers = pool_plan.workers > 0 ? (uint32_t) pool_plan.workers : 0U;
+    const auto plan = strata::kernels::cpu::plan_host_numa(topo, gpu_node, bytes, workers, policy);
+    // mbind/mirroring only updates VM node placement and never mutates the caller's bytes.
+    slot = strata::kernels::cpu::place_expert_arena_numa(const_cast<void*>(arena_ptr), (size_t) bytes, plan, true);
+    if (slot) {
+        strata::kernels::cpu::ExpertPool::default_numa_placement().store(slot.get(), std::memory_order_release);
+        std::fprintf(stderr, "%s: NUMA mode %s (%zu nodes, primary node %d, gpu node %d, %zu mirrors)\n",
+                     tag, strata::kernels::cpu::numa_mode_name(plan.mode), topo.node_count(), plan.primary_node,
+                     gpu_node, slot->mirrors.size());
+    }
+#else
+    (void) arena_ptr; (void) bytes; (void) tag;
+#endif
+}
+
+void clear_arena_numa(std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>& slot) {
+    if (!slot) return;
+    const strata::kernels::cpu::NumaArenaPlacement* expect = slot.get();
+    strata::kernels::cpu::ExpertPool::default_numa_placement().compare_exchange_strong(
+        expect, nullptr, std::memory_order_acq_rel);
+    slot.reset();
+}
+
+}  // namespace
+
 namespace detail {
 
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
@@ -1152,6 +1208,7 @@ void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
+    clear_arena_numa(numa_placement_);
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
@@ -3690,6 +3747,7 @@ bool FileExpertSource::pin_cache_complement(
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
+    setup_arena_numa(host, bytes, "FileExpertSource", numa_placement_);
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
@@ -5594,6 +5652,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     load_read_s_ = st.read_seconds;
     load_copy_s_ = st.copy_seconds;
     record_inputs(path, gguf_, lay, from_gguf);
+    setup_arena_numa(base_, want, "ArenaExpertSource", numa_placement_);
     return true;
 }
 
@@ -5603,6 +5662,7 @@ void ArenaExpertSource::close() {
 #endif
     map_ = nullptr;
     map_bytes_ = 0;
+    clear_arena_numa(numa_placement_);
     inputs_.clear();
     if (arena_ != nullptr) {
         delete (PinnedArena*) arena_;

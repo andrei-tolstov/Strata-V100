@@ -12,6 +12,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "ggml_dual_isa.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -127,6 +128,10 @@ bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
     return on && type == (int) GGML_TYPE_Q8_K;
 }
+bool q8_0_avx1(int type) {
+    static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
+    return on && type == (int) GGML_TYPE_Q8_0;
+}
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
@@ -138,7 +143,24 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    if (q8_0_avx1(f.gu_act)) { q8_0_quant_avx1(x, dst, f.n_embd); return; }
+    ggml_dual_isa_from_float(f.gu_act)(x, dst, f.n_embd);
+}
+
+int native_quant_act_bf16_checked(const NativeFmt& f, const uint16_t* x, void* dst) {
+    if (!f.had_gu && !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr) {
+        if (f.gu_act == (int) GGML_TYPE_Q8_K) return q8k_quant_bf16_avx1_checked(x, dst, f.n_embd);
+        if (f.gu_act == (int) GGML_TYPE_Q8_0) return q8_0_quant_bf16_avx1_checked(x, dst, f.n_embd);
+    }
+    thread_local std::vector<float> fp32;
+    fp32.resize((size_t) f.n_embd);
+    for (int64_t i = 0; i < f.n_embd; ++i) {
+        if ((x[i] & 0x7F80u) == 0x7F80u) return 1;
+        const uint32_t bits = (uint32_t) x[i] << 16;
+        std::memcpy(&fp32[(size_t) i], &bits, sizeof(float));
+    }
+    native_quant_act(f, fp32.data(), dst);
+    return 0;
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -150,7 +172,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
-    traits(f.d_act)->from_float(h, dst, f.n_ff);
+    if (q8_0_avx1(f.d_act)) { q8_0_quant_avx1(h, dst, f.n_ff); return; }
+    ggml_dual_isa_from_float(f.d_act)(h, dst, f.n_ff);
 }
 
 int native_gu_mt_min(int gu_type) {
@@ -179,8 +202,11 @@ int native_gu_mt_min(int gu_type) {
     // STRATA_IQ_MT_MIN set keeps its rule (env == nullptr above).
     static const bool avx2_nt1 = env == nullptr && cpu_avx2_ok() && !cpu_avx512_ok() && !cpu_avxvnni_ok() &&
                                  std::getenv("STRATA_NO_IQ256") == nullptr;
+    static const bool avx1_nt1 = env == nullptr && !cpu_avx2_ok() && cpu_avx1_ok() &&
+                                 std::getenv("STRATA_NO_IQ128") == nullptr;
     if (iq3s_one && gu_type == 21) return 1;
     if (avx2_nt1 && (gu_type == 18 || gu_type == 21 || gu_type == 22)) return 1;
+    if (avx1_nt1 && iq128_supported(gu_type)) return 1;
     return mt_min;
 }
 
@@ -282,7 +308,39 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
+    static const bool swiglu128 = !cpu_avx2_ok() && cpu_avx1_ok();
+    if (swiglu128 && r1 - r0 >= 8 && nt <= 8) {
+        float gbuf[8][8], ubuf[8][8];
+        int r = r0;
+        for (; r + 8 <= r1; r += 8) {
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* gr = blob + (size_t) (r + k) * f.gu_row;
+                const uint8_t* ur = blob + f.up_off + (size_t) (r + k) * f.gu_row;
+                for (int t = 0; t < nt; ++t) {
+                    float g = 0.f, u = 0.f;
+                    dot(n, &g, 0, gr, 0, act[t], 0, 1);
+                    dot(n, &u, 0, ur, 0, act[t], 0, 1);
+                    gbuf[t][k] = g * sg;
+                    ubuf[t][k] = u * su;
+                }
+            }
+            for (int t = 0; t < nt; ++t) swiglu_avx1(gbuf[t], ubuf[t], ff[t] + r, 8);
+        }
+        for (; r < r1; ++r) {
+            const uint8_t* gr = blob + (size_t) r * f.gu_row;
+            const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            for (int t = 0; t < nt; ++t) {
+                float g = 0.f, u = 0.f;
+                dot(n, &g, 0, gr, 0, act[t], 0, 1);
+                dot(n, &u, 0, ur, 0, act[t], 0, 1);
+                g *= sg;
+                u *= su;
+                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        }
+        return;
+    }
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
@@ -338,7 +396,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+    const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.d_type);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {

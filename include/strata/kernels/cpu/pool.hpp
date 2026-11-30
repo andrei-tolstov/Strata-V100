@@ -29,6 +29,7 @@
 
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/numa.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
 
 #include <atomic>
@@ -94,6 +95,9 @@ struct CpuTopology {
     /// host's package comes first in `worker_cores`.
     std::vector<int> worker_package;
     int host_package = -1;
+    /// Linux NUMA node ID for each entry in `worker_cores` and `host_core` (-1 if unknown).
+    std::vector<int> worker_numa_node;
+    int host_numa_node = -1;
     int logical = 0;
     bool layout_known = true;
     double cpu_quota = 0;
@@ -210,6 +214,11 @@ public:
     /// starts from the submitter's allowed CPUs rather than inheriting a GPU driver's single-core pin.
     /// `valid` is false when the capture failed, which `restore_thread_affinity` treats as a no-op.
     const ThreadAffinity& submission_affinity() const { return submission_affinity_; }
+
+    /// Optional NUMA shard/mirror placement for host expert blobs (must outlive pool batches while set).
+    void set_numa_placement(const NumaArenaPlacement* placement) noexcept;
+    const NumaArenaPlacement* numa_placement() const noexcept { return numa_placement_; }
+    static std::atomic<const NumaArenaPlacement*>& default_numa_placement() noexcept;
 
     /// Publish `n` jobs, then block until every one has been claimed AND every worker has parked.
     /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
@@ -387,7 +396,17 @@ private:
     bool dep_on_ = false;
     std::unique_ptr<DepExpert[]> dep_;
     int dep_nb_ = 0, dep_k_gu_ = 0, dep_k_dn_ = 0;
-    void dep_task(int i);
+    void dep_task(int i, int worker_node);
+    int worker_numa_node_of(int id) const noexcept;
+    int claim_for_worker(uint32_t epoch, int id);
+    void prepare_numa_batch(int n_tasks);
+    const NumaArenaPlacement* active_numa_placement() const noexcept;
+    const NumaArenaPlacement* numa_placement_ = nullptr;
+    bool numa_sharded_active_ = false;
+    std::vector<int> worker_numa_nodes_;
+    std::unique_ptr<int[]> task_node_;
+    std::unique_ptr<std::atomic<uint8_t>[]> task_claimed_;
+    size_t task_cap_ = 0;
     ThreadAffinity submission_affinity_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;

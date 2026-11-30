@@ -76,8 +76,10 @@ struct Case {
 };
 
 const Case kCases[] = {
+    {16, 20, "iq2_xxs/iq4_nl"}, {17, 20, "iq2_xs/iq4_nl"},
     {18, 20, "iq3_xxs/iq4_nl"}, {21, 20, "iq3_s/iq4_nl"}, {22, 20, "iq2_s/iq4_nl"}, {23, 20, "iq4_xs/iq4_nl"},
     {18, 42, "iq3_xxs/q2_0"},   {21, 42, "iq3_s/q2_0"},   {22, 42, "iq2_s/q2_0"},   {23, 42, "iq4_xs/q2_0"},
+    {21, 8,  "iq3_s/q8_0"},     {17, 8,  "iq2_xs/q8_0"},
 };
 
 // one expert, nt tokens of quantized activations, and the reference rows
@@ -187,6 +189,29 @@ void run_checks() {
             }
         }
         std::printf("  %-16s checked (gu %d, down %d)\n", c.name, c.gu, c.dn);
+    }
+    // swiglu_avx1 parity including edge values (0, -100, +100, NaN) and tail length
+    {
+        const int n = 67;
+        std::vector<float> g(n), u(n), got(n), ref(n);
+        uint64_t s = 0xCAFEBABE1234ull;
+        for (int i = 0; i < n; ++i) {
+            g[i] = (float) ((mix(s) >> 40) * 0x1p-24 * 20.0 - 10.0);
+            u[i] = (float) ((mix(s) >> 40) * 0x1p-24 * 4.0 - 2.0);
+        }
+        g[0] = 0.f; g[1] = -100.f; g[2] = 100.f; g[3] = 0.001f;
+        cpu::swiglu_avx1(g.data(), u.data(), got.data(), n);
+        for (int i = 0; i < n; ++i) ref[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
+        check("swiglu_avx1", got, ref, false);
+        float gn[8] = {std::nanf(""), 0.f, -100.f, 100.f, -5.f, 5.f, -1.f, 1.f};
+        float un[8] = {1.f, 2.f, 3.f, 4.f, 1.f, 1.f, 1.f, 1.f};
+        float on[8] = {};
+        cpu::swiglu_avx1(gn, un, on, 8);
+        if (!std::isnan(on[0]) || on[1] != 0.f || std::fabs(on[2]) > 1e-30f || std::fabs(on[3] - 400.f) > 1e-3f) {
+            std::printf("  FAIL swiglu_avx1 edge cases\n");
+            ++failures;
+        }
+        std::printf("  %-16s checked (finite + edge/NaN)\n", "swiglu_avx1");
     }
 }
 

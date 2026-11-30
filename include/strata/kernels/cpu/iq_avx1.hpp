@@ -18,20 +18,31 @@
 
 namespace strata::kernels::cpu {
 
-/// gate/up formats with an AVX1 kernel: IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).
+/// gate/up formats with an AVX1 kernel: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).
 bool iq128_supported(int ggml_type) noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 /// Activations are ggml's quantized form for the format (Q8_K for every format here), as in native_gu_rows.
 void iq128_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1);
 
-/// down formats with an AVX1 kernel: IQ4_NL (20), Q2_0 (42, the fork's type).  Activations: Q8_0 for both.
+/// down formats with an AVX1 kernel: Q8_0 (8), IQ4_NL (20), Q2_0 (42).  Activations: Q8_0 for all three.
 bool iq128_down_supported(int ggml_type) noexcept;
 void iq128_down_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                      float* const* out, int r0, int r1);
 
+/// 8-wide AVX1 SwiGLU: out[i] = (g[i] / (1 + exp(-g[i]))) * u[i] without FMA.
+void swiglu_avx1(const float* g, const float* u, float* out, int n);
+
 /// ggml's quantize_row_q8_K (x86 runs the scalar reference), byte-identical, in SSE4.2/AVX1: the older CPUs'
 /// copy of q8k_quant_avx2 (no 256-bit integer ops, no FMA).  q8k_quant_parity checks the bytes.
 void q8k_quant_avx1(const float* x, void* y, int64_t n);
+
+/// AVX1 FP32 -> Q8_0 quantizer matching quantize_row_q8_0_ref (uses F16C when cpu_f16c_ok()).
+void q8_0_quant_avx1(const float* x, void* y, int64_t n);
+
+/// Direct BF16 -> Q8_0 / Q8_K quantizers with fused NaN/Inf & scale-range checks:
+/// returns 0 = ok, 1 = non-finite BF16 activation, 2 = non-finite or out-of-range block scale.
+int q8_0_quant_bf16_avx1_checked(const uint16_t* x, void* y, int64_t n);
+int q8k_quant_bf16_avx1_checked(const uint16_t* x, void* y, int64_t n);
 
 }  // namespace strata::kernels::cpu

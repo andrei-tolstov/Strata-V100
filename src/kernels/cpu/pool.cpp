@@ -3,6 +3,8 @@
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq_avx1.hpp"
+#include "strata/kernels/cpu/numa.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -148,6 +150,7 @@ static void detect_overflow_cores(CpuTopology& topo) {
 static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     topo.cpu_quota = container_cpu_quota();
     topo.worker_package.assign(topo.worker_cores.size(), -1);
+    topo.worker_numa_node.assign(topo.worker_cores.size(), -1);
 #if defined(_WIN32)
     (void) skip_first;
     topo.logical = (int) GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -179,6 +182,15 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     };
     if (topo.host_core >= 0) topo.host_package = pkg_of(topo.host_core);
     for (size_t i = 0; i < topo.worker_cores.size(); ++i) topo.worker_package[i] = pkg_of(topo.worker_cores[i]);
+    const NumaTopology numa = host_numa_topology();
+    if (topo.host_core >= 0) {
+        const int n = numa.node_for_cpu(topo.host_core);
+        topo.host_numa_node = n >= 0 ? n : topo.host_package;
+    }
+    for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
+        const int n = numa.node_for_cpu(topo.worker_cores[i]);
+        topo.worker_numa_node[i] = n >= 0 ? n : topo.worker_package[i];
+    }
     topo.layout_known = known;
     if (!known) return;
     if (skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
@@ -187,10 +199,15 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::stable_partition(order.begin(), order.end(),
                               [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
-        std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
+        std::vector<int> cores, pkgs, nodes;
+        for (size_t i : order) {
+            cores.push_back(topo.worker_cores[i]);
+            pkgs.push_back(topo.worker_package[i]);
+            nodes.push_back(topo.worker_numa_node[i]);
+        }
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
+        topo.worker_numa_node = std::move(nodes);
     }
 #endif
 }
@@ -690,6 +707,14 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             std::fprintf(stderr, "strata cpu pool: STRATA_POOL_DEP=1: one batch per native layer call, no phase barrier "
                                  "(bit-exact)\n");
     }
+    worker_numa_nodes_.resize((size_t) n_, -1);
+    const NumaTopology numa = host_numa_topology();
+    for (int i = 0; i < n_; ++i) {
+        const int cpu = worker_cpu(i);
+        int node = numa.node_for_cpu(cpu);
+        if (node < 0 && i >= 0 && i < (int) topo_.worker_numa_node.size()) node = topo_.worker_numa_node[(size_t) i];
+        worker_numa_nodes_[(size_t) i] = node;
+    }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         // `worker_cpu` hands out the physical cores first and only then the SMT siblings, so a pool no larger
@@ -708,6 +733,25 @@ int ExpertPool::worker_cpu(int i) const {
     if (i < (int) topo_.worker_cores.size()) return topo_.worker_cores[(size_t) i];
     const size_t o = (size_t) i - topo_.worker_cores.size();
     return o < topo_.overflow_cores.size() ? topo_.overflow_cores[o] : -1;
+}
+
+std::atomic<const NumaArenaPlacement*>& ExpertPool::default_numa_placement() noexcept {
+    static std::atomic<const NumaArenaPlacement*> g_default_numa{nullptr};
+    return g_default_numa;
+}
+
+void ExpertPool::set_numa_placement(const NumaArenaPlacement* placement) noexcept {
+    numa_placement_ = placement;
+}
+
+const NumaArenaPlacement* ExpertPool::active_numa_placement() const noexcept {
+    return numa_placement_ != nullptr ? numa_placement_ : default_numa_placement().load(std::memory_order_acquire);
+}
+
+int ExpertPool::worker_numa_node_of(int id) const noexcept {
+    if (id < 0) return topo_.host_numa_node;
+    if (id >= 0 && id < (int) worker_numa_nodes_.size()) return worker_numa_nodes_[(size_t) id];
+    return -1;
 }
 
 ExpertPool::~ExpertPool() {
@@ -805,6 +849,75 @@ void ExpertPool::worker(int id) {
     }
 }
 
+void ExpertPool::prepare_numa_batch(int n_tasks) {
+    numa_sharded_active_ = false;
+    const NumaArenaPlacement* const np = active_numa_placement();
+    if (np == nullptr || np->plan.mode != HostNumaMode::Sharded || n_tasks <= 0 || mode_ == 7) return;
+    if ((size_t) n_tasks > task_cap_) {
+        task_node_.reset(new int[(size_t) n_tasks]);
+        task_claimed_.reset(new std::atomic<uint8_t>[(size_t) n_tasks]);
+        task_cap_ = (size_t) n_tasks;
+    }
+    bool any_mapped = false;
+    auto map_blob = [&](const uint8_t* blob) -> int {
+        const int n = np->node_of_addr(blob);
+        if (n >= 0) any_mapped = true;
+        return n;
+    };
+    if (mode_ == 0) {
+        for (int i = 0; i < n_tasks; ++i) task_node_[i] = map_blob(jobs_[i].blob);
+    } else if (mode_ == 1) {
+        for (int i = 0; i < n_tasks; ++i) task_node_[i] = map_blob(jobs_[i / parts_a_].blob);
+    } else if (mode_ == 2) {
+        for (int i = 0; i < n_tasks; ++i) task_node_[i] = map_blob(jobs_[i / parts_b_].blob);
+    } else if (mode_ == 8) {
+        const int ngu = dep_nb_ * dep_k_gu_;
+        for (int i = 0; i < n_tasks; ++i) {
+            const int e = i < ngu ? i / dep_k_gu_ : (i - ngu) / dep_k_dn_;
+            task_node_[i] = map_blob(mjobs_[e].blob);
+        }
+    } else if (mode_ >= 3 && mode_ <= 6) {
+        const int per = mode_ == 5 ? (int) nfmt_->n_ff
+                      : mode_ == 6 ? (int) nfmt_->n_embd
+                      : mode_ == 3 ? FF
+                                   : H;
+        for (int i = 0; i < n_tasks; ++i) {
+            const int64_t g0 = mrows_ * (int64_t) i / mtasks_;
+            const int e = (int) (g0 / per);
+            task_node_[i] = map_blob(mjobs_[e].blob);
+        }
+    } else {
+        return;
+    }
+    if (!any_mapped) return;
+    for (int i = 0; i < n_tasks; ++i) task_claimed_[i].store(0, std::memory_order_relaxed);
+    numa_sharded_active_ = true;
+}
+
+int ExpertPool::claim_for_worker(uint32_t epoch, int id) {
+    if (!numa_sharded_active_) return claim(epoch);
+    const uint64_t h = head_.load(std::memory_order_acquire);
+    if ((uint32_t) (h >> 32) != epoch) return -1;
+    const int n = (int) ((uint32_t) (h >> 16) & 0xffffu);
+    const int wnode = worker_numa_node_of(id);
+    if (wnode >= 0) {
+        for (int i = 0; i < n; ++i) {
+            if (task_node_[i] != wnode) continue;
+            if (task_claimed_[i].load(std::memory_order_relaxed) != 0) continue;
+            uint8_t expect = 0;
+            if (task_claimed_[i].compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return i;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (task_claimed_[i].load(std::memory_order_relaxed) != 0) continue;
+        uint8_t expect = 0;
+        if (task_claimed_[i].compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return i;
+    }
+    return -1;
+}
+
 int ExpertPool::claim(uint32_t epoch) {
     uint64_t h = head_.load(std::memory_order_acquire);
     for (;;) {
@@ -821,6 +934,7 @@ uint32_t ExpertPool::begin_batch(int n) {
         std::fprintf(stderr, "strata: expert pool batch of %d jobs is out of range\n", n);
         std::abort();
     }
+    prepare_numa_batch(n);
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     done_.store(0, std::memory_order_relaxed);
@@ -875,24 +989,28 @@ void ExpertPool::wait_done(int n) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    (void) id;
+    const NumaArenaPlacement* const np = active_numa_placement();
+    const int wnode = worker_numa_node_of(id);
+    auto resolve = [np, wnode](const uint8_t* blob) noexcept -> const uint8_t* {
+        return np != nullptr ? np->resolve_blob(blob, wnode) : blob;
+    };
     for (;;) {
-        const int ci = claim(epoch);
+        const int ci = claim_for_worker(epoch, id);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
+            s2_expert_vnni_q(resolve(j.blob), *j.act, j.out, scratch);
         } else if (mode_ == 1) {
             const int e = (int) i / parts_a_, part = (int) i % parts_a_;
             const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
-            s2_expert_gu_rows(jobs_[e].blob, *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
+            s2_expert_gu_rows(resolve(jobs_[e].blob), *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
         } else if (mode_ == 2) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
-            s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+            s2_expert_down_rows(resolve(jobs_[e].blob), split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ == 7) {
             // plan v0.3: the prefill stage's activation rows, spread over the pool. Each row keeps the
             // kernel and the destination the submitting thread's serial loop used.
@@ -905,7 +1023,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     native_quant_act(*nfmt_, rows.x + t * rows.n_embd, rows.nact + t * kNativeActBytes);
             }
         } else if (mode_ == 8) {
-            dep_task(ci);   // STRATA_POOL_DEP: one native layer call, a down task waiting on its own expert
+            dep_task(ci, wnode);   // STRATA_POOL_DEP: one native layer call, a down task waiting on its own expert
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -916,6 +1034,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+                const uint8_t* const blob = resolve(mjobs_[e].blob);
                 if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -923,25 +1042,30 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     float* up[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
                     const int nbk = (int) (nfmt->n_embd / 64);
-                    q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-                    q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-                    for (int t = 0; t < mjobs_[e].nt; ++t)
-                        for (int r = r0; r < r1; ++r)
-                            sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                    q2_rows_any(blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+                    q2_rows_any(blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+                    if (!cpu_avx2_ok() && cpu_avx1_ok()) {
+                        for (int t = 0; t < mjobs_[e].nt; ++t)
+                            swiglu_avx1(gbuf[t] + r0, ubuf[t] + r0, sb.ff[t] + r0, r1 - r0);
+                    } else {
+                        for (int t = 0; t < mjobs_[e].nt; ++t)
+                            for (int r = r0; r < r1; ++r)
+                                sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                    }
                 } else if (mode_ == 5) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                    native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+                    native_gu_rows(*nfmt, blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                 } else if (q2_native_kernels(nfmt->d_type)) {
                     // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
                     const ActQ* a2[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-                    q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                    q2_rows_any(blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
                                 mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 } else {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-                    native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    native_down_rows(*nfmt, blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 }
                 r += r1 - r0;
             }
@@ -953,14 +1077,15 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int e = (int) (r / per), r0 = (int) (r % per);
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
                 SplitBufMulti& sb = split_multi_[(size_t) e];
+                const uint8_t* const blob = resolve(mjobs_[e].blob);
                 if (mode_ == 3) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                    s2_expert_gu_rows_multi(mjobs_[e].blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
+                    s2_expert_gu_rows_multi(blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
                 } else {
                     const ActQ* a2[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-                    s2_expert_down_rows_multi(mjobs_[e].blob, a2, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    s2_expert_down_rows_multi(blob, a2, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 }
                 r += r1 - r0;
             }
@@ -1012,8 +1137,12 @@ bool ExpertPool::dep_requested() {
 // STRATA_POOL_DEP: task i of a mode-8 batch - i < nb * k_gu are gate/up row ranges, then the down row ranges.
 // The same ranges, kernels and bytes as the two-phase batch, so the outputs are its bits; what changes is that a
 // down task waits on its own expert's gate/up tasks instead of on every task of the phase.
-void ExpertPool::dep_task(int i) {
+void ExpertPool::dep_task(int i, int worker_node) {
     const NativeFmt& f = *nfmt_;
+    const NumaArenaPlacement* const np = active_numa_placement();
+    auto resolve = [np, worker_node](const uint8_t* blob) noexcept -> const uint8_t* {
+        return np != nullptr ? np->resolve_blob(blob, worker_node) : blob;
+    };
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
@@ -1023,7 +1152,7 @@ void ExpertPool::dep_task(int i) {
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-        native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        native_gu_rows(*nfmt, resolve(mjobs_[e].blob), mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         // release: the rows above are visible to whoever sees the count reach zero
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);
         return;
@@ -1049,7 +1178,7 @@ void ExpertPool::dep_task(int i) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-    native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    native_down_rows(*nfmt, resolve(mjobs_[e].blob), hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
@@ -1152,8 +1281,13 @@ void ExpertPool::quant_act_rows(const NativeFmt& f, const ActRows& rows) {
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
+    const NumaArenaPlacement* const np = active_numa_placement();
+    const int host_node = worker_numa_node_of(-1);
+    auto resolve = [np, host_node](const uint8_t* blob) noexcept -> const uint8_t* {
+        return np != nullptr ? np->resolve_blob(blob, host_node) : blob;
+    };
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
+        for (int i = 0; i < n; ++i) s2_expert_vnni_q(resolve(jobs[i].blob), *jobs[i].act, jobs[i].out, scratch_[0]);
         return;
     }
     // Wait for every worker to be parked BEFORE touching the batch, so the publish below is the only thing
@@ -1185,12 +1319,12 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // device after `run()` returns, so the write must be published, not merely performed.
     if (host_works_) {
         for (;;) {
-            const int ci = claim(e);
+            const int ci = claim_for_worker(e, -1);
             if (ci < 0) break;
             hstate_.store(ci, std::memory_order_relaxed);
             hstate_ms_.store(now_ms(), std::memory_order_relaxed);
             const ExpertJob& j = jobs_[ci];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
+            s2_expert_vnni_q(resolve(j.blob), *j.act, j.out, host_scratch_);
             done_.fetch_add(1, std::memory_order_release);
         }
     }
