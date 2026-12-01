@@ -202,7 +202,15 @@ void run_checks() {
         g[0] = 0.f; g[1] = -100.f; g[2] = 100.f; g[3] = 0.001f;
         cpu::swiglu_avx1(g.data(), u.data(), got.data(), n);
         for (int i = 0; i < n; ++i) ref[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
-        check("swiglu_avx1", got, ref, false);
+        check("swiglu_avx1 (poly5, rel <= 1e-5)", got, ref, false);
+        // Scalar tail (n < 8) must be bit-identical to scalar reference, and multi-chunk split at 16 bit-exact.
+        std::vector<float> got_tail(5), ref_tail(5), got_split(n);
+        cpu::swiglu_avx1(g.data(), u.data(), got_tail.data(), 5);
+        for (int i = 0; i < 5; ++i) ref_tail[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
+        check("swiglu_avx1 scalar tail (n=5)", got_tail, ref_tail, true);
+        cpu::swiglu_avx1(g.data(), u.data(), got_split.data(), 16);
+        cpu::swiglu_avx1(g.data() + 16, u.data() + 16, got_split.data() + 16, n - 16);
+        check("swiglu_avx1 chunk split consistency", got_split, got, true);
         float gn[8] = {std::nanf(""), 0.f, -100.f, 100.f, -5.f, 5.f, -1.f, 1.f};
         float un[8] = {1.f, 2.f, 3.f, 4.f, 1.f, 1.f, 1.f, 1.f};
         float on[8] = {};
@@ -211,7 +219,7 @@ void run_checks() {
             std::printf("  FAIL swiglu_avx1 edge cases\n");
             ++failures;
         }
-        std::printf("  %-16s checked (finite + edge/NaN)\n", "swiglu_avx1");
+        std::printf("  %-16s checked (poly5 rel<=1e-5 + tail/chunk bit-identical + edge/NaN)\n", "swiglu_avx1");
     }
 }
 

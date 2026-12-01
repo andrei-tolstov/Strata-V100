@@ -161,8 +161,31 @@ bool build_nodemask(const std::vector<int>& nodes, std::vector<unsigned long>& m
     const size_t words = ((size_t) max_id + kWordBits) / kWordBits;
     mask.assign(std::max<size_t>(1, words), 0UL);
     for (int n : nodes) mask[(size_t) n / kWordBits] |= (1UL << ((size_t) n % kWordBits));
-    maxnode_out = (unsigned long) (mask.size() * kWordBits + 1);
+    maxnode_out = (unsigned long) (max_id + 1);
     return true;
+}
+
+uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) noexcept {
+    if (c == 0 || a == 0 || b == 0) return 0;
+    const uint64_t q = a / c, r = a % c;
+    if (r <= UINT64_MAX / b) return q * b + (r * b) / c;
+    const uint64_t a0 = (uint32_t) r, a1 = r >> 32;
+    const uint64_t b0 = (uint32_t) b, b1 = b >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (uint32_t) p01 + (uint32_t) p10;
+    const uint64_t lo = (p00 & 0xffffffffULL) | (mid << 32);
+    const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    uint64_t rem = hi % c, res = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+        const uint64_t msb = rem >> 63;
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        res <<= 1;
+        if (msb || rem >= c) {
+            rem -= c;
+            res |= 1ULL;
+        }
+    }
+    return q * b + res;
 }
 
 bool capture_thread_mempolicy(int& mode_out, std::vector<unsigned long>& mask_out) noexcept {
@@ -590,7 +613,7 @@ HostNumaPlan plan_host_numa(const NumaTopology& topo, int gpu_node, uint64_t pin
         if (i + 1 == ordered.size()) {
             len = (size_t) pinned_bytes - offset;
         } else {
-            const uint64_t raw = (uint64_t) ((__uint128_t) pinned_bytes * weights[i] / sum_w);
+            const uint64_t raw = mul_div_u64(pinned_bytes, weights[i], sum_w);
             len = (size_t) ((raw / page_size) * page_size);
             if (offset + len > (size_t) pinned_bytes) len = (size_t) pinned_bytes - offset;
         }
@@ -602,18 +625,28 @@ HostNumaPlan plan_host_numa(const NumaTopology& topo, int gpu_node, uint64_t pin
     return plan;
 }
 
-bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, bool move_pages) noexcept {
+static bool mbind_page_range(uintptr_t start, uintptr_t end, const std::vector<int>& nodes, bool move_pages) noexcept {
 #if defined(__linux__) && defined(__NR_mbind)
-    if (addr == nullptr || bytes == 0 || nodes.empty()) return false;
+    if (end <= start || nodes.empty()) return false;
     std::vector<unsigned long> mask;
     unsigned long maxnode = 0;
     if (!build_nodemask(nodes, mask, maxnode)) return false;
+    const unsigned flags = move_pages ? MPOL_MF_MOVE : 0U;
+    return syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, flags) == 0;
+#else
+    (void) start; (void) end; (void) nodes; (void) move_pages;
+    return false;
+#endif
+}
+
+bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, bool move_pages) noexcept {
+#if defined(__linux__) && defined(__NR_mbind)
+    if (addr == nullptr || bytes == 0 || nodes.empty()) return false;
     const long ps = sysconf(_SC_PAGESIZE);
     const uintptr_t p_sz = ps > 0 ? (uintptr_t) ps : 4096ULL;
     const uintptr_t start = (uintptr_t) addr & ~(p_sz - 1ULL);
     const uintptr_t end = ((uintptr_t) addr + bytes + p_sz - 1ULL) & ~(p_sz - 1ULL);
-    const unsigned flags = move_pages ? MPOL_MF_MOVE : 0U;
-    return syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, flags) == 0;
+    return mbind_page_range(start, end, nodes, move_pages);
 #else
     (void) addr; (void) bytes; (void) nodes; (void) move_pages;
     return false;
@@ -621,14 +654,34 @@ bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, 
 }
 
 bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShard>& shards) noexcept {
+#if defined(__linux__) && defined(__NR_mbind)
     if (base == nullptr || bytes == 0 || shards.empty()) return false;
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uintptr_t p_sz = ps > 0 ? (uintptr_t) ps : 4096ULL;
+    const uintptr_t map_end_down = ((uintptr_t) base + bytes) & ~(p_sz - 1ULL);
     bool all_ok = true;
-    for (const auto& s : shards) {
+    for (size_t i = 0; i < shards.size(); ++i) {
+        const auto& s = shards[i];
         if (s.bytes == 0 || s.numa_node < 0 || s.offset >= bytes) continue;
         const size_t len = std::min(s.bytes, bytes - s.offset);
-        if (!bind_memory_nodes((uint8_t*) base + s.offset, len, {s.numa_node}, true)) all_ok = false;
+        const uintptr_t s_addr = (uintptr_t) base + s.offset;
+        const uintptr_t start = s_addr & ~(p_sz - 1ULL);
+        const uintptr_t raw_end = (s_addr + len + p_sz - 1ULL) & ~(p_sz - 1ULL);
+        const uintptr_t bound_end = map_end_down >= start + p_sz ? map_end_down : raw_end;
+        uintptr_t limit_end = bound_end;
+        if (i + 1 < shards.size()) {
+            const uintptr_t next_down = (s_addr + len) & ~(p_sz - 1ULL);
+            if (next_down > start) limit_end = std::min(limit_end, next_down);
+        }
+        const uintptr_t end = std::min(raw_end, limit_end);
+        if (end <= start) continue;
+        if (!mbind_page_range(start, end, {s.numa_node}, true)) all_ok = false;
     }
     return all_ok;
+#else
+    (void) base; (void) bytes; (void) shards;
+    return false;
+#endif
 }
 
 int query_page_numa_node(const void* addr) noexcept {
@@ -706,6 +759,11 @@ std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t b
         p->mbind_ok = bind_pinned_shards(base, bytes, plan.pinned_shards);
     }
 
+    if (!p->mbind_ok) {
+        p->plan.mode = HostNumaMode::Isolate;
+        return p;
+    }
+
 #ifdef __linux__
     if (plan.mode == HostNumaMode::Mirror && create_mirrors && plan.node_plans.size() > 1) {
         for (const auto& np : plan.node_plans) {
@@ -720,9 +778,11 @@ std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t b
             (void) mprotect(m, bytes, PROT_READ);
             p->mirrors.push_back(NumaArenaPlacement::MirrorSlice{np.node_id, (uint8_t*) m, bytes});
         }
+        if (p->mirrors.empty()) p->plan.mode = HostNumaMode::Isolate;
     }
 #else
     (void) create_mirrors;
+    if (p->plan.mode == HostNumaMode::Mirror) p->plan.mode = HostNumaMode::Isolate;
 #endif
     return p;
 }

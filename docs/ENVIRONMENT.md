@@ -558,13 +558,17 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_NO_IQ512` | off | drop an AVX-512 CPU to the AVX-2 tier |
 | `STRATA_NO_NVFP4_256` | off | fall back to ggml-cpu for NVFP4 on AVX-2 |
 | `STRATA_NO_NVFP4_512` | off | fall back to ggml-cpu for NVFP4 on AVX-512 |
-| `STRATA_NO_Q8K_AVX1` | off | keep ggml's scalar reference on an AVX-1 CPU |
+| `STRATA_NO_Q8K_AVX1` | off | keep ggml's scalar reference (also disables AVX1 `Q8_0` quantizer `q8_0_quant_avx1`, see `q8k_quant_parity`) |
 | `STRATA_NO_Q8K_AVX2` | off | keep ggml's Q8_K reference |
+| `STRATA_NO_F16C` | off | disable hardware F16C (`cpu_f16c_ok()`): `iq_avx1`, `q2_avx1` and `ggml_dual_isa` fall back to soft-FP16 (`iq_avx1_parity`, `ggml_dual_isa_test_nof16c`, `q8k_quant_parity`) |
+| `STRATA_NO_SWIGLU128` | off | disable vectorized AVX1 polynomial `exp(-x)` SwiGLU (`swiglu_avx1`, max ~3 ULP vs `std::exp`) in `native_gu_rows` and `ExpertPool`, keeping scalar `std::exp` (`iq_avx1_parity`) |
+| `STRATA_NUMA_POLICY` | `auto` | Linux dual-socket NUMA placement (`auto`, `isolate`, `sharded`, `mirror`, `numa_plan_test`): `mirror` allocates one read-only DRAM arena copy per remote socket (`N`x host RAM); `sharded` splits across sockets by free RAM with local claim affinity in `ExpertPool` |
+| `STRATA_DUAL_ISA_GGML` | `on` (build opt) | CMake option (`x86_64`, non-MSVC): compiles AVX1+F16C and AVX2+FMA+F16C copies of the 24 x86 `ggml-cpu` dots + 3 quantizers with CPUID dispatch (`ggml_dual_isa_test`). Under `STRATA_PORTABLE=ON`, base `ggml-cpu` stays at AVX1/SSE4.2 so portable binaries run on pre-Haswell CPUs without `SIGILL` (non-quantized base vec ops stay at AVX1/SSE4.2) |
 | `STRATA_NO_TQ_KERNELS` | off | do not use the CPU trellis kernels |
 | `STRATA_IQ256_GATHER` | engine default | gather form of the IQ256 kernel |
 | `STRATA_IQ3S_MT1` | off | multi-token IQ3_S rounding on AVX-2 CPUs |
 | `STRATA_IQ_GATHER` | off | gather-based IQ lookups on AVX-512 |
-| `STRATA_IQ_MT_MIN` | engine default | fewest tokens for the multi-token IQ path |
+| `STRATA_IQ_MT_MIN` | engine default | fewest tokens for the multi-token IQ path (`1` by default for both gate/up and down on pre-AVX2 AVX1 CPUs unless `STRATA_NO_IQ128=1`; explicit value applies to both gate/up and down, `iq_avx1_parity`, `iq_avx2_parity`) |
 | `STRATA_IQ_PREFETCH` | engine default | software prefetch distance of the IQ kernels |
 | `STRATA_KQ256` | off | the KQ256 kernel form |
 | `STRATA_NVFP4_PREFETCH` | 0 (off) | prefetch distance in bytes for the NVFP4 AVX-2 rows |

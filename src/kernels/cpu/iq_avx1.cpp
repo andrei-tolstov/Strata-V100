@@ -224,13 +224,6 @@ inline __m128i madd_add(__m128i acc, __m128i g, __m128i sgn, __m128i yv, __m128i
     return _mm_add_epi32(acc, _mm_madd_epi16(_mm_maddubs_epi16(g, _mm_sign_epi8(yv, sgn)), sc));
 }
 
-inline __m256 bf16x8_to_fp32(__m128i v) {
-    const __m128i z = _mm_setzero_si128();
-    const __m128 lo = _mm_castsi128_ps(_mm_unpacklo_epi16(z, v));
-    const __m128 hi = _mm_castsi128_ps(_mm_unpackhi_epi16(z, v));
-    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
-}
-
 inline __m256i round_away_zero_epi32(__m256 q, __m256 signBit, __m256 half, __m256 one) {
     const __m256 abs_q = _mm256_andnot_ps(signBit, q);
     const __m256 abs_t = _mm256_round_ps(abs_q, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
@@ -334,98 +327,6 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
 void q8_0_quant_avx1(const float* x, void* vy, int64_t k) {
     if (cpu_f16c_ok()) f16c::q8_0_quant_impl(x, vy, k);
     else plain::q8_0_quant_impl(x, vy, k);
-}
-
-int q8_0_quant_bf16_avx1_checked(const uint16_t* x, void* vy, int64_t k) {
-    if (k <= 0 || (k % QK8_0) != 0) return 1;
-    if (cpu_f16c_ok()) return f16c::q8_0_quant_bf16_checked_impl(x, vy, k);
-    return plain::q8_0_quant_bf16_checked_impl(x, vy, k);
-}
-
-int q8k_quant_bf16_avx1_checked(const uint16_t* x, void* vy, int64_t k) {
-    if (k <= 0 || (k % QK_K) != 0) return 1;
-    block_q8_K* y = (block_q8_K*) vy;
-    const int64_t nb = k / QK_K;
-    const __m128i inf_mask = _mm_set1_epi16(0x7F80);
-    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    const __m128 magic = _mm_set1_ps(12582912.f);
-    const __m128i mant = _mm_set1_epi32(0x007fffff), off = _mm_set1_epi32(0x00400000);
-    const __m128i c127 = _mm_set1_epi32(127);
-    for (int64_t i = 0; i < nb; ++i, x += QK_K) {
-        __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
-        __m256 m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
-        __m128i any_bad = _mm_setzero_si128();
-        for (int j = 0; j < QK_K; j += 32) {
-            const __m128i r0 = _mm_loadu_si128((const __m128i*) (x + j + 0));
-            const __m128i r1 = _mm_loadu_si128((const __m128i*) (x + j + 8));
-            const __m128i r2 = _mm_loadu_si128((const __m128i*) (x + j + 16));
-            const __m128i r3 = _mm_loadu_si128((const __m128i*) (x + j + 24));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r0, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r1, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r2, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r3, inf_mask), inf_mask));
-            m0 = _mm256_max_ps(m0, _mm256_and_ps(bf16x8_to_fp32(r0), absm));
-            m1 = _mm256_max_ps(m1, _mm256_and_ps(bf16x8_to_fp32(r1), absm));
-            m2 = _mm256_max_ps(m2, _mm256_and_ps(bf16x8_to_fp32(r2), absm));
-            m3 = _mm256_max_ps(m3, _mm256_and_ps(bf16x8_to_fp32(r3), absm));
-        }
-        if (!_mm_testz_si128(any_bad, any_bad)) return 1;
-        const __m256 ma = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
-        __m128 h = _mm_max_ps(_mm256_castps256_ps128(ma), _mm256_extractf128_ps(ma, 1));
-        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
-        h = _mm_max_ss(h, _mm_movehdup_ps(h));
-        const float amax = _mm_cvtss_f32(h);
-        if (!amax) {
-            y[i].d = 0.f;
-            std::memset(y[i].qs, 0, QK_K);
-            continue;
-        }
-        const float d_chk = amax / 127.0f;
-        if (!std::isfinite(127.0f / amax) || d_chk == 0.0f || !std::isfinite(1.0f / d_chk)) return 2;
-
-        float mx = 0.f;
-        const __m256 va = _mm256_set1_ps(amax);
-        for (int j = 0; j < QK_K; j += 8) {
-            const __m256 v = bf16x8_to_fp32(_mm_loadu_si128((const __m128i*) (x + j)));
-            const int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(v, absm), va, _CMP_EQ_OQ));
-            if (msk) {
-                int b = 0;
-                while (!((msk >> b) & 1)) ++b;
-                const uint32_t bits = (uint32_t) x[j + b] << 16;
-                std::memcpy(&mx, &bits, 4);
-                break;
-            }
-        }
-        const float iscale = -127.f / mx;
-        const __m128 vis = _mm_set1_ps(iscale);
-        for (int j = 0; j < QK_K; j += 16) {
-            __m128i v[4];
-            for (int q = 0; q < 2; ++q) {
-                const __m256 x8 = bf16x8_to_fp32(_mm_loadu_si128((const __m128i*) (x + j + 8 * q)));
-                const __m128 f_lo = _mm256_castps256_ps128(x8);
-                const __m128 f_hi = _mm256_extractf128_ps(x8, 1);
-                const __m128 halves[2] = {f_lo, f_hi};
-                for (int h = 0; h < 2; ++h) {
-                    __m128 p = _mm_mul_ps(vis, halves[h]);
-#if defined(__GNUC__) && !defined(__clang__)
-                    __asm__("" : "+x"(p));
-#endif
-                    const __m128 t = _mm_add_ps(p, magic);
-                    __m128i vi = _mm_min_epi32(
-                        _mm_sub_epi32(_mm_and_si128(_mm_castps_si128(t), mant), off), c127);
-                    v[2 * q + h] = _mm_srai_epi32(_mm_slli_epi32(vi, 24), 24);
-                }
-            }
-            __m128i s = _mm_add_epi32(_mm_add_epi32(v[0], v[1]), _mm_add_epi32(v[2], v[3]));
-            s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-            s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-            y[i].bsums[j / 16] = (int16_t) _mm_cvtsi128_si32(s);
-            _mm_storeu_si128((__m128i*) (y[i].qs + j),
-                             _mm_packs_epi16(_mm_packs_epi32(v[0], v[1]), _mm_packs_epi32(v[2], v[3])));
-        }
-        y[i].d = 1.f / iscale;
-    }
-    return 0;
 }
 
 // ggml's quantize_row_q8_K_ref in SSE4.2/AVX1: byte-identical to quantize_row_q8_K_ref.

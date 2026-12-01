@@ -402,7 +402,7 @@ private:
     void prepare_numa_batch(int n_tasks);
     const NumaArenaPlacement* active_numa_placement() const noexcept;
     const NumaArenaPlacement* numa_placement_ = nullptr;
-    bool numa_sharded_active_ = false;
+    std::atomic<bool> numa_sharded_active_{false};
     std::vector<int> worker_numa_nodes_;
     std::unique_ptr<int[]> task_node_;
     std::unique_ptr<std::atomic<uint8_t>[]> task_claimed_;

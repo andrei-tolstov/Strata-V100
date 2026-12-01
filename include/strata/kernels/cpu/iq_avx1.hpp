@@ -40,9 +40,4 @@ void q8k_quant_avx1(const float* x, void* y, int64_t n);
 /// AVX1 FP32 -> Q8_0 quantizer matching quantize_row_q8_0_ref (uses F16C when cpu_f16c_ok()).
 void q8_0_quant_avx1(const float* x, void* y, int64_t n);
 
-/// Direct BF16 -> Q8_0 / Q8_K quantizers with fused NaN/Inf & scale-range checks:
-/// returns 0 = ok, 1 = non-finite BF16 activation, 2 = non-finite or out-of-range block scale.
-int q8_0_quant_bf16_avx1_checked(const uint16_t* x, void* y, int64_t n);
-int q8k_quant_bf16_avx1_checked(const uint16_t* x, void* y, int64_t n);
-
 }  // namespace strata::kernels::cpu

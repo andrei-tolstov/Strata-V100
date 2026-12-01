@@ -49,9 +49,6 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
-/// x (n_embd BF16 values) -> quantized gate/up activation with fused NaN/Inf & scale-range checks.
-/// Returns 0 = ok, 1 = non-finite BF16 activation, 2 = non-finite or out-of-range block scale.
-int native_quant_act_bf16_checked(const NativeFmt& f, const uint16_t* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 

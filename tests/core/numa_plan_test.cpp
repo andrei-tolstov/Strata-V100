@@ -134,6 +134,31 @@ static void test_synthetic_2p_planning() {
     CHECK(p_force_iso.mode == cpu::HostNumaMode::Isolate);
 
     std::filesystem::remove_all(tmp, ec);
+
+    // Exercise 64-bit mul_div_u64 bit-loop (>64-bit intermediate product) on large memory topology.
+    cpu::NumaTopology big_topo;
+    big_topo.nodes.push_back(cpu::NumaNodeInfo{0, 1024ULL * kGiB, 900ULL * kGiB, {0}, {0}});
+    big_topo.nodes.push_back(cpu::NumaNodeInfo{1, 1024ULL * kGiB, 600ULL * kGiB, {1}, {1}});
+    const cpu::HostNumaPlan p_big = cpu::plan_host_numa(big_topo, 0, 500ULL * kGiB, 2, cpu::NumaPolicy::Sharded, 4096);
+    CHECK(p_big.mode == cpu::HostNumaMode::Sharded);
+    CHECK(p_big.pinned_shards.size() == 2);
+    CHECK(p_big.pinned_shards[0].bytes + p_big.pinned_shards[1].bytes == 500ULL * kGiB);
+    CHECK(p_big.pinned_shards[0].bytes > p_big.pinned_shards[1].bytes);
+
+    // Failed mbind degrades Sharded/Mirror placement honestly to Isolate with 0 mirrors.
+    std::vector<uint8_t> dummy_buf(8192, 0);
+    cpu::HostNumaPlan invalid_plan;
+    invalid_plan.mode = cpu::HostNumaMode::Sharded;
+    invalid_plan.primary_node = 999;
+    invalid_plan.pinned_shards = {
+        cpu::HostNumaShard{0, 4096, 999},
+        cpu::HostNumaShard{4096, 4096, 998},
+    };
+    auto placed = cpu::place_expert_arena_numa(dummy_buf.data(), dummy_buf.size(), invalid_plan, true);
+    CHECK(placed != nullptr);
+    CHECK(!placed->mbind_ok);
+    CHECK(placed->plan.mode == cpu::HostNumaMode::Isolate);
+    CHECK(placed->mirrors.empty());
 }
 
 static void test_pool_numa_parity() {

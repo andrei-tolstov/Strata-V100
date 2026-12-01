@@ -147,22 +147,6 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     ggml_dual_isa_from_float(f.gu_act)(x, dst, f.n_embd);
 }
 
-int native_quant_act_bf16_checked(const NativeFmt& f, const uint16_t* x, void* dst) {
-    if (!f.had_gu && !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr) {
-        if (f.gu_act == (int) GGML_TYPE_Q8_K) return q8k_quant_bf16_avx1_checked(x, dst, f.n_embd);
-        if (f.gu_act == (int) GGML_TYPE_Q8_0) return q8_0_quant_bf16_avx1_checked(x, dst, f.n_embd);
-    }
-    thread_local std::vector<float> fp32;
-    fp32.resize((size_t) f.n_embd);
-    for (int64_t i = 0; i < f.n_embd; ++i) {
-        if ((x[i] & 0x7F80u) == 0x7F80u) return 1;
-        const uint32_t bits = (uint32_t) x[i] << 16;
-        std::memcpy(&fp32[(size_t) i], &bits, sizeof(float));
-    }
-    native_quant_act(f, fp32.data(), dst);
-    return 0;
-}
-
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (f.had_d) {
         thread_local std::vector<float> tmp;
@@ -202,6 +186,12 @@ int native_gu_mt_min(int gu_type) {
     // STRATA_IQ_MT_MIN set keeps its rule (env == nullptr above).
     static const bool avx2_nt1 = env == nullptr && cpu_avx2_ok() && !cpu_avx512_ok() && !cpu_avxvnni_ok() &&
                                  std::getenv("STRATA_NO_IQ256") == nullptr;
+    // On pre-AVX2 CPUs (AVX1 + F16C, Xeon E5-2696 v2), 2-row unrolled NT=1 iq128 kernels beat ggml's fallback
+    // even at nt=1 while preserving #152 bit-exactness across token counts (iq_avx1_parity --bench --mb 64 --nt 1,2,4):
+    //   iq2_xxs/iq4_nl 0.57 vs 0.65 ms (1.1x), iq2_xs/iq4_nl 0.65 vs 0.76 ms (1.2x),
+    //   iq3_xxs/iq4_nl 0.67 vs 0.82 ms (1.2x), iq3_s/iq4_nl 0.86 vs 1.03 ms (1.2x),
+    //   iq2_s/iq4_nl 0.69 vs 0.83 ms (1.2x), iq4_xs/iq4_nl 0.54 vs 0.54 ms (1.0x, beats at nt=2: 0.83 vs 1.00 ms).
+    // Respect STRATA_IQ_MT_MIN when explicitly set (env != nullptr).
     static const bool avx1_nt1 = env == nullptr && !cpu_avx2_ok() && cpu_avx1_ok() &&
                                  std::getenv("STRATA_NO_IQ128") == nullptr;
     if (iq3s_one && gu_type == 21) return 1;
@@ -309,7 +299,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
-    static const bool swiglu128 = !cpu_avx2_ok() && cpu_avx1_ok();
+    static const bool swiglu128 =
+        !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_SWIGLU128") == nullptr;
     if (swiglu128 && r1 - r0 >= 8 && nt <= 8) {
         float gbuf[8][8], ubuf[8][8];
         int r = r0;
@@ -360,7 +351,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
-    static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
+    static const char* env = std::getenv("STRATA_IQ_MT_MIN");
+    static const int mt_min = env ? std::atoi(env) : 2;
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
@@ -377,9 +369,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
+    // the older-CPU tier: Q8_0, IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots are scalar/SSE on AVX1).
+    // Respect STRATA_IQ_MT_MIN when set; otherwise default to nt >= 1 (symmetric with native_gu_mt_min).
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
-    if (avx1 && iq128_down_supported(f.d_type)) {
+    static const int avx1_dn_mt_min = env ? mt_min : 1;
+    if (avx1 && nt >= avx1_dn_mt_min && iq128_down_supported(f.d_type)) {
         iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

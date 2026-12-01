@@ -126,62 +126,8 @@ int main(int argc, char** argv) {
         std::mt19937 rng(77);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> xf(512);
-        std::vector<uint16_t> xbf(512);
-        for (int i = 0; i < 512; ++i) {
-            xf[(size_t) i] = nd(rng);
-            uint32_t b = 0;
-            std::memcpy(&b, &xf[(size_t) i], 4);
-            xbf[(size_t) i] = (uint16_t) (b >> 16);   // exact BF16 truncation
-            uint32_t rb = (uint32_t) xbf[(size_t) i] << 16;
-            std::memcpy(&xf[(size_t) i], &rb, 4);
-        }
+        for (int i = 0; i < 512; ++i) xf[(size_t) i] = nd(rng);
         failures += !same("q8_0_quant_avx1", 512, 0, quantize_row_q8_0_ref, cpu::q8_0_quant_avx1, xf, q8_bytes);
-
-        std::vector<uint8_t> y_ref_q8(q8_bytes, 0), y_bf_q8(q8_bytes, 0);
-        quantize_row_q8_0_ref(xf.data(), y_ref_q8.data(), 512);
-        const int rc8 = cpu::q8_0_quant_bf16_avx1_checked(xbf.data(), y_bf_q8.data(), 512);
-        if (rc8 != 0 || std::memcmp(y_ref_q8.data(), y_bf_q8.data(), q8_bytes) != 0) {
-            std::printf("  q8_0_quant_bf16_avx1_checked MISMATCH (rc=%d)\n", rc8);
-            ++failures;
-        }
-
-        const size_t qk_bytes = ggml_row_size(GGML_TYPE_Q8_K, 512);
-        std::vector<uint8_t> y_ref_qk(qk_bytes, 0xAB), y_bf_qk(qk_bytes, 0xAB);
-        ref(xf.data(), y_ref_qk.data(), 512);
-        const int rck = cpu::q8k_quant_bf16_avx1_checked(xbf.data(), y_bf_qk.data(), 512);
-        if (rck != 0 || std::memcmp(y_ref_qk.data(), y_bf_qk.data(), qk_bytes) != 0) {
-            std::printf("  q8k_quant_bf16_avx1_checked MISMATCH (rc=%d)\n", rck);
-            ++failures;
-        }
-
-        // Non-finite BF16 rejection (Inf/NaN -> 1, scale overflow -> 2)
-        auto xbad = xbf;
-        xbad[17] = 0x7FC0u;   // BF16 NaN
-        if (cpu::q8_0_quant_bf16_avx1_checked(xbad.data(), y_bf_q8.data(), 512) != 1 ||
-            cpu::q8k_quant_bf16_avx1_checked(xbad.data(), y_bf_qk.data(), 512) != 1) {
-            std::printf("  BF16 checked NaN rejection FAILED\n");
-            ++failures;
-        }
-        xbad = xbf;
-        xbad[0] = 0x7F7Fu;    // max finite BF16 (~3.39e38 -> d > 65504 for Q8_0)
-        if (cpu::q8_0_quant_bf16_avx1_checked(xbad.data(), y_bf_q8.data(), 512) != 2) {
-            std::printf("  BF16 checked Q8_0 scale overflow rejection FAILED\n");
-            ++failures;
-        }
-        cpu::NativeFmt f_q8;
-        if (cpu::native_fmt(21, 8, 2560, 512, f_q8, err)) {
-            std::vector<uint16_t> act_bf(2560, 0x3F80u);
-            std::vector<uint8_t> dst(cpu::kNativeActBytes, 0);
-            if (cpu::native_quant_act_bf16_checked(f_q8, act_bf.data(), dst.data()) != 0) {
-                std::printf("  native_quant_act_bf16_checked valid FAILED\n");
-                ++failures;
-            }
-            act_bf[100] = 0x7F80u;
-            if (cpu::native_quant_act_bf16_checked(f_q8, act_bf.data(), dst.data()) != 1) {
-                std::printf("  native_quant_act_bf16_checked Inf FAILED\n");
-                ++failures;
-            }
-        }
     }
     std::printf("q8k_quant_parity: %d rows x 4 sizes, AVX-2 copy %s, AVX1 copy %s: %s\n", checked / 4,
                 avx2 ? "checked" : "skipped (no AVX2, or STRATA_FORCE_ISA)",

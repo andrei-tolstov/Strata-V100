@@ -9,6 +9,7 @@
 #define quantize_row_q8_K          STRATA_GGML_RENAME(quantize_row_q8_K)
 
 #define ggml_vec_dot_q1_0_q8_0     STRATA_GGML_RENAME(ggml_vec_dot_q1_0_q8_0)
+// Present in patched ggml (e.g. Strata fork); harmless macro if absent in upstream 3cf03257 arch/x86/quants.c.
 #define ggml_vec_dot_q2_0_q8_0     STRATA_GGML_RENAME(ggml_vec_dot_q2_0_q8_0)
 #define ggml_vec_dot_q4_0_q8_0     STRATA_GGML_RENAME(ggml_vec_dot_q4_0_q8_0)
 #define ggml_vec_dot_q4_1_q8_1     STRATA_GGML_RENAME(ggml_vec_dot_q4_1_q8_1)

@@ -850,7 +850,7 @@ void ExpertPool::worker(int id) {
 }
 
 void ExpertPool::prepare_numa_batch(int n_tasks) {
-    numa_sharded_active_ = false;
+    numa_sharded_active_.store(false, std::memory_order_release);
     const NumaArenaPlacement* const np = active_numa_placement();
     if (np == nullptr || np->plan.mode != HostNumaMode::Sharded || n_tasks <= 0 || mode_ == 7) return;
     if ((size_t) n_tasks > task_cap_) {
@@ -891,11 +891,11 @@ void ExpertPool::prepare_numa_batch(int n_tasks) {
     }
     if (!any_mapped) return;
     for (int i = 0; i < n_tasks; ++i) task_claimed_[i].store(0, std::memory_order_relaxed);
-    numa_sharded_active_ = true;
+    numa_sharded_active_.store(true, std::memory_order_release);
 }
 
 int ExpertPool::claim_for_worker(uint32_t epoch, int id) {
-    if (!numa_sharded_active_) return claim(epoch);
+    if (!numa_sharded_active_.load(std::memory_order_acquire)) return claim(epoch);
     const uint64_t h = head_.load(std::memory_order_acquire);
     if ((uint32_t) (h >> 32) != epoch) return -1;
     const int n = (int) ((uint32_t) (h >> 16) & 0xffffu);
@@ -1044,7 +1044,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     const int nbk = (int) (nfmt->n_embd / 64);
                     q2_rows_any(blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
                     q2_rows_any(blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-                    if (!cpu_avx2_ok() && cpu_avx1_ok()) {
+                    static const bool swiglu128 =
+                        !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_SWIGLU128") == nullptr;
+                    if (swiglu128) {
                         for (int t = 0; t < mjobs_[e].nt; ++t)
                             swiglu_avx1(gbuf[t] + r0, ubuf[t] + r0, sb.ff[t] + r0, r1 - r0);
                     } else {

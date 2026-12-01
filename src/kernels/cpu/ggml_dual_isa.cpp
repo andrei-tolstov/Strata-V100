@@ -21,7 +21,9 @@ STRATA_DECL_GGML_Q(quantize_row_q8_1);
 STRATA_DECL_GGML_Q(quantize_row_q8_K);
 
 STRATA_DECL_GGML_DOT(ggml_vec_dot_q1_0_q8_0);
+#if defined(STRATA_DUAL_ISA_HAS_Q2_0) && STRATA_DUAL_ISA_HAS_Q2_0
 STRATA_DECL_GGML_DOT(ggml_vec_dot_q2_0_q8_0);
+#endif
 STRATA_DECL_GGML_DOT(ggml_vec_dot_q4_0_q8_0);
 STRATA_DECL_GGML_DOT(ggml_vec_dot_q4_1_q8_1);
 STRATA_DECL_GGML_DOT(ggml_vec_dot_mxfp4_q8_0);
@@ -106,7 +108,9 @@ ggml_vec_dot_t ggml_dual_isa_vec_dot(int type) noexcept {
             case GGML_TYPE_MXFP4:   return a2 ? ggml_vec_dot_mxfp4_q8_0_strata_avx2   : ggml_vec_dot_mxfp4_q8_0_strata_avx1;
             case GGML_TYPE_NVFP4:   return a2 ? ggml_vec_dot_nvfp4_q8_0_strata_avx2   : ggml_vec_dot_nvfp4_q8_0_strata_avx1;
             case GGML_TYPE_Q1_0:    return a2 ? ggml_vec_dot_q1_0_q8_0_strata_avx2    : ggml_vec_dot_q1_0_q8_0_strata_avx1;
+#if defined(STRATA_DUAL_ISA_HAS_Q2_0) && STRATA_DUAL_ISA_HAS_Q2_0
             case GGML_TYPE_Q2_0:    return a2 ? ggml_vec_dot_q2_0_q8_0_strata_avx2    : ggml_vec_dot_q2_0_q8_0_strata_avx1;
+#endif
             default: break;
         }
     }
