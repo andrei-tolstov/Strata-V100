@@ -221,6 +221,11 @@ bool cpu_portable_avx1_build() noexcept {
 #endif
 }
 
+bool env_disabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
 namespace {
 void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 #if defined(_MSC_VER)

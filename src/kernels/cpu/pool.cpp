@@ -889,10 +889,12 @@ void ExpertPool::prepare_numa_batch(int n_tasks) {
     } else {
         return;
     }
-    if (!any_mapped) return;
-    for (int i = 0; i < n_tasks; ++i) task_claimed_[i].store(0, std::memory_order_relaxed);
+    // Cursors reset first: a batch that maps nothing must not leave a worker starting the next batch at
+    // yesterday's position, where it would go straight to stealing and the linear tail scan.
     for (int k = 0; k < kMaxNumaCursors; ++k) node_cursor_[k].store(0, std::memory_order_relaxed);
     steal_cursor_.store(0, std::memory_order_relaxed);
+    if (!any_mapped) return;
+    for (int i = 0; i < n_tasks; ++i) task_claimed_[i].store(0, std::memory_order_relaxed);
     numa_sharded_active_.store(true, std::memory_order_release);
 }
 
@@ -1064,8 +1066,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     q2_rows_any(blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
                     q2_rows_any(blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
                     static const bool avx1_only = !cpu_avx2_ok() && cpu_avx1_ok();
-                    const char* no_sw = std::getenv("STRATA_NO_SWIGLU128");
-                    const bool swiglu128 = avx1_only && !(no_sw != nullptr && no_sw[0] != '\0' && std::atoi(no_sw) != 0);
+                    const bool swiglu128 = avx1_only && !env_disabled("STRATA_NO_SWIGLU128");
                     if (swiglu128) {
                         for (int t = 0; t < mjobs_[e].nt; ++t)
                             swiglu_avx1(gbuf[t] + r0, ubuf[t] + r0, sb.ff[t] + r0, r1 - r0);

@@ -99,8 +99,7 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    const char* no_sw = std::getenv("STRATA_NO_SWIGLU128");
-    const bool use_swiglu128 = !(no_sw != nullptr && no_sw[0] != '\0' && std::atoi(no_sw) != 0);
+    const bool use_swiglu128 = !env_disabled("STRATA_NO_SWIGLU128");
     auto apply_swiglu = [&](const float* g, const float* u, float* out, int len) {
         if (use_swiglu128) {
             swiglu_avx1(g, u, out, len);

@@ -64,6 +64,9 @@ int cpu_isa_cap();
 const char* isa_floor_build();
 /// Whether this binary is a portable dual-ISA ggml build compiled with AVX1/SSE4.2 floor for non-AVX2 hosts.
 bool cpu_portable_avx1_build() noexcept;
+/// Whether a `STRATA_NO_*` off-switch is set: any value but an empty one or `0` disables the feature (`1`, `yes`,
+/// `true` all disable).  An absent variable - and `STRATA_NO_X=` - keep the feature on, as docs/ENVIRONMENT.md says.
+bool env_disabled(const char* name) noexcept;
 /// STRATA_IQ256_GATHER, the AVX-2 i-quant kernels' gathered grid decode (iq_avx2.cpp): -1 unset (auto, see
 /// cpu_gather_fast_here), 0 the scalar decode on every core, 1 the gathered one on every core.
 int iq256_gather_setting();

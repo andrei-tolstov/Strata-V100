@@ -3580,7 +3580,9 @@ int main(int argc, char** argv) {
                      strata::kernels::cpu::cpu_name().c_str());
         return 2;
     }
-    if (portable_avx1 && isa_floor[0] == '\0') {
+    // STRATA_PORTABLE and STRATA_ISA_FLOOR exclude each other (CMakeLists.txt): a portable build here always
+    // carries the AVX1 floor, so there is no isa_floor case left to check.
+    if (portable_avx1) {
         if (!strata::kernels::cpu::cpu_avx1_ok()) {
             std::fprintf(stderr, "strata generate: this portable build requires AVX (Sandy Bridge / Ivy Bridge or newer), "
                                  "which this CPU (%s) does not have; compile with STRATA_ISA_FLOOR=none\n",

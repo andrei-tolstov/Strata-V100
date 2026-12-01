@@ -252,7 +252,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
-    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_KQ128") == nullptr;
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_KQ128");
     if (kq128 && kq128_gu_supported(f.gu_type) && ((int) f.n_embd & 255) == 0) {
         kq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -305,15 +305,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
-    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_NVFP4_128") == nullptr;
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_NVFP4_128");
     if (f.gu_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
         nvfp4_128_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
     const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
     static const bool avx1_only = !cpu_avx2_ok() && cpu_avx1_ok();
-    const char* no_sw = std::getenv("STRATA_NO_SWIGLU128");
-    const bool swiglu128 = avx1_only && !(no_sw != nullptr && no_sw[0] != '\0' && std::atoi(no_sw) != 0);
+    const bool swiglu128 = avx1_only && !env_disabled("STRATA_NO_SWIGLU128");
     if (swiglu128 && r1 - r0 >= 8 && nt <= 8) {
         float gbuf[8][8], ubuf[8][8];
         int r = r0;
@@ -378,7 +377,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_KQ128") == nullptr;
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_KQ128");
     if (kq128 && kq128_down_supported(f.d_type) && ((int) f.n_ff & 31) == 0) {
         kq128_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
@@ -408,7 +407,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_NVFP4_128") == nullptr;
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_NVFP4_128");
     if (f.d_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
         nvfp4_128_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;

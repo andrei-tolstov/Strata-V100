@@ -99,8 +99,7 @@ namespace {
 #if defined(__x86_64__) || defined(_M_X64)
 bool hadamard_avx1_enabled() noexcept {
     static const bool enabled = [] {
-        const char* e = std::getenv("STRATA_NO_HADAMARD_AVX1");
-        return cpu_avx1_ok() && (!e || e[0] != '1');
+        return cpu_avx1_ok() && !env_disabled("STRATA_NO_HADAMARD_AVX1");
     }();
     return enabled;
 }

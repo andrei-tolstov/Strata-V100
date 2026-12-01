@@ -30,7 +30,7 @@ endif()
 # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
 # instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
 # the MSVC runtime linked in, so no Visual C++ redistributable is needed.
-option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
+option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, or the AVX1/SSE4.2 floor with STRATA_DUAL_ISA_GGML; static MSVC runtime" OFF)
 # EXPERIMENTAL, opt-in: an engine for CPUs without AVX2 (#394, #595, #623), compiled on that PC.  ggml-cpu, which then
 # computes every CPU expert row, is built for this floor instead of AVX2 or the build host: "avx" (Sandy/Ivy Bridge:
 # AVX, no FMA/F16C/AVX2) or "none" (SSE4.2 + POPCNT: Nehalem/Westmere).  Strata's own AVX2/AVX-512 kernels stay in the
@@ -1723,6 +1723,13 @@ if(STRATA_NATIVE_EXPERTS)
           target_compile_options(strata_warnings INTERFACE $<$<COMPILE_LANGUAGE:C,CXX>:${_opt}>)
         endforeach()
         target_compile_definitions(strata_warnings INTERFACE STRATA_PORTABLE_AVX1_FLOOR=1)
+        # strata_kernels_cpu is created above this directory-scope block (add_compile_options snapshots the flags a
+        # target had when it was created) and does not link strata_warnings, so the floor has to be applied to it
+        # explicitly: expert.cpp, pool.cpp, numa.cpp, hadamard.cpp and expert_layout.cpp must not be compiled for
+        # this build host's ISA, and expert_layout.cpp is where cpu_portable_avx1_build() reads the define.  The
+        # per-file COMPILE_OPTIONS of the AVX2 / AVX-512 / AVX1 kernels come after these and win.
+        target_compile_options(strata_kernels_cpu PRIVATE -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c)
+        target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_PORTABLE_AVX1_FLOOR=1)
       endif()
     else()
       foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)

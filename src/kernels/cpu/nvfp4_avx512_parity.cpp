@@ -280,6 +280,13 @@ int bandwidth(int threads, int nt, bool use_ggml, const Kern& k) {
 }
 
 int expert_e2e(const char* path, int layer, int e) {
+    // The kernel picked below is the widest one this CPU has; k128 is AVX1, so a SSE4.2-only host must skip
+    // rather than execute AVX1 and take SIGILL.
+    if (!strata::kernels::cpu::cpu_avx512_ok() && !strata::kernels::cpu::cpu_avx2_ok() &&
+        !strata::kernels::cpu::cpu_avx1_ok()) {
+        std::printf("--expert: no AVX1/AVX2/AVX-512 kernel on this CPU, skipped\n");
+        return 0;
+    }
     constexpr size_t STRIDE = 2764816, LAYER = 512 * STRIDE;
     std::vector<uint8_t> b(BLOB);
     std::ifstream f(path, std::ios::binary);

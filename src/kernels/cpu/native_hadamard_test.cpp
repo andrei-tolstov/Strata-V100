@@ -307,7 +307,8 @@ int fwht_check() {
     bool ok = worst < 1e-5;
     std::printf("FWHT vs dense normalized Sylvester matrix: max abs diff %.2e  %s\n", worst, ok ? "ok" : "FAILED");
 
-    for (int blk : {2, 4, 8, 16, 64, 128, 256}) {
+    // 32 included: it is the only block where len = 8 is both the first register-level step and the last one.
+    for (int blk : {2, 4, 8, 16, 32, 64, 128, 256}) {
         const int n = blk < 64 ? 512 : 4096;
         std::vector<float> a(n), b_avx(n), b_ref(n), sg(n);
         for (auto& v : a) v = nd(rng);
