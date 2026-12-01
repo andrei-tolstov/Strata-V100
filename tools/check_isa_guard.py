@@ -49,11 +49,13 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
 # illegal instruction before main, with nothing in the log).  The initialisers must not exist: constexpr tables, or
 # function-local statics read behind the CPU check.
-INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp",
+INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "nvfp4_avx1.cpp", "tq_avx1.cpp",
+                                    "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp",
                                     "ggml_quants_avx1.c", "ggml_quants_avx2.c")
 # Objects compiled with `-mno-avx2 -mno-fma`: no FMA or AVX2-only VEX instructions (256-bit integer `vp*` on
 # `ymm`, `vperm*` cross-lane shuffles, gathers, masked moves, variable shifts) may leak into them.
-AVX1_CLEAN_OBJECTS = ("ggml_quants_avx1.c", "iq_avx1.cpp", "q2_avx1.cpp")
+AVX1_CLEAN_OBJECTS = ("ggml_quants_avx1.c", "iq_avx1.cpp", "q2_avx1.cpp", "kq_avx1.cpp",
+                      "nvfp4_avx1.cpp", "tq_avx1.cpp")
 AVX2_ONLY_MNEMONIC = re.compile(
     r"^(vfmadd|vfmsub|vfnmadd|vfnmsub|vfmaddsub|vfmsubadd|vpermd|vpermq|vpermps|vpermpd|vpgather|vpmaskmov|vpsllv|vpsrlv|vpsrav)"
 )

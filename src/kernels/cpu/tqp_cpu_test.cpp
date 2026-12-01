@@ -191,6 +191,30 @@ void check_type(int type, bool reference) {
                     ok ? "bitwise equal" : "DIFFERENT");
         if (!ok) fail("ISA differs from scalar", type);
     }
+    if (tq_isa_ok(TqIsa::avx1)) {
+        std::vector<float> avx1_full;
+        c.run(TqIsa::avx1, NT, c.ap, avx1_full);
+        bool bit_ok = true;
+        double worst_rel = 0.0;
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            num += std::fabs((double) avx1_full[i] - (double) ref[i]);
+            den += std::fabs((double) ref[i]);
+        }
+        worst_rel = num / (den + 1e-30);
+        for (int nt = 1; nt <= NT; ++nt) {
+            for (int t0 = 0; t0 + nt <= NT; t0 += nt) {
+                c.run(TqIsa::avx1, nt, c.ap + t0, got);
+                bit_ok = bit_ok && same_bits(got.data(), avx1_full.data() + (size_t) t0 * c.rows, (size_t) nt * c.rows);
+            }
+        }
+        std::printf("type %d avx1   groups 1..%d bitwise-self: %s, rel vs scalar %.2e\n", type, NT,
+                    bit_ok ? "ok" : "DIFFERENT", worst_rel);
+        if (!bit_ok) fail("avx1 differs across token widths (#152)", type);
+        if (!(worst_rel <= 2e-5)) fail("avx1 rel vs scalar > 2e-5", type);
+    } else {
+        std::printf("type %d avx1   not on this CPU: skipped\n", type);
+    }
     // the fused gate/up rows: gate rows at the blob, up rows after them
     {
         std::vector<uint8_t> blob = c.w;
@@ -211,6 +235,17 @@ void check_type(int type, bool reference) {
         }
         std::printf("type %d gate/up rows, every ISA vs scalar: %s\n", type, ok ? "bitwise equal" : "DIFFERENT");
         if (!ok) fail("gate/up rows differ", type);
+        if (tq_isa_ok(TqIsa::avx1)) {
+            tq_gu_rows(TqIsa::avx1, type, blob.data(), c.rb, up_off, c.n, c.ap, NT, p1, 0, c.rows);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ff0.size(); ++i) {
+                num += std::fabs((double) ff1[i] - (double) ff0[i]);
+                den += std::fabs((double) ff0[i]);
+            }
+            const double rel = num / (den + 1e-30);
+            std::printf("type %d gate/up avx1 vs scalar rel: %.2e\n", type, rel);
+            if (!(rel <= 2e-5)) fail("gate/up avx1 rel vs scalar > 2e-5", type);
+        }
     }
 }
 

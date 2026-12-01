@@ -1717,6 +1717,13 @@ if(STRATA_NATIVE_EXPERTS)
                  GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
         set(${_f} OFF CACHE BOOL "" FORCE)
       endforeach()
+      if(NOT MSVC)
+        foreach(_opt -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c)
+          add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${_opt}>)
+          target_compile_options(strata_warnings INTERFACE $<$<COMPILE_LANGUAGE:C,CXX>:${_opt}>)
+        endforeach()
+        target_compile_definitions(strata_warnings INTERFACE STRATA_PORTABLE_AVX1_FLOOR=1)
+      endif()
     else()
       foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
         set(${_f} ON CACHE BOOL "" FORCE)
@@ -1754,7 +1761,9 @@ if(STRATA_NATIVE_EXPERTS)
                                            src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
-                                           src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
+                                           src/kernels/cpu/nvfp4_avx1.cpp
+                                           src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx1.cpp
+                                           src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
                                            src/kernels/cpu/ggml_dual_isa.cpp)
   if(_strata_dual_isa_active)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/ggml_quants_avx1.c src/kernels/cpu/ggml_quants_avx2.c)
@@ -1776,6 +1785,8 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+    set_source_files_properties(src/kernels/cpu/tq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
@@ -1791,11 +1802,16 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+    # the trellis kernels: AVX1 (128-bit int, no FMA/F16C), AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI
+    set_source_files_properties(src/kernels/cpu/tq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): SSE4.2 + AVX with
     # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
     # runs on a Sandy Bridge Xeon

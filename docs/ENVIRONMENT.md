@@ -556,11 +556,14 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_NO_IQ256` | off | drop the IQ256 kernel on AVX-2 CPUs |
 | `STRATA_NO_IQ4NL` | off | fall back to ggml's single-token IQ4_NL dot |
 | `STRATA_NO_IQ512` | off | drop an AVX-512 CPU to the AVX-2 tier |
+| `STRATA_NO_NVFP4_128` | off | fall back to ggml-cpu for NVFP4 on AVX-1 (`nvfp4_avx512_parity`) |
 | `STRATA_NO_NVFP4_256` | off | fall back to ggml-cpu for NVFP4 on AVX-2 |
 | `STRATA_NO_NVFP4_512` | off | fall back to ggml-cpu for NVFP4 on AVX-512 |
+| `STRATA_NO_KQ128` | off | disable multi-token AVX1 K-quant kernels (`Q4_K`/`Q6_K` gate/up, `Q5_1`/`Q8_0` down, `kq_avx1.cpp`) |
 | `STRATA_NO_Q8K_AVX1` | off | keep ggml's scalar reference (also disables AVX1 `Q8_0` quantizer `q8_0_quant_avx1`, see `q8k_quant_parity`) |
 | `STRATA_NO_Q8K_AVX2` | off | keep ggml's Q8_K reference |
-| `STRATA_NO_F16C` | off | disable hardware F16C (`cpu_f16c_ok()`): `iq_avx1`, `q2_avx1` and `ggml_dual_isa` fall back to soft-FP16 (`iq_avx1_parity`, `ggml_dual_isa_test_nof16c`, `q8k_quant_parity`) |
+| `STRATA_NO_F16C` | off | disable hardware F16C (`cpu_f16c_ok()`): `iq_avx1`, `q2_avx1`, `kq_avx1`, `nvfp4_avx1` and `ggml_dual_isa` fall back to soft-FP16 (`iq_avx1_parity`, `nvfp4_avx512_parity`, `ggml_dual_isa_test_nof16c`, `q8k_quant_parity`) |
+| `STRATA_NO_HADAMARD_AVX1` | off | disable AVX1-vectorized FWHT rotation (`hadamard_rotate`), falling back to scalar (`native_hadamard_test`) |
 | `STRATA_NO_SWIGLU128` | off | disable vectorized AVX1 polynomial `exp(-x)` SwiGLU (`swiglu_avx1`, max ~3 ULP vs `std::exp`) in `native_gu_rows` and `ExpertPool`, keeping scalar `std::exp` (`iq_avx1_parity`) |
 | `STRATA_NUMA_POLICY` | `auto` | Linux dual-socket NUMA placement (`auto`, `isolate`, `sharded`, `mirror`, `numa_plan_test`): `mirror` allocates one read-only DRAM arena copy per remote socket (`N`x host RAM); `sharded` splits across sockets by free RAM with local claim affinity in `ExpertPool` |
 | `STRATA_DUAL_ISA_GGML` | `on` (build opt) | CMake option (`x86_64`, non-MSVC): compiles AVX1+F16C and AVX2+FMA+F16C copies of the 24 x86 `ggml-cpu` dots + 3 quantizers with CPUID dispatch (`ggml_dual_isa_test`). Under `STRATA_PORTABLE=ON`, base `ggml-cpu` stays at AVX1/SSE4.2 so portable binaries run on pre-Haswell CPUs without `SIGILL` (non-quantized base vec ops stay at AVX1/SSE4.2) |
@@ -572,7 +575,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_IQ_PREFETCH` | engine default | software prefetch distance of the IQ kernels |
 | `STRATA_KQ256` | off | the KQ256 kernel form |
 | `STRATA_NVFP4_PREFETCH` | 0 (off) | prefetch distance in bytes for the NVFP4 AVX-2 rows |
-| `STRATA_TQ_ISA` | engine default | CPU tier the trellis kernels use |
+| `STRATA_TQ_ISA` | engine default | CPU tier the trellis kernels use (`scalar`, `avx1`/`avx`, `avx2`, `avx512`) |
 | `STRATA_TSUM` | architecture table (gfx1151) | several warp sums as one transposed butterfly |
 | `STRATA_Q2_BITPLANE` | off | bit-plane row kernel for Q2 on AVX-1 |
 | `STRATA_PRIMARY_DEVICE` | engine default | device index the engine treats as primary |

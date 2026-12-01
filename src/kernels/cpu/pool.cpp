@@ -891,6 +891,8 @@ void ExpertPool::prepare_numa_batch(int n_tasks) {
     }
     if (!any_mapped) return;
     for (int i = 0; i < n_tasks; ++i) task_claimed_[i].store(0, std::memory_order_relaxed);
+    for (int k = 0; k < kMaxNumaCursors; ++k) node_cursor_[k].store(0, std::memory_order_relaxed);
+    steal_cursor_.store(0, std::memory_order_relaxed);
     numa_sharded_active_.store(true, std::memory_order_release);
 }
 
@@ -899,21 +901,38 @@ int ExpertPool::claim_for_worker(uint32_t epoch, int id) {
     const uint64_t h = head_.load(std::memory_order_acquire);
     if ((uint32_t) (h >> 32) != epoch) return -1;
     const int n = (int) ((uint32_t) (h >> 16) & 0xffffu);
+    auto try_claim = [&](int i) -> bool {
+        if (task_claimed_[i].load(std::memory_order_relaxed) != 0) return false;
+        uint8_t expect = 0;
+        return task_claimed_[i].compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_relaxed);
+    };
     const int wnode = worker_numa_node_of(id);
-    if (wnode >= 0) {
-        for (int i = 0; i < n; ++i) {
-            if (task_node_[i] != wnode) continue;
-            if (task_claimed_[i].load(std::memory_order_relaxed) != 0) continue;
-            uint8_t expect = 0;
-            if (task_claimed_[i].compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+    if (wnode >= 0 && wnode < kMaxNumaCursors) {
+        auto& cur = node_cursor_[wnode];
+        int i = cur.load(std::memory_order_relaxed);
+        while (i < n) {
+            if (task_node_[i] == wnode && try_claim(i)) {
+                int c = cur.load(std::memory_order_relaxed);
+                while (c <= i && !cur.compare_exchange_weak(c, i + 1, std::memory_order_relaxed)) {}
                 return i;
+            }
+            ++i;
+        }
+        cur.store(n, std::memory_order_relaxed);
+    } else if (wnode >= kMaxNumaCursors) {
+        for (int i = 0; i < n; ++i) {
+            if (task_node_[i] == wnode && try_claim(i)) return i;
         }
     }
+    for (;;) {
+        const int s = steal_cursor_.load(std::memory_order_relaxed);
+        if (s >= n) break;
+        const int i = steal_cursor_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= n) break;
+        if (try_claim(i)) return i;
+    }
     for (int i = 0; i < n; ++i) {
-        if (task_claimed_[i].load(std::memory_order_relaxed) != 0) continue;
-        uint8_t expect = 0;
-        if (task_claimed_[i].compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_relaxed))
-            return i;
+        if (try_claim(i)) return i;
     }
     return -1;
 }

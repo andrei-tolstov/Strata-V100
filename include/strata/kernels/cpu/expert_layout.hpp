@@ -62,6 +62,8 @@ bool cpu_sse42_ok();
 int cpu_isa_cap();
 /// The experimental older-CPU build this engine is ("avx", "sse4.2"), or "" for the normal build (AVX2 floor).
 const char* isa_floor_build();
+/// Whether this binary is a portable dual-ISA ggml build compiled with AVX1/SSE4.2 floor for non-AVX2 hosts.
+bool cpu_portable_avx1_build() noexcept;
 /// STRATA_IQ256_GATHER, the AVX-2 i-quant kernels' gathered grid decode (iq_avx2.cpp): -1 unset (auto, see
 /// cpu_gather_fast_here), 0 the scalar decode on every core, 1 the gathered one on every core.
 int iq256_gather_setting();

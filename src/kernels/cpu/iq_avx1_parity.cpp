@@ -14,6 +14,7 @@
 // older-CPU path exactly as an AVX-only machine runs it (the engine's dispatch gate is separate: this calls
 // the kernels directly).
 #include "strata/kernels/cpu/iq_avx1.hpp"
+#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -61,7 +62,16 @@ void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
     for (size_t o = 0; o + bs <= bytes; o += bs) {
         const float d = (0.5f + (float) (mix(seed) >> 40) * (1.f / 16777216.f)) * 1e-3f;
         const ggml_fp16_t h = ggml_fp32_to_fp16(d);
-        std::memcpy(p + o, &h, 2);
+        if (type == 14) {
+            std::memcpy(p + o + 208, &h, 2);   // block_q6_K has fp16 d at offset 208
+        } else {
+            std::memcpy(p + o, &h, 2);
+            if (type == 12 || type == 7) {     // block_q4_K / block_q5_1 have fp16 dmin/m at offset 2
+                const float dmin = (0.25f + (float) (mix(seed) >> 40) * (1.f / 16777216.f)) * 1e-3f;
+                const ggml_fp16_t hm = ggml_fp32_to_fp16(dmin);
+                std::memcpy(p + o + 2, &hm, 2);
+            }
+        }
     }
 }
 
@@ -80,6 +90,10 @@ const Case kCases[] = {
     {18, 20, "iq3_xxs/iq4_nl"}, {21, 20, "iq3_s/iq4_nl"}, {22, 20, "iq2_s/iq4_nl"}, {23, 20, "iq4_xs/iq4_nl"},
     {18, 42, "iq3_xxs/q2_0"},   {21, 42, "iq3_s/q2_0"},   {22, 42, "iq2_s/q2_0"},   {23, 42, "iq4_xs/q2_0"},
     {21, 8,  "iq3_s/q8_0"},     {17, 8,  "iq2_xs/q8_0"},
+};
+
+const Case kKqCases[] = {
+    {12, 7, "q4_k/q5_1"}, {12, 8, "q4_k/q8_0"}, {14, 8, "q6_k/q8_0"},
 };
 
 // one expert, nt tokens of quantized activations, and the reference rows
@@ -221,6 +235,50 @@ void run_checks() {
         }
         std::printf("  %-16s checked (poly5 rel<=1e-5 + tail/chunk bit-identical + edge/NaN)\n", "swiglu_avx1");
     }
+    // K-quant multi-token AVX1 checks (Q4_K / Q6_K gate/up + Q5_1 / Q8_0 down)
+    for (const Case& c : kKqCases) {
+        uint64_t seed = 0x5EED9000u + (uint64_t) c.gu * 1000 + (uint64_t) c.dn;
+        Fixture fx;
+        make_fixture(fx, c.gu, c.dn, kMaxT, seed);
+        const void* actp[kMaxT]; const void* hqp[kMaxT];
+        std::vector<float> ff[kMaxT], out[kMaxT];
+        float* ffp[kMaxT]; float* outp[kMaxT];
+        for (int t = 0; t < kMaxT; ++t) {
+            actp[t] = fx.act[t].data(); hqp[t] = fx.hq[t].data();
+            ff[t].resize(kFF); out[t].resize(kH);
+            ffp[t] = ff[t].data(); outp[t] = out[t].data();
+        }
+        std::vector<std::vector<float>> ff1(kMaxT), out1(kMaxT);
+        for (int nt = 1; nt <= kMaxT; ++nt) {
+            cpu::kq128_gu_rows(c.gu, fx.blob.data(), fx.f.gu_row, fx.f.up_off, kH, actp, nt, ffp, 0, kFF);
+            for (int t = 0; t < nt; ++t) {
+                char what[96];
+                std::snprintf(what, sizeof what, "%s kq128 gu nt=%d vs ggml", c.name, nt);
+                check(what, ff[t], std::vector<float>(fx.ff_ref.begin() + (size_t) t * kFF,
+                                                      fx.ff_ref.begin() + (size_t) (t + 1) * kFF), false);
+                if (nt == 1) ff1[t] = ff[t];
+                else {
+                    std::snprintf(what, sizeof what, "%s kq128 gu nt=%d token %d vs its nt=1 row", c.name, nt, t);
+                    check(what, ff[t], ff1[t], true);
+                }
+            }
+        }
+        for (int nt = 1; nt <= kMaxT; ++nt) {
+            cpu::kq128_rows(c.dn, fx.blob.data() + fx.f.down_off, fx.f.d_row, kFF, hqp, nt, outp, 0, kH);
+            for (int t = 0; t < nt; ++t) {
+                char what[96];
+                std::snprintf(what, sizeof what, "%s kq128 down nt=%d vs ggml", c.name, nt);
+                check(what, out[t], std::vector<float>(fx.out_ref.begin() + (size_t) t * kH,
+                                                      fx.out_ref.begin() + (size_t) (t + 1) * kH), false);
+                if (nt == 1) out1[t] = out[t];
+                else {
+                    std::snprintf(what, sizeof what, "%s kq128 down nt=%d token %d vs its nt=1 row", c.name, nt, t);
+                    check(what, out[t], out1[t], true);
+                }
+            }
+        }
+        std::printf("  %-16s checked (kq128 gu %d, down %d)\n", c.name, c.gu, c.dn);
+    }
 }
 
 // ---- the bench: ms per expert, the weights streamed from DRAM
@@ -283,6 +341,56 @@ void run_bench(int mb, const std::vector<int>& nts) {
             const double ms_iq = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             std::printf("  %-16s nt=%d  ggml %8.2f ms/expert   iq128 %6.2f ms/expert   %.1fx\n",
                         c.name, nt, ms_ggml / nexp, ms_iq / nexp, ms_ggml / ms_iq);
+        }
+    }
+    for (const Case& c : kKqCases) {
+        uint64_t seed = 0xBEEF9000u + (uint64_t) c.gu * 1000 + (uint64_t) c.dn;
+        Fixture fx;
+        make_fixture(fx, c.gu, c.dn, 1, seed);
+        const size_t per = fx.f.bytes;
+        const int nexp = (int) ((size_t) mb * 1024 * 1024 / per);
+        std::vector<uint8_t> blob((size_t) nexp * per);
+        for (int e = 0; e < nexp; ++e) std::memcpy(blob.data() + (size_t) e * per, fx.blob.data(), per);
+        for (int nt : nts) {
+            if (nt > kMaxT) continue;
+            const void* actp[kMaxT]; const void* hqp[kMaxT];
+            float* ffp[kMaxT]; float* outp[kMaxT];
+            std::vector<std::vector<float>> ff(kMaxT, std::vector<float>(kFF)), out(kMaxT, std::vector<float>(kH));
+            Fixture fx8;
+            uint64_t s8 = seed + 0x1234;
+            make_fixture(fx8, c.gu, c.dn, nt, s8);
+            for (int t = 0; t < nt; ++t) {
+                actp[t] = fx8.act[t].data(); hqp[t] = fx8.hq[t].data();
+                ffp[t] = ff[t].data(); outp[t] = out[t].data();
+            }
+            const ggml_vec_dot_t gu_dot = traits_cpu(c.gu)->vec_dot, dn_dot = traits_cpu(c.dn)->vec_dot;
+            auto t0 = Clock::now();
+            for (int e = 0; e < nexp; ++e) {
+                for (int r = 0; r < kFF; ++r) {
+                    for (int t = 0; t < nt; ++t) {
+                        float g = 0.f, u = 0.f;
+                        gu_dot(kH, &g, 0, blob.data() + (size_t) e * per + (size_t) r * fx.f.gu_row, 0, (const uint8_t*) actp[t], 0, 1);
+                        gu_dot(kH, &u, 0, blob.data() + (size_t) e * per + fx.f.up_off + (size_t) r * fx.f.gu_row, 0, (const uint8_t*) actp[t], 0, 1);
+                        ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+                    }
+                }
+                for (int r = 0; r < kH; ++r) {
+                    for (int t = 0; t < nt; ++t) {
+                        float s = 0.f;
+                        dn_dot(kFF, &s, 0, blob.data() + (size_t) e * per + fx.f.down_off + (size_t) r * fx.f.d_row, 0, (const uint8_t*) hqp[t], 0, 1);
+                        out[t][r] = s;
+                    }
+                }
+            }
+            const double ms_ggml = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            t0 = Clock::now();
+            for (int e = 0; e < nexp; ++e) {
+                cpu::kq128_gu_rows(c.gu, blob.data() + (size_t) e * per, fx.f.gu_row, fx.f.up_off, kH, actp, nt, ffp, 0, kFF);
+                cpu::kq128_rows(c.dn, blob.data() + (size_t) e * per + fx.f.down_off, fx.f.d_row, kFF, hqp, nt, outp, 0, kH);
+            }
+            const double ms_kq = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::printf("  %-16s nt=%d  ggml %8.2f ms/expert   kq128 %6.2f ms/expert   %.1fx\n",
+                        c.name, nt, ms_ggml / nexp, ms_kq / nexp, ms_ggml / ms_kq);
         }
     }
 }

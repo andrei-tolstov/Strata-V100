@@ -213,6 +213,14 @@ const char* isa_floor_build() {
 #endif
 }
 
+bool cpu_portable_avx1_build() noexcept {
+#if defined(STRATA_PORTABLE_AVX1_FLOOR) && STRATA_PORTABLE_AVX1_FLOOR
+    return true;
+#else
+    return false;
+#endif
+}
+
 namespace {
 void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 #if defined(_MSC_VER)

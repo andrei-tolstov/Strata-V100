@@ -7,7 +7,9 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "strata/kernels/cpu/nvfp4_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -250,6 +252,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_KQ128") == nullptr;
+    if (kq128 && kq128_gu_supported(f.gu_type) && ((int) f.n_embd & 255) == 0) {
+        kq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
     if (tq_rows_own(f.gu_type)) {
@@ -296,6 +303,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;
     if (f.gu_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        return;
+    }
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_NVFP4_128") == nullptr;
+    if (f.gu_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
+        nvfp4_128_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
     const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
@@ -365,6 +377,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_KQ128") == nullptr;
+    if (kq128 && kq128_down_supported(f.d_type) && ((int) f.n_ff & 31) == 0) {
+        kq128_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
@@ -388,6 +405,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_NVFP4_128") == nullptr;
+    if (f.d_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
+        nvfp4_128_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
     const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.d_type);

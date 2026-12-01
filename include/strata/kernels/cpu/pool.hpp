@@ -403,6 +403,9 @@ private:
     const NumaArenaPlacement* active_numa_placement() const noexcept;
     const NumaArenaPlacement* numa_placement_ = nullptr;
     std::atomic<bool> numa_sharded_active_{false};
+    static constexpr int kMaxNumaCursors = 16;
+    std::atomic<int> node_cursor_[kMaxNumaCursors]{};
+    std::atomic<int> steal_cursor_{0};
     std::vector<int> worker_numa_nodes_;
     std::unique_ptr<int[]> task_node_;
     std::unique_ptr<std::atomic<uint8_t>[]> task_claimed_;
