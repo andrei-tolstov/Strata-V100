@@ -108,7 +108,7 @@ void setup_arena_numa(const void* arena_ptr, uint64_t bytes, const char* tag,
         strata::kernels::cpu::ExpertPool::default_numa_placement().store(slot.get(), std::memory_order_release);
         if (!slot->mbind_ok) {
             std::fprintf(stderr, "%s: NUMA placement (%s) not applied (mbind refused by host policy, 1x RAM %.2f GiB)\n",
-                         tag, strata::kernels::cpu::numa_mode_name(plan.mode), (double) bytes / 1073741824.0);
+                         tag, strata::kernels::cpu::numa_mode_name(slot->plan.mode), (double) bytes / 1073741824.0);
         } else {
             const double total_gib = (double) bytes * (double) (1 + slot->mirrors.size()) / 1073741824.0;
             std::fprintf(stderr,

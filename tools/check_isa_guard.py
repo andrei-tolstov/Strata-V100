@@ -22,6 +22,7 @@ Exit 0 = clean, 1 = a violation, 77 = cannot run here (tools missing; ctest SKIP
 """
 import argparse
 import bisect
+import os
 import re
 import shutil
 import subprocess
@@ -57,9 +58,10 @@ INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "nvfp4_avx1.cpp", "tq_avx1
 AVX1_CLEAN_OBJECTS = ("ggml_quants_avx1.c", "iq_avx1.cpp", "q2_avx1.cpp", "kq_avx1.cpp",
                       "nvfp4_avx1.cpp", "tq_avx1.cpp")
 AVX2_ONLY_MNEMONIC = re.compile(
-    r"^(vfmadd|vfmsub|vfnmadd|vfnmsub|vfmaddsub|vfmsubadd|vpermd|vpermq|vpermps|vpermpd|vpgather|vpmaskmov|vpsllv|vpsrlv|vpsrav)"
+    r"^(vfmadd|vfmsub|vfnmadd|vfnmsub|vfmaddsub|vfmsubadd|vpermd|vpermq|vpermps|vpermpd|vperm2i128|vinserti128|vextracti128|vpgather|vpmaskmov|vpsllv|vpsrlv|vpsrav)"
 )
 AVX2_YMM_INT_OPERAND = re.compile(r"\bymm\d+\b")
+AVX1_VP_YMM_ALLOWED = ("vperm2f128", "vpermilps", "vpermilpd", "vptest")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
@@ -74,7 +76,7 @@ def is_wide(raw0, mnemonic, ops):
 def is_avx2_or_fma(mnemonic, ops):
     if AVX2_ONLY_MNEMONIC.match(mnemonic) is not None:
         return True
-    if mnemonic.startswith("vp") and AVX2_YMM_INT_OPERAND.search(ops) is not None:
+    if mnemonic.startswith("vp") and mnemonic not in AVX1_VP_YMM_ALLOWED and AVX2_YMM_INT_OPERAND.search(ops) is not None:
         return True
     if mnemonic.startswith("vpbroadcast") or mnemonic.startswith("vbroadcasti"):
         return True
@@ -108,7 +110,8 @@ def run_elf(path):
         if shutil.which(tool) is None:
             print("check_isa_guard: %s not found" % tool)
             return 77
-    nm = subprocess.run(["nm", "-C", "--defined-only", path], capture_output=True, text=True, check=True).stdout
+    c_env = dict(os.environ, LC_ALL="C")
+    nm = subprocess.run(["nm", "-C", "--defined-only", path], capture_output=True, text=True, check=True, env=c_env).stdout
     weak, obj = set(), None
     for line in nm.splitlines():
         m = re.match(r"^(\S+\.o):$", line)
@@ -119,10 +122,10 @@ def run_elf(path):
         if m and m.group(2) and m.group(1) in "WVwu":
             weak.add((obj, m.group(2)))
     dis = subprocess.run(["objdump", "-d", "-C", "-w", "--no-addresses", path], capture_output=True, text=True,
-                         check=True).stdout
+                         check=True, env=c_env).stdout
     obj, cur, wide, funcs, inits, avx2_in_avx1 = None, None, {}, 0, {}, {}
     for line in dis.splitlines():
-        m = re.match(r"^(\S+\.o):\s+file format", line)
+        m = re.match(r"^(\S+\.o):\s+", line)
         if m:
             obj = m.group(1)
             continue

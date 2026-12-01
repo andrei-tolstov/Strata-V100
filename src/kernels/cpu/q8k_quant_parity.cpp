@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
     for (const auto& x : cases(512))
         failures += !same("native_quant_h", 512, 0, ref, via_h, x, ggml_row_size(GGML_TYPE_Q8_K, 512));
 
-    // Q8_0 AVX1 quantizer and direct BF16 -> Q8_0 / Q8_K checked quantizers
+    // Q8_0 AVX1 quantizer parity vs ggml reference
     if (cpu::cpu_avx1_ok()) {
         const size_t q8_bytes = ggml_row_size(GGML_TYPE_Q8_0, 512);
         std::mt19937 rng(77);

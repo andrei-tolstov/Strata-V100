@@ -159,6 +159,19 @@ static void test_synthetic_2p_planning() {
     CHECK(!placed->mbind_ok);
     CHECK(placed->plan.mode == cpu::HostNumaMode::Isolate);
     CHECK(placed->mirrors.empty());
+
+    // Shards all filtered out (numa_node < 0) must never report mbind_ok = true.
+    cpu::HostNumaPlan filtered_plan;
+    filtered_plan.mode = cpu::HostNumaMode::Sharded;
+    filtered_plan.primary_node = 0;
+    filtered_plan.pinned_shards = {
+        cpu::HostNumaShard{0, 4096, -1},
+        cpu::HostNumaShard{4096, 4096, -1},
+    };
+    auto placed_filtered = cpu::place_expert_arena_numa(dummy_buf.data(), dummy_buf.size(), filtered_plan, true);
+    CHECK(placed_filtered != nullptr);
+    CHECK(!placed_filtered->mbind_ok);
+    CHECK(placed_filtered->plan.mode == cpu::HostNumaMode::Isolate);
 }
 
 static void test_pool_numa_parity() {

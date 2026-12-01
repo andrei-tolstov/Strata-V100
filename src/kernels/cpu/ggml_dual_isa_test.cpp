@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -61,6 +62,11 @@ void fill_blocks(uint8_t* p, size_t bytes, ggml_type t, uint64_t& seed) {
             std::memcpy(p + o + 2, &dmin, 2);
         } else if (t == GGML_TYPE_Q6_K && bs >= 2) {
             std::memcpy(p + o + bs - 2, &h, 2);
+        } else if (t == GGML_TYPE_IQ1_M && bs >= 8) {
+            // block_iq1_m reconstructs an fp16 scale from high nibbles of scales[0..3] (last 8 bytes):
+            // force a finite positive normal exponent (0x34xx) so random bits cannot form NaN/Inf.
+            p[o + bs - 1] = (uint8_t) ((p[o + bs - 1] & 0x0Fu) | 0x30u);
+            p[o + bs - 3] = (uint8_t) ((p[o + bs - 3] & 0x0Fu) | 0x40u);
         }
     }
 }
@@ -85,13 +91,6 @@ int main() {
 
     // Check dispatched vec_dot vs ggml_get_type_traits_cpu for Flash-Next & standard formats.
     // Note: Q2_0 is NOT in upstream llama.cpp arch/x86/quants.c, so it intentionally falls back to base_traits.
-    const int dispatched_types[] = {
-        GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
-        GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
-        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
-        GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
-        GGML_TYPE_IQ1_M
-    };
     const int all_types[] = {
         GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
         GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
@@ -99,6 +98,7 @@ int main() {
         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
         GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0
     };
+    size_t dispatched_checked = 0;
     constexpr int kN = 512;
     uint64_t seed = 0x13572468ull;
     std::vector<float> act_f(kN);
@@ -123,9 +123,12 @@ int main() {
             continue;
         }
 #if defined(STRATA_DUAL_ISA_GGML) && STRATA_DUAL_ISA_GGML
-        if (expect_dispatched && dis_dot == ref_dot) {
-            std::printf("FAIL type %d: dispatched dot == base ref_dot (vacuum dispatch)\n", ti);
-            ++failures;
+        if (expect_dispatched) {
+            ++dispatched_checked;
+            if (dis_dot == ref_dot) {
+                std::printf("FAIL type %d: dispatched dot == base ref_dot (vacuum dispatch)\n", ti);
+                ++failures;
+            }
         }
         if (kind != cpu::GgmlDualIsaKind::Base &&
             (tr->vec_dot_type == GGML_TYPE_Q8_0 || tr->vec_dot_type == GGML_TYPE_Q8_1 ||
@@ -165,7 +168,7 @@ int main() {
         }
     }
 
-    // Exercise native_gu_rows with STRATA_NO_IQ128 fallback (e.g. IQ1_M) cleanly
+    // Exercise native_gu_rows with STRATA_NO_IQ128 fallback (IQ1_M) and verify ff numerically.
     cpu::NativeFmt fmt;
     std::string err;
     if (!cpu::native_fmt(GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL, 512, 64, fmt, err)) {
@@ -181,8 +184,34 @@ int main() {
     const void* actp[1] = {act.data()};
     float* ffp[1] = {ff.data()};
     cpu::native_gu_rows(fmt, blob.data(), actp, 1, ffp, 0, 64);
+    {
+        const ggml_vec_dot_t iq1m_ref_dot = ggml_get_type_traits_cpu(GGML_TYPE_IQ1_M)->vec_dot;
+        std::vector<float> ff_ref(64, 0.f);
+        double num = 0.0, den = 0.0;
+        for (int r = 0; r < 64; ++r) {
+            float g = 0.f, u = 0.f;
+            iq1m_ref_dot(512, &g, 0, blob.data() + (size_t) r * fmt.gu_row, 0, act.data(), 0, 1);
+            iq1m_ref_dot(512, &u, 0, blob.data() + fmt.up_off + (size_t) r * fmt.gu_row, 0, act.data(), 0, 1);
+            ff_ref[(size_t) r] = (g / (1.f + std::exp(-g))) * u;
+            num += std::fabs((double) ff[(size_t) r] - (double) ff_ref[(size_t) r]);
+            den += std::fabs((double) ff_ref[(size_t) r]);
+        }
+        const double gu_rel = num / (den + 1e-6);
+        if (!(gu_rel <= 1e-4)) {
+            std::printf("FAIL native_gu_rows IQ1_M rel=%.3e\n", gu_rel);
+            ++failures;
+        }
+    }
 
+#if defined(STRATA_DUAL_ISA_GGML) && STRATA_DUAL_ISA_GGML
+    const char* no_f16c = std::getenv("STRATA_NO_F16C");
+    const bool expect_base = no_f16c != nullptr && std::atoi(no_f16c) != 0;
+    if (kind == cpu::GgmlDualIsaKind::Base && !expect_base) {
+        std::printf("ggml_dual_isa_test: active=0 (Base fallback on this host/env): SKIP, failures=%d\n", failures);
+        return failures ? 1 : 77;
+    }
+#endif
     std::printf("ggml_dual_isa_test: active=%d, checked %zu dispatched + 1 fallback formats, failures=%d\n",
-                (int) kind, sizeof(dispatched_types) / sizeof(dispatched_types[0]), failures);
+                (int) kind, dispatched_checked, failures);
     return failures ? 1 : 0;
 }

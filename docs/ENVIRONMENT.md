@@ -564,7 +564,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_NO_Q8K_AVX2` | off | keep ggml's Q8_K reference |
 | `STRATA_NO_F16C` | off | disable hardware F16C (`cpu_f16c_ok()`): `iq_avx1`, `q2_avx1`, `kq_avx1`, `nvfp4_avx1` and `ggml_dual_isa` fall back to soft-FP16 (`iq_avx1_parity`, `nvfp4_avx512_parity`, `ggml_dual_isa_test_nof16c`, `q8k_quant_parity`) |
 | `STRATA_NO_HADAMARD_AVX1` | off | disable AVX1-vectorized FWHT rotation (`hadamard_rotate`), falling back to scalar (`native_hadamard_test`) |
-| `STRATA_NO_SWIGLU128` | off | disable vectorized AVX1 polynomial `exp(-x)` SwiGLU (`swiglu_avx1`, max ~3 ULP vs `std::exp`) in `native_gu_rows` and `ExpertPool`, keeping scalar `std::exp` (`iq_avx1_parity`) |
+| `STRATA_NO_SWIGLU128` | off | disable vectorized AVX1 polynomial `exp(-x)` SwiGLU (`swiglu_avx1`, max 2 ULP measured in `iq_avx1_parity`) in `iq128`, `native_gu_rows` and `ExpertPool`, keeping scalar `std::exp` |
 | `STRATA_NUMA_POLICY` | `auto` | Linux dual-socket NUMA placement (`auto`, `isolate`, `sharded`, `mirror`, `numa_plan_test`): `mirror` allocates one read-only DRAM arena copy per remote socket (`N`x host RAM); `sharded` splits across sockets by free RAM with local claim affinity in `ExpertPool` |
 | `STRATA_DUAL_ISA_GGML` | `on` (build opt) | CMake option (`x86_64`, non-MSVC): compiles AVX1+F16C and AVX2+FMA+F16C copies of the 24 x86 `ggml-cpu` dots + 3 quantizers with CPUID dispatch (`ggml_dual_isa_test`). Under `STRATA_PORTABLE=ON`, base `ggml-cpu` stays at AVX1/SSE4.2 so portable binaries run on pre-Haswell CPUs without `SIGILL` (non-quantized base vec ops stay at AVX1/SSE4.2) |
 | `STRATA_NO_TQ_KERNELS` | off | do not use the CPU trellis kernels |

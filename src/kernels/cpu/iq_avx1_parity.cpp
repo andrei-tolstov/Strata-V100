@@ -204,8 +204,34 @@ void run_checks() {
         }
         std::printf("  %-16s checked (gu %d, down %d)\n", c.name, c.gu, c.dn);
     }
-    // swiglu_avx1 parity including edge values (0, -100, +100, NaN) and tail length
+    // swiglu_avx1 parity including vectorized ULP bound against double oracle, edge values, tail length, and opt-out
     {
+        auto ulp_dist = [](float a, float b) -> uint32_t {
+            if (std::isnan(a) && std::isnan(b)) return 0;
+            uint32_t ua, ub;
+            std::memcpy(&ua, &a, 4);
+            std::memcpy(&ub, &b, 4);
+            auto to_ord = [](uint32_t u) -> uint32_t { return (u >> 31) ? (~u + 1u) : (u | 0x80000000u); };
+            const uint32_t oa = to_ord(ua), ob = to_ord(ub);
+            return oa > ob ? oa - ob : ob - oa;
+        };
+        const int vec_n = 1024;
+        std::vector<float> vg(vec_n), vu(vec_n), vgot(vec_n), vref(vec_n);
+        uint64_t vs = 0xCAFEBABE5678ull;
+        for (int i = 0; i < vec_n; ++i) {
+            vg[i] = (float) ((mix(vs) >> 40) * 0x1p-24 * 24.0 - 12.0);
+            vu[i] = (float) ((mix(vs) >> 40) * 0x1p-24 * 4.0 - 2.0);
+            const double dg = (double) vg[i], du = (double) vu[i];
+            vref[i] = (float) ((dg / (1.0 + std::exp(-dg))) * du);
+        }
+        cpu::swiglu_avx1(vg.data(), vu.data(), vgot.data(), vec_n);
+        uint32_t max_ulp = 0;
+        for (int i = 0; i < vec_n; ++i) max_ulp = std::max(max_ulp, ulp_dist(vgot[i], vref[i]));
+        check("swiglu_avx1 vectorized grid (rel <= 1e-5)", vgot, vref, false);
+        if (max_ulp > 16) {
+            std::printf("  FAIL swiglu_avx1 max ULP %u > 16 over %d vectorized elements\n", max_ulp, vec_n);
+            ++failures;
+        }
         const int n = 67;
         std::vector<float> g(n), u(n), got(n), ref(n);
         uint64_t s = 0xCAFEBABE1234ull;
@@ -217,7 +243,6 @@ void run_checks() {
         cpu::swiglu_avx1(g.data(), u.data(), got.data(), n);
         for (int i = 0; i < n; ++i) ref[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
         check("swiglu_avx1 (poly5, rel <= 1e-5)", got, ref, false);
-        // Scalar tail (n < 8) must be bit-identical to scalar reference, and multi-chunk split at 16 bit-exact.
         std::vector<float> got_tail(5), ref_tail(5), got_split(n);
         cpu::swiglu_avx1(g.data(), u.data(), got_tail.data(), 5);
         for (int i = 0; i < 5; ++i) ref_tail[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
@@ -233,7 +258,35 @@ void run_checks() {
             std::printf("  FAIL swiglu_avx1 edge cases\n");
             ++failures;
         }
-        std::printf("  %-16s checked (poly5 rel<=1e-5 + tail/chunk bit-identical + edge/NaN)\n", "swiglu_avx1");
+#if !defined(_WIN32)
+        // Verify STRATA_NO_SWIGLU128=1 disables poly5 on the iq128 production gu path as well.
+        {
+            uint64_t seed = 0x5EED4321u;
+            Fixture fx;
+            make_fixture(fx, 21, 20, 1, seed);
+            std::vector<float> ff_poly(kFF), ff_scalar(kFF);
+            const void* ap[1] = {fx.act[0].data()};
+            float* fp_poly[1] = {ff_poly.data()};
+            float* fp_scalar[1] = {ff_scalar.data()};
+            const char* prev = std::getenv("STRATA_NO_SWIGLU128");
+            std::string saved = prev ? prev : "";
+            unsetenv("STRATA_NO_SWIGLU128");
+            cpu::iq128_gu_rows(21, fx.blob.data(), fx.f.gu_row, fx.f.up_off, kH, ap, 1, fp_poly, 0, kFF);
+            setenv("STRATA_NO_SWIGLU128", "1", 1);
+            cpu::iq128_gu_rows(21, fx.blob.data(), fx.f.gu_row, fx.f.up_off, kH, ap, 1, fp_scalar, 0, kFF);
+            if (prev) setenv("STRATA_NO_SWIGLU128", saved.c_str(), 1);
+            else unsetenv("STRATA_NO_SWIGLU128");
+            size_t diff = 0;
+            for (int r = 0; r < kFF; ++r) diff += std::memcmp(&ff_poly[r], &ff_scalar[r], sizeof(float)) != 0;
+            check("iq128 STRATA_NO_SWIGLU128=1 vs ggml", ff_scalar, fx.ff_ref, false);
+            if (diff == 0) {
+                std::printf("  FAIL iq128 STRATA_NO_SWIGLU128=1 had no effect\n");
+                ++failures;
+            }
+        }
+#endif
+        std::printf("  %-16s checked (%d vec elts max_ulp=%u + tail/chunk + STRATA_NO_SWIGLU128 + edge/NaN)\n",
+                    "swiglu_avx1", vec_n, max_ulp);
     }
     // K-quant multi-token AVX1 checks (Q4_K / Q6_K gate/up + Q5_1 / Q8_0 down)
     for (const Case& c : kKqCases) {

@@ -99,6 +99,15 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
+    const char* no_sw = std::getenv("STRATA_NO_SWIGLU128");
+    const bool use_swiglu128 = !(no_sw != nullptr && no_sw[0] != '\0' && std::atoi(no_sw) != 0);
+    auto apply_swiglu = [&](const float* g, const float* u, float* out, int len) {
+        if (use_swiglu128) {
+            swiglu_avx1(g, u, out, len);
+        } else {
+            for (int i = 0; i < len; ++i) out[i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
+        }
+    };
     float gbuf[NT][8], ubuf[NT][8];
     int r = r0;
     for (; r + 8 <= r1; r += 8) {
@@ -109,7 +118,7 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
                 row_dot_pair<TY>(blob + up_off + (size_t) (r + k) * gu_row,
                                  blob + up_off + (size_t) (r + k + 1) * gu_row, nb, y[0], ubuf[0][k], ubuf[0][k + 1]);
             }
-            swiglu_avx1(gbuf[0], ubuf[0], ff[0] + r, 8);
+            apply_swiglu(gbuf[0], ubuf[0], ff[0] + r, 8);
         } else {
             float gt[NT], ut[NT];
             for (int k = 0; k < 8; ++k) {
@@ -120,7 +129,7 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
                     ubuf[t][k] = ut[t];
                 }
             }
-            for (int t = 0; t < NT; ++t) swiglu_avx1(gbuf[t], ubuf[t], ff[t] + r, 8);
+            for (int t = 0; t < NT; ++t) apply_swiglu(gbuf[t], ubuf[t], ff[t] + r, 8);
         }
     }
     const int rem = r1 - r;
@@ -137,7 +146,7 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
                 row_dot<TY, 1>(blob + (size_t) (r + k) * gu_row, nb, y, &gbuf[0][k]);
                 row_dot<TY, 1>(blob + up_off + (size_t) (r + k) * gu_row, nb, y, &ubuf[0][k]);
             }
-            swiglu_avx1(gbuf[0], ubuf[0], ff[0] + r, rem);
+            apply_swiglu(gbuf[0], ubuf[0], ff[0] + r, rem);
         } else {
             float gt[NT], ut[NT];
             for (int k = 0; k < rem; ++k) {
@@ -148,7 +157,7 @@ STRATA_IQ1_FN inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_
                     ubuf[t][k] = ut[t];
                 }
             }
-            for (int t = 0; t < NT; ++t) swiglu_avx1(gbuf[t], ubuf[t], ff[t] + r, rem);
+            for (int t = 0; t < NT; ++t) apply_swiglu(gbuf[t], ubuf[t], ff[t] + r, rem);
         }
     }
 }

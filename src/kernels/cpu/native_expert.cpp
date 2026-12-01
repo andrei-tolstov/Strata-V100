@@ -311,8 +311,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
-    static const bool swiglu128 =
-        !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_SWIGLU128") == nullptr;
+    static const bool avx1_only = !cpu_avx2_ok() && cpu_avx1_ok();
+    const char* no_sw = std::getenv("STRATA_NO_SWIGLU128");
+    const bool swiglu128 = avx1_only && !(no_sw != nullptr && no_sw[0] != '\0' && std::atoi(no_sw) != 0);
     if (swiglu128 && r1 - r0 >= 8 && nt <= 8) {
         float gbuf[8][8], ubuf[8][8];
         int r = r0;

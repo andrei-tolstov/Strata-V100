@@ -165,6 +165,8 @@ bool build_nodemask(const std::vector<int>& nodes, std::vector<unsigned long>& m
     return true;
 }
 
+// Computes floor((a * b) / c) in exact 64-bit arithmetic without __uint128_t.
+// Requires c <= (1ULL << 63) and floor((a * b) / c) <= UINT64_MAX (holds for NUMA shard weights).
 uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) noexcept {
     if (c == 0 || a == 0 || b == 0) return 0;
     const uint64_t q = a / c, r = a % c;
@@ -645,7 +647,9 @@ bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, 
     const long ps = sysconf(_SC_PAGESIZE);
     const uintptr_t p_sz = ps > 0 ? (uintptr_t) ps : 4096ULL;
     const uintptr_t start = (uintptr_t) addr & ~(p_sz - 1ULL);
-    const uintptr_t end = ((uintptr_t) addr + bytes + p_sz - 1ULL) & ~(p_sz - 1ULL);
+    const uintptr_t map_end_down = ((uintptr_t) addr + bytes) & ~(p_sz - 1ULL);
+    const uintptr_t raw_end = ((uintptr_t) addr + bytes + p_sz - 1ULL) & ~(p_sz - 1ULL);
+    const uintptr_t end = map_end_down >= start + p_sz ? map_end_down : raw_end;
     return mbind_page_range(start, end, nodes, move_pages);
 #else
     (void) addr; (void) bytes; (void) nodes; (void) move_pages;
@@ -660,6 +664,7 @@ bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShar
     const uintptr_t p_sz = ps > 0 ? (uintptr_t) ps : 4096ULL;
     const uintptr_t map_end_down = ((uintptr_t) base + bytes) & ~(p_sz - 1ULL);
     bool all_ok = true;
+    size_t bound_shards = 0;
     for (size_t i = 0; i < shards.size(); ++i) {
         const auto& s = shards[i];
         if (s.bytes == 0 || s.numa_node < 0 || s.offset >= bytes) continue;
@@ -675,9 +680,10 @@ bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShar
         }
         const uintptr_t end = std::min(raw_end, limit_end);
         if (end <= start) continue;
+        ++bound_shards;
         if (!mbind_page_range(start, end, {s.numa_node}, true)) all_ok = false;
     }
-    return all_ok;
+    return bound_shards > 0 && all_ok;
 #else
     (void) base; (void) bytes; (void) shards;
     return false;
