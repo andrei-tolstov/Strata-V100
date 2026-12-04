@@ -3472,7 +3472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                     if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                     const bool copy_blob = en.job >= 0 || !skip_on ||
-                                           routing_ready.load(std::memory_order_acquire) < (int64_t) en.l || en.routed;
+                                           routing_ready.load(std::memory_order_acquire) < en.sidx || en.routed;
                     if (copy_blob) {
                         if (en.job < 0) {
                             cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
