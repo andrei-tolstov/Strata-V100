@@ -52,6 +52,9 @@ bool cpu_avx2_ok();
 /// Whether this CPU (and its OS) runs AVX (Sandy Bridge and newer): the AVX1 router dot (kq_avx1.cpp) and ggml-cpu in
 /// a STRATA_ISA_FLOOR=avx build.  The other expert rows then run on ggml-cpu (experimental, slow).
 bool cpu_avx1_ok();
+/// Whether this CPU (and its OS) supports hardware F16C conversion (Ivy Bridge / Xeon E5 v2 and newer,
+/// CPUID 1:ECX[29] + AVX + OSXSAVE).  STRATA_NO_F16C=1 disables it (for testing Sandy Bridge fallback).
+bool cpu_f16c_ok();
 /// SSE4.2 + POPCNT: ggml-cpu in a STRATA_ISA_FLOOR=none build.
 bool cpu_sse42_ok();
 /// STRATA_FORCE_ISA=avx2|avx|sse caps the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2), so the older-CPU
@@ -59,6 +62,11 @@ bool cpu_sse42_ok();
 int cpu_isa_cap();
 /// The experimental older-CPU build this engine is ("avx", "sse4.2"), or "" for the normal build (AVX2 floor).
 const char* isa_floor_build();
+/// Whether this binary is a portable dual-ISA ggml build compiled with AVX1/SSE4.2 floor for non-AVX2 hosts.
+bool cpu_portable_avx1_build() noexcept;
+/// Whether a `STRATA_NO_*` off-switch is set: any value but an empty one or `0` disables the feature (`1`, `yes`,
+/// `true` all disable).  An absent variable - and `STRATA_NO_X=` - keep the feature on, as docs/ENVIRONMENT.md says.
+bool env_disabled(const char* name) noexcept;
 /// STRATA_IQ256_GATHER, the AVX-2 i-quant kernels' gathered grid decode (iq_avx2.cpp): -1 unset (auto, see
 /// cpu_gather_fast_here), 0 the scalar decode on every core, 1 the gathered one on every core.
 int iq256_gather_setting();

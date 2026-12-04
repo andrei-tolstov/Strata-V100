@@ -29,6 +29,7 @@ namespace cpu = strata::kernels::cpu;
 // ggml-quants.h (ggml-base): the scalar reference, which ggml-cpu's x86 quantize_row_q8_K calls.  Q8_K has no
 // from_float_ref in ggml's type traits, so it is declared here (block_q8_K* in ggml; the bytes are all this reads).
 extern "C" void quantize_row_q8_K_ref(const float* x, void* y, int64_t k);
+extern "C" void quantize_row_q8_0_ref(const float* x, void* y, int64_t k);
 
 namespace {
 
@@ -118,6 +119,16 @@ int main(int argc, char** argv) {
         failures += !same("native_quant_act", 2560, 0, ref, via_act, x, ggml_row_size(GGML_TYPE_Q8_K, 2560));
     for (const auto& x : cases(512))
         failures += !same("native_quant_h", 512, 0, ref, via_h, x, ggml_row_size(GGML_TYPE_Q8_K, 512));
+
+    // Q8_0 AVX1 quantizer parity vs ggml reference
+    if (cpu::cpu_avx1_ok()) {
+        const size_t q8_bytes = ggml_row_size(GGML_TYPE_Q8_0, 512);
+        std::mt19937 rng(77);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> xf(512);
+        for (int i = 0; i < 512; ++i) xf[(size_t) i] = nd(rng);
+        failures += !same("q8_0_quant_avx1", 512, 0, quantize_row_q8_0_ref, cpu::q8_0_quant_avx1, xf, q8_bytes);
+    }
     std::printf("q8k_quant_parity: %d rows x 4 sizes, AVX-2 copy %s, AVX1 copy %s: %s\n", checked / 4,
                 avx2 ? "checked" : "skipped (no AVX2, or STRATA_FORCE_ISA)",
                 avx1 ? "checked" : "skipped (AVX2 present, no AVX, or STRATA_FORCE_ISA)", failures ? "FAILED" : "identical");

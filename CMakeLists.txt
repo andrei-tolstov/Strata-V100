@@ -30,7 +30,7 @@ endif()
 # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
 # instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
 # the MSVC runtime linked in, so no Visual C++ redistributable is needed.
-option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
+option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, or the AVX1/SSE4.2 floor with STRATA_DUAL_ISA_GGML; static MSVC runtime" OFF)
 # EXPERIMENTAL, opt-in: an engine for CPUs without AVX2 (#394, #595, #623), compiled on that PC.  ggml-cpu, which then
 # computes every CPU expert row, is built for this floor instead of AVX2 or the build host: "avx" (Sandy/Ivy Bridge:
 # AVX, no FMA/F16C/AVX2) or "none" (SSE4.2 + POPCNT: Nehalem/Westmere).  Strata's own AVX2/AVX-512 kernels stay in the
@@ -114,6 +114,7 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+option(STRATA_DUAL_ISA_GGML "Compile both AVX2 and AVX1 ggml-cpu quant kernels into one binary with CPUID dispatch" ON)
 option(STRATA_BUILD_HY4 "Build the Hy4-Flash CUDA engine" OFF)
 if(STRATA_BUILD_HY4 AND (NOT STRATA_ENABLE_CUDA OR NOT STRATA_NATIVE_EXPERTS))
   message(FATAL_ERROR "STRATA_BUILD_HY4 requires STRATA_ENABLE_CUDA and STRATA_NATIVE_EXPERTS")
@@ -1564,7 +1565,8 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
 endif()
 
 add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
-            src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
+            src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp
+            src/kernels/cpu/numa.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # PR #4625: honor zero spin only on the Linux CPU/CUDA builds measured upstream.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
@@ -1673,32 +1675,8 @@ if(STRATA_NATIVE_EXPERTS)
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  if(STRATA_PORTABLE)
-    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-      set(${_f} ON CACHE BOOL "" FORCE)
-    endforeach()
-  elseif(STRATA_ISA_FLOOR)
-    # the experimental older-CPU build (STRATA_ISA_FLOOR above): one ggml-cpu for the floor, ggml's "sandybridge"
-    # feature set (SSE4.2 + AVX) or SSE4.2 alone - not the build host's, which may be newer than the PC it runs on.
-    # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here.
-    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
-    set(GGML_SSE42 ON CACHE BOOL "" FORCE)
-    if(STRATA_ISA_FLOOR STREQUAL "avx")
-      set(GGML_AVX ON CACHE BOOL "" FORCE)
-    else()
-      set(GGML_AVX OFF CACHE BOOL "" FORCE)
-    endif()
-    foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2 GGML_AVX_VNNI GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI
-               GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
-      set(${_f} OFF CACHE BOOL "" FORCE)
-    endforeach()
-  else()
-    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
-  endif()
   if(STRATA_GGML_DIR)
-    add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_strata_ggml_root "${STRATA_GGML_DIR}/ggml")
   else()
     include(FetchContent)
     FetchContent_Declare(strata_llamacpp
@@ -1709,15 +1687,104 @@ if(STRATA_NATIVE_EXPERTS)
     if(NOT strata_llamacpp_POPULATED)
       FetchContent_Populate(strata_llamacpp)
     endif()
-    add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_strata_ggml_root "${strata_llamacpp_SOURCE_DIR}/ggml")
   endif()
+  set(_strata_dual_isa_active OFF)
+  set(_strata_dual_isa_has_q2_0 OFF)
+  if(STRATA_DUAL_ISA_GGML AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT MSVC
+     AND NOT STRATA_ISA_FLOOR STREQUAL "none")
+    if(EXISTS "${_strata_ggml_root}/src/ggml-cpu/arch/x86/quants.c")
+      set(_strata_dual_isa_active ON)
+      file(STRINGS "${_strata_ggml_root}/src/ggml-cpu/arch/x86/quants.c" _strata_q2_0_match
+           REGEX "^void ggml_vec_dot_q2_0_q8_0\\(")
+      if(_strata_q2_0_match)
+        set(_strata_dual_isa_has_q2_0 ON)
+      endif()
+    else()
+      message(WARNING "strata: STRATA_DUAL_ISA_GGML=ON requested, but ${_strata_ggml_root}/src/ggml-cpu/arch/x86/quants.c was not found; keeping single-ISA ggml-cpu")
+    endif()
+  endif()
+  if(STRATA_PORTABLE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
+    set(GGML_SSE42 ON CACHE BOOL "" FORCE)
+    set(GGML_AVX ON CACHE BOOL "" FORCE)
+    if(_strata_dual_isa_active)
+      # Base ggml-cpu stays at Sandy Bridge (AVX1/SSE4.2) floor while ggml_quants_avx2/avx1 provide CPUID-dispatched
+      # AVX2+FMA+F16C and AVX1+F16C quant kernels in the same portable binary.
+      message(STATUS "strata: dual-ISA ggml enabled: base ggml-cpu at AVX1/SSE4.2 floor, x86 quant dots/quantizers CPUID-dispatched")
+      foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2 GGML_AVX_VNNI GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI
+                 GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
+        set(${_f} OFF CACHE BOOL "" FORCE)
+      endforeach()
+      if(NOT MSVC)
+        foreach(_opt -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c)
+          add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${_opt}>)
+          target_compile_options(strata_warnings INTERFACE $<$<COMPILE_LANGUAGE:C,CXX>:${_opt}>)
+        endforeach()
+        target_compile_definitions(strata_warnings INTERFACE STRATA_PORTABLE_AVX1_FLOOR=1)
+        # strata_kernels_cpu is created above this directory-scope block (add_compile_options snapshots the flags a
+        # target had when it was created) and does not link strata_warnings, so the floor has to be applied to it
+        # explicitly: expert.cpp, pool.cpp, numa.cpp, hadamard.cpp and expert_layout.cpp must not be compiled for
+        # this build host's ISA, and expert_layout.cpp is where cpu_portable_avx1_build() reads the define.  The
+        # per-file COMPILE_OPTIONS of the AVX2 / AVX-512 / AVX1 kernels come after these and win.
+        target_compile_options(strata_kernels_cpu PRIVATE -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c)
+        target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_PORTABLE_AVX1_FLOOR=1)
+      endif()
+    else()
+      foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
+        set(${_f} ON CACHE BOOL "" FORCE)
+      endforeach()
+    endif()
+  elseif(STRATA_ISA_FLOOR)
+    # the experimental older-CPU build (STRATA_ISA_FLOOR above): one ggml-cpu for the floor, ggml's "sandybridge"
+    # feature set (SSE4.2 + AVX) or SSE4.2 alone - not the build host's, which may be newer than the PC it runs on.
+    # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here.
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
+    set(GGML_SSE42 ON CACHE BOOL "" FORCE)
+    if(STRATA_ISA_FLOOR STREQUAL "avx")
+      set(GGML_AVX ON CACHE BOOL "" FORCE)
+      if(_strata_dual_isa_active)
+        message(STATUS "strata: dual-ISA ggml enabled (floor=${STRATA_ISA_FLOOR}): x86 quant dots/quantizers CPUID-dispatched")
+      endif()
+    else()
+      set(GGML_AVX OFF CACHE BOOL "" FORCE)
+    endif()
+    foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2 GGML_AVX_VNNI GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI
+               GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
+      set(${_f} OFF CACHE BOOL "" FORCE)
+    endforeach()
+  else()
+    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    if(_strata_dual_isa_active)
+      message(STATUS "strata: dual-ISA ggml enabled (native host ggml-cpu; x86 quant dots/quantizers CPUID-dispatched)")
+    endif()
+  endif()
+  add_subdirectory(${_strata_ggml_root} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                            src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
-                                           src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+                                           src/kernels/cpu/nvfp4_avx1.cpp
+                                           src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx1.cpp
+                                           src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
+                                           src/kernels/cpu/ggml_dual_isa.cpp)
+  if(_strata_dual_isa_active)
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/ggml_quants_avx1.c src/kernels/cpu/ggml_quants_avx2.c)
+    set_source_files_properties(src/kernels/cpu/ggml_quants_avx1.c src/kernels/cpu/ggml_quants_avx2.c PROPERTIES
+                                INCLUDE_DIRECTORIES "${_strata_ggml_root}/include;${_strata_ggml_root}/src;${_strata_ggml_root}/src/ggml-cpu")
+    set_source_files_properties(src/kernels/cpu/ggml_quants_avx1.c PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mf16c;-mno-avx2;-mno-fma")
+    set_source_files_properties(src/kernels/cpu/ggml_quants_avx2.c PROPERTIES COMPILE_OPTIONS
+                                "-mavx2;-mfma;-mf16c")
+    target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_DUAL_ISA_GGML=1)
+    if(_strata_dual_isa_has_q2_0)
+      target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_DUAL_ISA_HAS_Q2_0=1)
+    endif()
+  endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
@@ -1725,6 +1792,8 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+    set_source_files_properties(src/kernels/cpu/tq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
@@ -1740,11 +1809,16 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+    # the trellis kernels: AVX1 (128-bit int, no FMA/F16C), AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI
+    set_source_files_properties(src/kernels/cpu/tq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): SSE4.2 + AVX with
     # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
     # runs on a Sandy Bridge Xeon
@@ -1768,6 +1842,20 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
     add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
+
+    add_executable(ggml_dual_isa_test src/kernels/cpu/ggml_dual_isa_test.cpp)
+    target_link_libraries(ggml_dual_isa_test PRIVATE strata_kernels_cpu)
+    add_test(NAME ggml_dual_isa_test COMMAND ggml_dual_isa_test)
+    set_tests_properties(ggml_dual_isa_test PROPERTIES SKIP_RETURN_CODE 77)
+    if(_strata_dual_isa_active)
+      target_compile_definitions(ggml_dual_isa_test PRIVATE STRATA_DUAL_ISA_GGML=1)
+      if(_strata_dual_isa_has_q2_0)
+        target_compile_definitions(ggml_dual_isa_test PRIVATE STRATA_DUAL_ISA_HAS_Q2_0=1)
+      endif()
+      add_test(NAME ggml_dual_isa_test_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:ggml_dual_isa_test>)
+      add_test(NAME ggml_dual_isa_test_nof16c COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx STRATA_NO_F16C=1 $<TARGET_FILE:ggml_dual_isa_test>)
+      set_tests_properties(ggml_dual_isa_test_avx ggml_dual_isa_test_nof16c PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
@@ -1777,6 +1865,9 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
     set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
+    add_executable(numa_plan_test tests/core/numa_plan_test.cpp)
+    target_link_libraries(numa_plan_test PRIVATE strata_kernels_cpu)
+    add_test(NAME numa_plan_test COMMAND numa_plan_test)
     add_test(NAME router_dot_parity COMMAND router_dot_parity)
     add_test(NAME router_dot_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:router_dot_parity>)
   endif()
@@ -2329,12 +2420,16 @@ if(STRATA_BUILD_TESTS)
   set(STRATA_SDE "" CACHE FILEPATH "Intel SDE (sde / sde64): also run the CPU tests on an emulated AVX2-only and an AVX-VNNI-only CPU")
   if(STRATA_SDE AND TARGET iq_avx2_parity)
     foreach(_chip hsw adl)
-      foreach(_t iq_avx2_parity q8k_quant_parity router_dot_parity pool_tasks_test q2_bitplane_parity)
+      foreach(_t iq_avx2_parity q8k_quant_parity router_dot_parity pool_tasks_test q2_bitplane_parity ggml_dual_isa_test)
         if(TARGET ${_t})
           add_test(NAME sde_${_chip}_${_t} COMMAND ${STRATA_SDE} -${_chip} -- $<TARGET_FILE:${_t}>)
           set_tests_properties(sde_${_chip}_${_t} PROPERTIES TIMEOUT 900)
         endif()
       endforeach()
+      if(_strata_dual_isa_active AND TARGET ggml_dual_isa_test)
+        add_test(NAME sde_${_chip}_ggml_dual_isa_test_avx COMMAND ${STRATA_SDE} -${_chip} -- $<TARGET_FILE:ggml_dual_isa_test>)
+        set_tests_properties(sde_${_chip}_ggml_dual_isa_test_avx PROPERTIES TIMEOUT 900 ENVIRONMENT "STRATA_FORCE_ISA=avx")
+      endif()
       if(TARGET q2_bitplane_parity)
         set_tests_properties(sde_${_chip}_q2_bitplane_parity PROPERTIES ENVIRONMENT "STRATA_Q2_BITPLANE=1")
       endif()

@@ -23,6 +23,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -271,7 +272,24 @@ int real(const char* pack, const char* path, int layer, int expert) {
     return ok ? 0 : 1;
 }
 
-// the FWHT against the dense matrix llama.cpp builds, on one block
+void scalar_fwht_ref(float* x, int n, int block, const float* signs) {
+    if (signs)
+        for (int i = 0; i < n; ++i) x[i] *= signs[i];
+    const float scale = 1.0f / std::sqrt((float) block);
+    for (int b0 = 0; b0 < n; b0 += block) {
+        float* v = x + b0;
+        for (int len = 1; len < block; len <<= 1)
+            for (int i = 0; i < block; i += len << 1)
+                for (int j = i; j < i + len; ++j) {
+                    const float a = v[j], c = v[j + len];
+                    v[j] = a + c;
+                    v[j + len] = a - c;
+                }
+        for (int i = 0; i < block; ++i) v[i] *= scale;
+    }
+}
+
+// the FWHT against the dense matrix llama.cpp builds, plus bit-exact multi-block checks across block sizes
 int fwht_check() {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -286,8 +304,35 @@ int fwht_check() {
         for (int c = 0; c < B; ++c) acc += ((__builtin_popcount(r & c) & 1) ? -1.0 : 1.0) * s[c] * x[c];
         worst = std::max(worst, std::fabs(acc / std::sqrt((double) B) - y[r]));
     }
-    std::printf("FWHT vs dense normalized Sylvester matrix: max abs diff %.2e  %s\n", worst, worst < 1e-5 ? "ok" : "FAILED");
-    return worst < 1e-5 ? 0 : 1;
+    bool ok = worst < 1e-5;
+    std::printf("FWHT vs dense normalized Sylvester matrix: max abs diff %.2e  %s\n", worst, ok ? "ok" : "FAILED");
+
+    // 32 included: it is the only block where len = 8 is both the first register-level step and the last one.
+    for (int blk : {2, 4, 8, 16, 32, 64, 128, 256}) {
+        const int n = blk < 64 ? 512 : 4096;
+        std::vector<float> a(n), b_avx(n), b_ref(n), sg(n);
+        for (auto& v : a) v = nd(rng);
+        for (int i = 0; i < n; ++i) sg[i] = (i * 19 % 7) < 3 ? -1.f : 1.f;
+        for (bool use_signs : {false, true}) {
+            b_avx = a;
+            b_ref = a;
+            hadamard_rotate(b_avx.data(), n, blk, use_signs ? sg.data() : nullptr);
+            scalar_fwht_ref(b_ref.data(), n, blk, use_signs ? sg.data() : nullptr);
+            const bool eq = std::memcmp(b_avx.data(), b_ref.data(), (size_t) n * sizeof(float)) == 0;
+            if (!eq) {
+                std::printf("FWHT bit-exact check FAILED for n=%d block=%d signs=%d\n", n, blk, (int) use_signs);
+                ok = false;
+            }
+        }
+    }
+    // quick FWHT throughput measurement (n=8192, block=128)
+    std::vector<float> bench(8192), bench_sg(8192, 1.f);
+    for (auto& v : bench) v = nd(rng);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < 1000; ++it) hadamard_rotate(bench.data(), 8192, 128, bench_sg.data());
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 1000.0;
+    std::printf("FWHT bit-exact across blocks 2..256: %s (n=8192, block=128: %.1f us/call)\n", ok ? "ok" : "FAILED", us);
+    return ok ? 0 : 1;
 }
 
 }  // namespace

@@ -3565,12 +3565,13 @@ int main(int argc, char** argv) {
     // The experimental older-CPU build (STRATA_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
     // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
     const char* isa_floor = strata::kernels::cpu::isa_floor_build();
+    const bool portable_avx1 = strata::kernels::cpu::cpu_portable_avx1_build();
 #if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     if (false) {
 #else
-    if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
+    if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0' && !portable_avx1) {
 #endif
         std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
                              "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
@@ -3578,6 +3579,20 @@ int main(int argc, char** argv) {
                              "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
                      strata::kernels::cpu::cpu_name().c_str());
         return 2;
+    }
+    // STRATA_PORTABLE and STRATA_ISA_FLOOR exclude each other (CMakeLists.txt): a portable build here always
+    // carries the AVX1 floor, so there is no isa_floor case left to check.
+    if (portable_avx1) {
+        if (!strata::kernels::cpu::cpu_avx1_ok()) {
+            std::fprintf(stderr, "strata generate: this portable build requires AVX (Sandy Bridge / Ivy Bridge or newer), "
+                                 "which this CPU (%s) does not have; compile with STRATA_ISA_FLOOR=none\n",
+                         strata::kernels::cpu::cpu_name().c_str());
+            return 2;
+        }
+        if (!strata::kernels::cpu::cpu_avx2_ok())
+            std::fprintf(stderr, "strata generate: portable dual-ISA build running in AVX1 mode (no AVX2/FMA detected on %s%s)\n",
+                         strata::kernels::cpu::cpu_name().c_str(),
+                         strata::kernels::cpu::cpu_f16c_ok() ? ", F16C active" : ", no F16C");
     }
     if (isa_floor[0] != '\0') {
         const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;

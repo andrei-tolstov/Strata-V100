@@ -1,10 +1,15 @@
 // src/kernels/cpu/hadamard.cpp - see include/strata/kernels/cpu/hadamard.hpp.
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace strata::kernels::cpu {
 namespace {
@@ -89,7 +94,99 @@ bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, 
     return true;
 }
 
+namespace {
+
+#if defined(__x86_64__) || defined(_M_X64)
+bool hadamard_avx1_enabled() noexcept {
+    static const bool enabled = [] {
+        return cpu_avx1_ok() && !env_disabled("STRATA_NO_HADAMARD_AVX1");
+    }();
+    return enabled;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx")))
+#endif
+void hadamard_rotate_avx1(float* x, int n, int block, const float* signs) noexcept {
+    if (signs) {
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(signs + i)));
+        }
+        for (; i < n; ++i) x[i] *= signs[i];
+    }
+    const float scale = 1.0f / std::sqrt((float) block);
+    if (block < 8) {
+        for (int b0 = 0; b0 < n; b0 += block) {
+            float* v = x + b0;
+            for (int len = 1; len < block; len <<= 1)
+                for (int i = 0; i < block; i += len << 1)
+                    for (int j = i; j < i + len; ++j) {
+                        const float a = v[j], c = v[j + len];
+                        v[j] = a + c;
+                        v[j + len] = a - c;
+                    }
+            for (int i = 0; i < block; ++i) v[i] *= scale;
+        }
+        return;
+    }
+
+    constexpr int S = (int) 0x80000000u;
+    const __m256 sign1 = _mm256_castsi256_ps(_mm256_setr_epi32(0, S, 0, S, 0, S, 0, S));
+    const __m256 sign2 = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, S, S, 0, 0, S, S));
+    const __m256 sign4 = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, 0, 0, S, S, S, S));
+    const __m256 vscale = _mm256_set1_ps(scale);
+
+    for (int b0 = 0; b0 < n; b0 += block) {
+        float* v = x + b0;
+        for (int i = 0; i < block; i += 8) {
+            __m256 r = _mm256_loadu_ps(v + i);
+            // len = 1 butterfly inside 8-float register
+            const __m256 ev1 = _mm256_permute_ps(r, 0xA0);
+            const __m256 od1 = _mm256_permute_ps(r, 0xF5);
+            r = _mm256_add_ps(ev1, _mm256_xor_ps(od1, sign1));
+            // len = 2 butterfly inside 8-float register
+            const __m256 lo2 = _mm256_permute_ps(r, 0x44);
+            const __m256 hi2 = _mm256_permute_ps(r, 0xEE);
+            r = _mm256_add_ps(lo2, _mm256_xor_ps(hi2, sign2));
+            // len = 4 butterfly across 128-bit lanes
+            const __m256 lo4 = _mm256_permute2f128_ps(r, r, 0x00);
+            const __m256 hi4 = _mm256_permute2f128_ps(r, r, 0x11);
+            r = _mm256_add_ps(lo4, _mm256_xor_ps(hi4, sign4));
+            if (block == 8) r = _mm256_mul_ps(r, vscale);
+            _mm256_storeu_ps(v + i, r);
+        }
+        const int last_len = block >> 1;
+        for (int len = 8; len < block; len <<= 1) {
+            const bool is_last = (len == last_len);
+            for (int i = 0; i < block; i += len << 1) {
+                for (int j = i; j < i + len; j += 8) {
+                    const __m256 a = _mm256_loadu_ps(v + j);
+                    const __m256 c = _mm256_loadu_ps(v + j + len);
+                    __m256 s = _mm256_add_ps(a, c);
+                    __m256 d = _mm256_sub_ps(a, c);
+                    if (is_last) {
+                        s = _mm256_mul_ps(s, vscale);
+                        d = _mm256_mul_ps(d, vscale);
+                    }
+                    _mm256_storeu_ps(v + j, s);
+                    _mm256_storeu_ps(v + j + len, d);
+                }
+            }
+        }
+    }
+}
+#endif
+
+}  // namespace
+
 void hadamard_rotate(float* x, int n, int block, const float* signs) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (hadamard_avx1_enabled() && n > 0 && block >= 2 && (n % block) == 0) {
+        hadamard_rotate_avx1(x, n, block, signs);
+        return;
+    }
+#endif
     if (signs)
         for (int i = 0; i < n; ++i) x[i] *= signs[i];
     const float scale = 1.0f / std::sqrt((float) block);

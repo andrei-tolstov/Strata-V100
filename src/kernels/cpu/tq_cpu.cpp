@@ -19,6 +19,7 @@
 // runs the scalar kernel.
 #if defined(__x86_64__) || defined(_M_X64)
 #define STRATA_TQ_X86 1
+#include <emmintrin.h>
 #endif
 
 namespace strata::kernels::cpu {
@@ -41,11 +42,12 @@ void fill_table() {
 
 int env_isa_cap() {
     const char* e = std::getenv("STRATA_TQ_ISA");
-    if (e == nullptr || *e == 0) return 2;
+    if (e == nullptr || *e == 0) return 3;
     const std::string v(e);
     if (v == "scalar") return 0;
-    if (v == "avx2") return 1;
-    return 2;
+    if (v == "avx1" || v == "avx") return 1;
+    if (v == "avx2") return 2;
+    return 3;
 }
 
 template <int KB>
@@ -140,6 +142,7 @@ bool tq_isa_ok(TqIsa isa) {
     switch (isa) {
         case TqIsa::avx512: return cpu_avx512_ok();
         case TqIsa::avx2: return cpu_avx2_ok();
+        case TqIsa::avx1: return cpu_avx1_ok();
         default: return true;
     }
 #else
@@ -150,8 +153,9 @@ bool tq_isa_ok(TqIsa isa) {
 TqIsa tq_isa() {
     static const TqIsa isa = [] {
         const int cap = env_isa_cap();
-        if (cap >= 2 && tq_isa_ok(TqIsa::avx512)) return TqIsa::avx512;
-        if (cap >= 1 && tq_isa_ok(TqIsa::avx2)) return TqIsa::avx2;
+        if (cap >= 3 && tq_isa_ok(TqIsa::avx512)) return TqIsa::avx512;
+        if (cap >= 2 && tq_isa_ok(TqIsa::avx2)) return TqIsa::avx2;
+        if (cap >= 1 && tq_isa_ok(TqIsa::avx1)) return TqIsa::avx1;
         return TqIsa::scalar;
     }();
     return isa;
@@ -168,7 +172,12 @@ bool tq_kernels_enabled() {
 }
 
 const char* tq_isa_name(TqIsa isa) {
-    return isa == TqIsa::avx512 ? "avx512" : isa == TqIsa::avx2 ? "avx2" : "scalar";
+    switch (isa) {
+        case TqIsa::avx512: return "avx512";
+        case TqIsa::avx2: return "avx2";
+        case TqIsa::avx1: return "avx1";
+        default: return "scalar";
+    }
 }
 
 namespace tq_detail {
@@ -177,8 +186,17 @@ void unpack_act(const void* q8_0, int n, TqAct& a) {
     const uint8_t* p = (const uint8_t*) q8_0;
     for (int b = 0; b < n / 32; ++b, p += 34) {   // block_q8_0: fp16 d, 32 x int8
         a.d[b] = tq_half_to_float(tq_ld16(p));
+#if defined(STRATA_TQ_X86)
+        const __m128i v0 = _mm_loadu_si128((const __m128i*) (p + 2));
+        const __m128i v1 = _mm_loadu_si128((const __m128i*) (p + 18));
+        _mm_storeu_si128((__m128i*) (a.q + 32 * b + 0), _mm_srai_epi16(_mm_unpacklo_epi8(v0, v0), 8));
+        _mm_storeu_si128((__m128i*) (a.q + 32 * b + 8), _mm_srai_epi16(_mm_unpackhi_epi8(v0, v0), 8));
+        _mm_storeu_si128((__m128i*) (a.q + 32 * b + 16), _mm_srai_epi16(_mm_unpacklo_epi8(v1, v1), 8));
+        _mm_storeu_si128((__m128i*) (a.q + 32 * b + 24), _mm_srai_epi16(_mm_unpackhi_epi8(v1, v1), 8));
+#else
         const int8_t* q = (const int8_t*) (p + 2);
         for (int j = 0; j < 32; ++j) a.q[32 * b + j] = q[j];
+#endif
     }
 }
 
@@ -222,18 +240,23 @@ void rows_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, const
 #if defined(STRATA_TQ_X86)
         case TqIsa::avx512: tq_detail::tq_rows_avx512(kb, w, row_bytes, n, a, nt, out, r0, r1); break;
         case TqIsa::avx2: tq_detail::tq_rows_avx2(kb, w, row_bytes, n, a, nt, out, r0, r1); break;
+        case TqIsa::avx1: tq_detail::tq_rows_avx1(kb, w, row_bytes, n, a, nt, out, r0, r1); break;
 #endif
         default: tq_detail::tq_rows_scalar(kb, w, row_bytes, n, a, nt, out, r0, r1); break;
     }
 }
 
-// The pair layout (types 147-149): AVX2 and AVX-512 both take the AVX2 pair kernel; scalar, and any build without the
-// x86 units (arm64: the Metal build), the scalar one.
+// The pair layout (types 147-149): AVX2 and AVX-512 both take the AVX2 pair kernel; AVX1 takes its own;
+// scalar, and any build without the x86 units (arm64: the Metal build), the scalar one.
 void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, const tq_detail::TqAct* const* a, int nt,
                   float* const* out, int r0, int r1) {
 #if defined(STRATA_TQ_X86)
-    if (isa != TqIsa::scalar) {
+    if (isa == TqIsa::avx2 || isa == TqIsa::avx512) {
         tq_detail::tq_rows_avx2_tqp(kb, w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (isa == TqIsa::avx1) {
+        tq_detail::tq_rows_avx1_tqp(kb, w, row_bytes, n, a, nt, out, r0, r1);
         return;
     }
 #else

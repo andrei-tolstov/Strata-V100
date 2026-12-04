@@ -29,7 +29,7 @@
 
 namespace strata::kernels::cpu {
 
-enum class TqIsa : int { scalar = 0, avx2 = 1, avx512 = 2 };
+enum class TqIsa : int { scalar = 0, avx1 = 1, avx2 = 2, avx512 = 3 };
 
 /// TQ2_T (144), TQK6 (145), TQK7 (146).
 bool tq_supported(int ggml_type) noexcept;
@@ -80,6 +80,10 @@ void unpack_act(const void* q8_0, int n, TqAct& a);
 // the per-ISA row kernels (dot products only; `out[t][r]` for rows [r0, r1))
 void tq_rows_scalar(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                     float* const* out, int r0, int r1);
+void tq_rows_avx1(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                  float* const* out, int r0, int r1);
+void tq_rows_avx1_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                      float* const* out, int r0, int r1);
 void tq_rows_avx2(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                   float* const* out, int r0, int r1);
 /// The TQP pair layout (types 147-149) on AVX2.  AVX-512 also takes this kernel: the pair layout has no

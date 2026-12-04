@@ -7,11 +7,14 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "strata/kernels/cpu/nvfp4_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "ggml_dual_isa.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -127,6 +130,10 @@ bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
     return on && type == (int) GGML_TYPE_Q8_K;
 }
+bool q8_0_avx1(int type) {
+    static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
+    return on && type == (int) GGML_TYPE_Q8_0;
+}
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
@@ -138,7 +145,8 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    if (q8_0_avx1(f.gu_act)) { q8_0_quant_avx1(x, dst, f.n_embd); return; }
+    ggml_dual_isa_from_float(f.gu_act)(x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -150,7 +158,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
-    traits(f.d_act)->from_float(h, dst, f.n_ff);
+    if (q8_0_avx1(f.d_act)) { q8_0_quant_avx1(h, dst, f.n_ff); return; }
+    ggml_dual_isa_from_float(f.d_act)(h, dst, f.n_ff);
 }
 
 int native_gu_mt_min(int gu_type) {
@@ -179,8 +188,17 @@ int native_gu_mt_min(int gu_type) {
     // STRATA_IQ_MT_MIN set keeps its rule (env == nullptr above).
     static const bool avx2_nt1 = env == nullptr && cpu_avx2_ok() && !cpu_avx512_ok() && !cpu_avxvnni_ok() &&
                                  std::getenv("STRATA_NO_IQ256") == nullptr;
+    // On pre-AVX2 CPUs (AVX1 + F16C, Xeon E5-2696 v2), 2-row unrolled NT=1 iq128 kernels beat ggml's fallback
+    // even at nt=1 while preserving #152 bit-exactness across token counts (iq_avx1_parity --bench --mb 64 --nt 1,2,4):
+    //   iq2_xxs/iq4_nl 0.57 vs 0.65 ms (1.1x), iq2_xs/iq4_nl 0.65 vs 0.76 ms (1.2x),
+    //   iq3_xxs/iq4_nl 0.67 vs 0.82 ms (1.2x), iq3_s/iq4_nl 0.86 vs 1.03 ms (1.2x),
+    //   iq2_s/iq4_nl 0.69 vs 0.83 ms (1.2x), iq4_xs/iq4_nl 0.54 vs 0.54 ms (1.0x, beats at nt=2: 0.83 vs 1.00 ms).
+    // Respect STRATA_IQ_MT_MIN when explicitly set (env != nullptr).
+    static const bool avx1_nt1 = env == nullptr && !cpu_avx2_ok() && cpu_avx1_ok() &&
+                                 std::getenv("STRATA_NO_IQ128") == nullptr;
     if (iq3s_one && gu_type == 21) return 1;
     if (avx2_nt1 && (gu_type == 18 || gu_type == 21 || gu_type == 22)) return 1;
+    if (avx1_nt1 && iq128_supported(gu_type)) return 1;
     return mt_min;
 }
 
@@ -234,6 +252,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_KQ128");
+    if (kq128 && kq128_gu_supported(f.gu_type) && ((int) f.n_embd & 255) == 0) {
+        kq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
     if (tq_rows_own(f.gu_type)) {
@@ -282,7 +305,45 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_NVFP4_128");
+    if (f.gu_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
+        nvfp4_128_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        return;
+    }
+    const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.gu_type);
+    static const bool avx1_only = !cpu_avx2_ok() && cpu_avx1_ok();
+    const bool swiglu128 = avx1_only && !env_disabled("STRATA_NO_SWIGLU128");
+    if (swiglu128 && r1 - r0 >= 8 && nt <= 8) {
+        float gbuf[8][8], ubuf[8][8];
+        int r = r0;
+        for (; r + 8 <= r1; r += 8) {
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* gr = blob + (size_t) (r + k) * f.gu_row;
+                const uint8_t* ur = blob + f.up_off + (size_t) (r + k) * f.gu_row;
+                for (int t = 0; t < nt; ++t) {
+                    float g = 0.f, u = 0.f;
+                    dot(n, &g, 0, gr, 0, act[t], 0, 1);
+                    dot(n, &u, 0, ur, 0, act[t], 0, 1);
+                    gbuf[t][k] = g * sg;
+                    ubuf[t][k] = u * su;
+                }
+            }
+            for (int t = 0; t < nt; ++t) swiglu_avx1(gbuf[t], ubuf[t], ff[t] + r, 8);
+        }
+        for (; r < r1; ++r) {
+            const uint8_t* gr = blob + (size_t) r * f.gu_row;
+            const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            for (int t = 0; t < nt; ++t) {
+                float g = 0.f, u = 0.f;
+                dot(n, &g, 0, gr, 0, act[t], 0, 1);
+                dot(n, &u, 0, ur, 0, act[t], 0, 1);
+                g *= sg;
+                u *= su;
+                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        }
+        return;
+    }
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
@@ -302,7 +363,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
-    static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
+    static const char* env = std::getenv("STRATA_IQ_MT_MIN");
+    static const int mt_min = env ? std::atoi(env) : 2;
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
@@ -315,13 +377,20 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    static const bool kq128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_KQ128");
+    if (kq128 && kq128_down_supported(f.d_type) && ((int) f.n_ff & 31) == 0) {
+        kq128_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
+    // the older-CPU tier: Q8_0, IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots are scalar/SSE on AVX1).
+    // Respect STRATA_IQ_MT_MIN when set; otherwise default to nt >= 1 (symmetric with native_gu_mt_min).
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
-    if (avx1 && iq128_down_supported(f.d_type)) {
+    static const int avx1_dn_mt_min = env ? mt_min : 1;
+    if (avx1 && nt >= avx1_dn_mt_min && iq128_down_supported(f.d_type)) {
         iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
@@ -338,7 +407,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+    static const bool nvfp4_128 = !cpu_avx2_ok() && cpu_avx1_ok() && !strata::kernels::cpu::env_disabled("STRATA_NO_NVFP4_128");
+    if (f.d_type == kNvfp4Type && nvfp4_128 && nvfp4_128_fits(n)) {
+        nvfp4_128_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+    const ggml_vec_dot_t dot = ggml_dual_isa_vec_dot(f.d_type);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {
