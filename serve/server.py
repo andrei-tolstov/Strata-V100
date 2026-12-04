@@ -3275,9 +3275,21 @@ def engine_args(cfg: dict) -> list[str]:
     if "--loop-adapter" in args:
         loop_passes = os.environ.get("STRATA_LOOP_PASSES", "").strip()
         if loop_passes and "--loop-passes" not in args:
-            args += ["--loop-passes", loop_passes]
+            try:
+                lp = int(loop_passes)
+            except ValueError as exc:
+                raise ValueError(f"STRATA_LOOP_PASSES must be an integer in 2..8, got {loop_passes!r}") from exc
+            if lp < 2 or lp > 8:
+                raise ValueError(f"STRATA_LOOP_PASSES must be in 2..8, got {lp}")
+            args += ["--loop-passes", str(lp)]
         loop_cd_omega = os.environ.get("STRATA_LOOP_CD_OMEGA", "").strip()
         if loop_cd_omega and "--loop-cd-omega" not in args:
+            try:
+                om = float(loop_cd_omega)
+            except ValueError as exc:
+                raise ValueError(f"STRATA_LOOP_CD_OMEGA must be a finite float, got {loop_cd_omega!r}") from exc
+            if not math.isfinite(om):
+                raise ValueError(f"STRATA_LOOP_CD_OMEGA must be finite, got {loop_cd_omega!r}")
             args += ["--loop-cd-omega", loop_cd_omega]
     return learned_profile_args(cfg, args)
 

@@ -56,6 +56,20 @@ struct LoopStep {
     bool pending_before = false;       ///< true if previous step left a deferred FFN write
 };
 
+struct LoopModelDims {
+    int64_t n_layers = 0;
+    int64_t n_embd = 0;
+    int64_t hc = 0;
+    int64_t ssm_conv_channels = 0;
+    int64_t ssm_value_dim = 0;
+    int64_t ssm_v_heads = 0;
+    int64_t n_head = 0;
+    int64_t n_head_kv = 0;
+    int64_t head_dim = 0;
+    int64_t n_expert = 0;
+    int64_t n_ff = 0;
+};
+
 struct LoopAdapter {
     bool is_loaded = false;
     int num_passes = 1;            ///< T (1 = off, 2+ = looped)
@@ -72,12 +86,15 @@ struct LoopAdapter {
     int entry_rank = 128;
     int mixer_rank = 128;
     int total_lora_hooks = 0;
+    uint64_t adapter_hash = 0;
     std::string mode = "gated_workspace";
     std::string ckpt_path;
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    /// Non-zero identity digest covering adapter weights, pass count, core/coda range, and cd_omega (0 if unloaded).
+    uint64_t identity_hash() const;
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
@@ -104,14 +121,16 @@ const LoopAdapter& loop_adapter();
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+/// Thread-safety: `loop_adapter_load`, `loop_adapter_replicate`, and `loop_adapter_free` are serialized by an
+/// internal mutex, but must not be called concurrently with active inference kernels reading the adapter state.
+bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, const LoopModelDims& dims,
+                       std::string& summary, std::string& err);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
-/// No-op if unloaded or already present on the current device.
+/// No-op if unloaded or already present on the current device. Verifies file hash matches the primary load.
 bool loop_adapter_replicate(std::string& err);
 
-/// Free GPU memory held by the global loop adapter (safe to call on shutdown).
+/// Free GPU memory held by the global loop adapter (safe to call on shutdown; not concurrent with inference).
 void loop_adapter_free();
 
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.

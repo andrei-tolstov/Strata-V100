@@ -2253,8 +2253,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (pass == loop_adapter().num_passes - 1 && loop_adapter().cd_omega != 0.0f) {
                     loop_cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
                 }
-                cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cs);
+                if (pass < loop_adapter().num_passes - 1) {
+                    cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
             }
         } else if (cvec().covers(l)) {
             if (batch_rec_) cvec_apply_rows(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, brow_ + tb, cs);
@@ -3481,6 +3483,10 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
+    if (strata::kernels::loop_adapter().loaded()) {
+        err = "verify: batch path is not supported with --loop-adapter";
+        return false;
+    }
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
     cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
     if (cex != nullptr) return true;
@@ -3735,6 +3741,10 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
+    if (loop_adapter().loaded()) {
+        err = "verify: batch path is not supported with --loop-adapter";
+        return false;
+    }
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -4188,6 +4198,10 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (strata::kernels::loop_adapter().loaded()) {
+        err = "verify: pipelined path is not supported with --loop-adapter";
+        return false;
+    }
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -4228,6 +4242,10 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
 }
 
 int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
+    if (strata::kernels::loop_adapter().loaded()) {
+        err = "verify: pipelined path is not supported with --loop-adapter";
+        return -1;
+    }
     if (!fl_active_) return 1;
     if (fl_k_ >= fl_total_) return 1;
     // Nothing rang yet and neither the WDDM flush nor the timeout below is due: return before any CUDA call.  The

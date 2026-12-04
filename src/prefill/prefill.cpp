@@ -3313,8 +3313,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // STRATA_PF_SKIP_UNROUTED=1 (opt-in, the WMMA prompt walk only): a pinned expert blob whose routing did not
-        // pick it is not copied into the ring at all.  The layer's count fill publishes that decision through
-        // `routing_ready`, so an entry of a layer that has not been published yet is copied as always.  Only the DMA
+        // pick it is not copied into the ring at all.  The step's count fill publishes that decision through
+        // `routing_ready`, so an entry of a step that has not been published yet is copied as always.  Only the DMA
         // is left out: the slot's `used` wait, its `copied` record, its live flag and the issued/consumed accounting
         // are exactly those of the unfiltered walk, and a transient Stager job is always drained.
         static const bool skip_unrouted_env = [] {
@@ -3322,7 +3322,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return v != nullptr && std::atoi(v) != 0;
         }();
         const bool skip_on = skip_unrouted_env && stream_all && volta_wmma && m.Xq == nullptr;
-        std::atomic<int64_t> routing_ready{-1};   // the last layer whose routed flags are published; -1: none yet
+        std::atomic<int64_t> routing_ready{-1};   // the last step (sidx) whose routed flags are published; -1: none yet
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
         auto p_issue_until = [&](size_t limit) {
             PeerPrefill& P = *m.pp;
@@ -3346,9 +3346,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 p_issue_until(P.pk + (size_t) P.RP);
             }
         };
-        // `routed` (STRATA_PF_SKIP_UNROUTED): written by the layer's count fill and published through
-        // `routing_ready`; the issuer reads it only for a layer that has been published.
+        // `routed` (STRATA_PF_SKIP_UNROUTED): written by the step's count fill and published through
+        // `routing_ready`; the issuer reads it only for a step (`sidx`) that has been published.
         struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; int64_t sidx; bool routed = false; };
+        auto should_copy_blob = [&](const StreamEntry& en) -> bool {
+            return en.job >= 0 || !skip_on ||
+                   routing_ready.load(std::memory_order_acquire) < en.sidx || en.routed;
+        };
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
@@ -3410,12 +3414,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                // copy_blob: a Stager job is always drained, an unpublished layer is always copied, and a
+                // should_copy_blob: a Stager job is always drained, an unpublished step is always copied, and a
                 // published one leaves out only the blobs its routing did not pick.  The slot protocol below is
                 // untouched - its `used` wait, its `copied` record and its live flag happen for a skipped entry too.
-                const bool copy_blob = en.job >= 0 || !skip_on ||
-                                       routing_ready.load(std::memory_order_acquire) < en.sidx || en.routed;
-                if (copy_blob) {
+                if (should_copy_blob(en)) {
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++stats_.experts_dma;
@@ -3471,9 +3473,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                     if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                    const bool copy_blob = en.job >= 0 || !skip_on ||
-                                           routing_ready.load(std::memory_order_acquire) < en.sidx || en.routed;
-                    if (copy_blob) {
+                    if (should_copy_blob(en)) {
                         if (en.job < 0) {
                             cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                             ++iss_dma;
@@ -3733,11 +3733,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, 512, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, (int) (g.n_head_kv * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, 512, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, (int) (g.n_head_kv * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
                     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, 12288, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, (int) (g.n_head * 2 * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -4047,6 +4047,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, (int) m.g->n_ff, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                        // Note: prefill reads FP16 m.sh_h for kShDown LoRA whereas decode (shared_expert_multi) reads FP32 SwiGLU output.
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, (int) m.g->n_ff, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
@@ -5729,7 +5730,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, strata::kernels::loop_adapter().cd_omega,
                                                             (int) T, m.cs);
                         }
-                        cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                        if (pass < strata::kernels::loop_adapter().num_passes - 1) {
+                            cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                        }
                     }
                 }
             }

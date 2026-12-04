@@ -8,11 +8,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,12 +28,47 @@ constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
+constexpr int kMaxJsonDepth = 64;
+constexpr size_t kCublasWsBytes = 4ull << 20;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
     std::vector<int64_t> shape;
     std::vector<float> data;
 };
+
+void fnv1a_update(uint64_t& h, const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+}
+
+bool hex_val(char c, uint32_t& v) {
+    if (c >= '0' && c <= '9') { v = (uint32_t) (c - '0'); return true; }
+    if (c >= 'a' && c <= 'f') { v = (uint32_t) (c - 'a' + 10); return true; }
+    if (c >= 'A' && c <= 'F') { v = (uint32_t) (c - 'A' + 10); return true; }
+    return false;
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back((char) cp);
+    } else if (cp <= 0x7FFu) {
+        out.push_back((char) (0xC0u | (cp >> 6)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back((char) (0xE0u | (cp >> 12)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back((char) (0xF0u | (cp >> 18)));
+        out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    }
+}
 
 // Minimal, zero-dependency JSON parser for safetensors header & sidecar ckpt_*.json.
 struct JsonVal {
@@ -50,6 +88,19 @@ struct JsonParser {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
     }
 
+    bool parse_hex4(uint32_t& out) {
+        if (end - p < 4) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t d = 0;
+            if (!hex_val(p[i], d)) return false;
+            v = (v << 4) | d;
+        }
+        p += 4;
+        out = v;
+        return true;
+    }
+
     bool parse_str(std::string& out) {
         skip_ws();
         if (p >= end || *p != '"') return false;
@@ -59,16 +110,30 @@ struct JsonParser {
             if (*p == '\\') {
                 ++p;
                 if (p >= end) return false;
-                switch (*p) {
+                const char esc = *p++;
+                switch (esc) {
                     case '"': out.push_back('"'); break;
                     case '\\': out.push_back('\\'); break;
                     case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
-                    default: out.push_back(*p); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return false;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 2 && p[0] == '\\' && p[1] == 'u') {
+                            p += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) return false;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: return false;
                 }
-                ++p;
             } else {
                 out.push_back(*p++);
             }
@@ -78,7 +143,8 @@ struct JsonParser {
         return true;
     }
 
-    bool parse_val(JsonVal& out) {
+    bool parse_val(JsonVal& out, int depth = 0) {
+        if (depth > kMaxJsonDepth) return false;
         skip_ws();
         if (p >= end) return false;
         if (*p == '"') {
@@ -97,7 +163,7 @@ struct JsonParser {
                 if (p >= end || *p != ':') return false;
                 ++p;
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.obj.emplace(std::move(k), std::move(v));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -112,7 +178,7 @@ struct JsonParser {
             if (p < end && *p == ']') { ++p; return true; }
             for (;;) {
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.arr.push_back(std::move(v));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -132,7 +198,7 @@ struct JsonParser {
         char* ep = nullptr;
         out.type = JsonVal::kNum;
         out.num = std::strtod(p, &ep);
-        if (ep == p) return false;
+        if (ep == p || !std::isfinite(out.num)) return false;
         p = ep;
         return true;
     }
@@ -140,75 +206,141 @@ struct JsonParser {
 
 bool parse_json(const std::string& text, JsonVal& root) {
     JsonParser jp{text.data(), text.data() + text.size()};
-    return jp.parse_val(root);
+    if (!jp.parse_val(root, 0)) return false;
+    jp.skip_ws();
+    return jp.p == jp.end;
 }
 
-bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "loop_adapter: cannot open " + path; return false; }
-    uint64_t hdr_len = 0;
-    f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (128ull << 20)) {
-        err = "loop_adapter: invalid safetensors header length in " + path;
+bool json_to_u64(const JsonVal& v, uint64_t& out) {
+    if (v.type != JsonVal::kNum || !std::isfinite(v.num) || v.num < 0.0 ||
+        v.num > 9007199254740992.0 || std::floor(v.num) != v.num) {
         return false;
     }
-    std::string hdr((size_t) hdr_len, '\0');
-    f.read(hdr.data(), (std::streamsize) hdr_len);
-    if (!f) { err = "loop_adapter: truncated safetensors header in " + path; return false; }
-    JsonVal root;
-    if (!parse_json(hdr, root) || root.type != JsonVal::kObj) {
-        err = "loop_adapter: failed to parse safetensors JSON header in " + path;
-        return false;
-    }
-    const uint64_t data_base = 8ull + hdr_len;
-    std::vector<uint8_t> raw;
-    for (const auto& [name, val] : root.obj) {
-        if (name == "__metadata__") continue;
-        if (val.type != JsonVal::kObj) continue;
-        auto it_dt = val.obj.find("dtype");
-        auto it_sh = val.obj.find("shape");
-        auto it_of = val.obj.find("data_offsets");
-        if (it_dt == val.obj.end() || it_sh == val.obj.end() || it_of == val.obj.end() ||
-            it_of->second.arr.size() != 2) {
-            err = "loop_adapter: malformed tensor entry '" + name + "'";
-            return false;
-        }
-        const std::string& dtype = it_dt->second.str;
-        const uint64_t off0 = (uint64_t) it_of->second.arr[0].num;
-        const uint64_t off1 = (uint64_t) it_of->second.arr[1].num;
-        if (off1 < off0) { err = "loop_adapter: invalid offsets for " + name; return false; }
-        const uint64_t nbytes = off1 - off0;
-        HostTensor ht;
-        uint64_t nelem = 1;
-        for (const auto& d : it_sh->second.arr) {
-            const int64_t dim = (int64_t) d.num;
-            ht.shape.push_back(dim);
-            nelem *= (uint64_t) dim;
-        }
-        raw.resize((size_t) nbytes);
-        f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
-        f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
-        if (!f) { err = "loop_adapter: truncated tensor data for " + name; return false; }
-
-        ht.data.resize((size_t) nelem);
-        if (dtype == "F32") {
-            if (nbytes != nelem * 4) { err = "loop_adapter: F32 byte size mismatch for " + name; return false; }
-            std::memcpy(ht.data.data(), raw.data(), (size_t) nbytes);
-        } else if (dtype == "BF16") {
-            if (nbytes != nelem * 2) { err = "loop_adapter: BF16 byte size mismatch for " + name; return false; }
-            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
-            for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = f32_from_bf16(src[i]);
-        } else if (dtype == "F16") {
-            if (nbytes != nelem * 2) { err = "loop_adapter: F16 byte size mismatch for " + name; return false; }
-            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
-            for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = __half2float(*reinterpret_cast<const __half*>(&src[i]));
-        } else {
-            err = "loop_adapter: unsupported dtype '" + dtype + "' for " + name;
-            return false;
-        }
-        out.emplace(name, std::move(ht));
-    }
+    out = static_cast<uint64_t>(v.num);
     return true;
+}
+
+bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, uint64_t& file_hash,
+                          std::string& err) {
+    out.clear();
+    file_hash = 0;
+    try {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { err = "loop_adapter: cannot open " + path; return false; }
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsz_off = f.tellg();
+        if (!f || fsz_off < 8) {
+            err = "loop_adapter: invalid or truncated safetensors file " + path;
+            return false;
+        }
+        const uint64_t file_size = static_cast<uint64_t>(fsz_off);
+        f.seekg(0, std::ios::beg);
+
+        uint64_t hdr_len = 0;
+        f.read(reinterpret_cast<char*>(&hdr_len), 8);
+        if (!f || hdr_len == 0 || hdr_len > (128ull << 20) || hdr_len > file_size - 8) {
+            err = "loop_adapter: invalid safetensors header length in " + path;
+            return false;
+        }
+        std::string hdr((size_t) hdr_len, '\0');
+        f.read(hdr.data(), (std::streamsize) hdr_len);
+        if (!f) { err = "loop_adapter: truncated safetensors header in " + path; return false; }
+        JsonVal root;
+        if (!parse_json(hdr, root) || root.type != JsonVal::kObj) {
+            err = "loop_adapter: failed to parse safetensors JSON header in " + path;
+            return false;
+        }
+
+        uint64_t hash = 14695981039346656037ull;
+        fnv1a_update(hash, &hdr_len, sizeof(hdr_len));
+        fnv1a_update(hash, hdr.data(), hdr.size());
+
+        const uint64_t data_base = 8ull + hdr_len;
+        const uint64_t data_avail = file_size - data_base;
+        std::vector<uint8_t> raw;
+        for (const auto& [name, val] : root.obj) {
+            if (name == "__metadata__") continue;
+            if (val.type != JsonVal::kObj) {
+                err = "loop_adapter: malformed tensor entry '" + name + "'";
+                return false;
+            }
+            auto it_dt = val.obj.find("dtype");
+            auto it_sh = val.obj.find("shape");
+            auto it_of = val.obj.find("data_offsets");
+            if (it_dt == val.obj.end() || it_sh == val.obj.end() || it_of == val.obj.end() ||
+                it_dt->second.type != JsonVal::kStr || it_sh->second.type != JsonVal::kArr ||
+                it_of->second.type != JsonVal::kArr || it_of->second.arr.size() != 2) {
+                err = "loop_adapter: malformed tensor entry '" + name + "'";
+                return false;
+            }
+            const std::string& dtype = it_dt->second.str;
+            uint64_t elem_bytes = 0;
+            if (dtype == "F32") elem_bytes = 4;
+            else if (dtype == "BF16" || dtype == "F16") elem_bytes = 2;
+            else {
+                err = "loop_adapter: unsupported dtype '" + dtype + "' for " + name;
+                return false;
+            }
+
+            uint64_t off0 = 0, off1 = 0;
+            if (!json_to_u64(it_of->second.arr[0], off0) || !json_to_u64(it_of->second.arr[1], off1) ||
+                off1 < off0 || off1 > data_avail) {
+                err = "loop_adapter: invalid offsets for " + name;
+                return false;
+            }
+            const uint64_t nbytes = off1 - off0;
+
+            HostTensor ht;
+            uint64_t nelem = 1;
+            for (const auto& d : it_sh->second.arr) {
+                uint64_t dim_u64 = 0;
+                if (!json_to_u64(d, dim_u64) || dim_u64 > static_cast<uint64_t>(INT64_MAX)) {
+                    err = "loop_adapter: invalid dimension for " + name;
+                    return false;
+                }
+                if (dim_u64 != 0 && nelem > UINT64_MAX / dim_u64) {
+                    err = "loop_adapter: shape overflow for " + name;
+                    return false;
+                }
+                nelem *= dim_u64;
+                ht.shape.push_back(static_cast<int64_t>(dim_u64));
+            }
+            if (nelem > UINT64_MAX / elem_bytes || nbytes != nelem * elem_bytes ||
+                nbytes > static_cast<uint64_t>(SIZE_MAX) || nelem > static_cast<uint64_t>(SIZE_MAX)) {
+                err = "loop_adapter: " + dtype + " byte size mismatch for " + name;
+                return false;
+            }
+
+            raw.resize((size_t) nbytes);
+            if (nbytes > 0) {
+                f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
+                f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
+                if (!f) { err = "loop_adapter: truncated tensor data for " + name; return false; }
+                fnv1a_update(hash, raw.data(), (size_t) nbytes);
+            }
+
+            ht.data.resize((size_t) nelem);
+            if (dtype == "F32") {
+                if (nbytes > 0) std::memcpy(ht.data.data(), raw.data(), (size_t) nbytes);
+            } else if (dtype == "BF16") {
+                const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
+                for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = f32_from_bf16(src[i]);
+            } else {
+                const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
+                for (uint64_t i = 0; i < nelem; ++i) {
+                    ht.data[i] = __half2float(*reinterpret_cast<const __half*>(&src[i]));
+                }
+            }
+            out.emplace(name, std::move(ht));
+        }
+        file_hash = (hash == 0) ? 1ull : hash;
+        return true;
+    } catch (const std::exception& e) {
+        out.clear();
+        file_hash = 0;
+        err = std::string("loop_adapter: exception loading ") + path + ": " + e.what();
+        return false;
+    }
 }
 
 int clamp_slot(int idx, int n_slots, int max_slot) {
@@ -227,9 +359,10 @@ struct WorkspaceEntryDev {
 };
 
 struct CrossPassMixerStepDev {
+    int rank = 0;
     float* norm_w = nullptr;     // [hc_dim]
-    float* mix_a = nullptr;      // [mixer_rank, hc_dim]
-    float* mix_b = nullptr;      // [hc_dim, mixer_rank]
+    float* mix_a = nullptr;      // [rank, hc_dim]
+    float* mix_b = nullptr;      // [hc_dim, rank]
     std::vector<float*> g_eff;   // per extra pass [hc_dim]
     std::vector<float*> dk_eff;  // per extra pass [hc_dim]
 };
@@ -238,6 +371,7 @@ struct LoopAdapterStore {
     bool ready = false;
     int device = -1;
     cublasHandle_t blas = nullptr;
+    cublasHandle_t sh_blas = nullptr;  // dedicated for shared-expert side stream
     std::vector<void*> dev_allocs;
     WorkspaceEntryDev we;
     std::vector<CrossPassMixerStepDev> mixers;  // [core_len]
@@ -251,10 +385,13 @@ struct LoopAdapterStore {
     float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
     float* d_sh_lora_tmp = nullptr;  // [kChunkTok, kMaxRank] (dedicated for shared-expert stream!)
     float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
+    float* d_sh_f16_tmp = nullptr;   // [kChunkTok, max_f16_in_dim] (dedicated for shared-expert stream!)
     int max_f16_in_dim = 0;
     float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    void* d_blas_ws = nullptr;       // [kCublasWsBytes]
+    void* d_sh_blas_ws = nullptr;    // [kCublasWsBytes]
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -285,10 +422,12 @@ struct LoopAdapterStore {
             cudaGetDevice(&prev);
             cudaSetDevice(device);
             if (blas != nullptr) { cublasDestroy(blas); blas = nullptr; }
+            if (sh_blas != nullptr) { cublasDestroy(sh_blas); sh_blas = nullptr; }
             for (void* p : dev_allocs) cudaFree(p);
             if (prev >= 0 && prev != device) cudaSetDevice(prev);
         } else {
             if (blas != nullptr) { cublasDestroy(blas); blas = nullptr; }
+            if (sh_blas != nullptr) { cublasDestroy(sh_blas); sh_blas = nullptr; }
             for (void* p : dev_allocs) cudaFree(p);
         }
         dev_allocs.clear();
@@ -299,26 +438,71 @@ struct LoopAdapterStore {
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
         d_f16_tmp = nullptr;
+        d_sh_f16_tmp = nullptr;
         max_f16_in_dim = 0;
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
         d_ws_rms = nullptr;
+        d_blas_ws = nullptr;
+        d_sh_blas_ws = nullptr;
         ready = false;
         device = -1;
     }
 };
 
+std::mutex g_load_mu;
 LoopAdapter g_pub;
+LoopModelDims g_dims;
 bool g_per_pass_cond = true;
 LoopAdapterStore g_stores[kMaxDevices];
 
+bool current_dev_checked(int& dev, std::string& err) {
+    int d = -1;
+    const cudaError_t e = cudaGetDevice(&d);
+    if (e != cudaSuccess) {
+        err = std::string("loop_adapter: cudaGetDevice failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    if (d < 0 || d >= kMaxDevices) {
+        err = "loop_adapter: CUDA device index " + std::to_string(d) + " out of range [0, " +
+              std::to_string(kMaxDevices) + ")";
+        return false;
+    }
+    dev = d;
+    return true;
+}
+
 int current_dev() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) dev = 0;
+    int dev = -1;
+    std::string err;
+    if (!current_dev_checked(dev, err)) throw std::runtime_error(err);
     return dev;
 }
 
 LoopAdapterStore& current_store() { return g_stores[current_dev()]; }
+
+LoopAdapterStore& require_ready_store() {
+    LoopAdapterStore& st = current_store();
+    if (!st.ready) {
+        throw std::runtime_error("loop_adapter: device store is not ready on current CUDA device (missing replicate)");
+    }
+    return st;
+}
+
+void check_cublas(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("loop_adapter: ") + what + " failed (cublasStatus=" +
+                                 std::to_string((int) st) + ")");
+    }
+}
+
+void check_cuda_launch(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("loop_adapter: ") + what + " kernel launch failed: " +
+                                 cudaGetErrorString(e));
+    }
+}
 
 // ================================ CUDA KERNELS ================================
 
@@ -460,10 +644,10 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
 //   delta[t, j] = sum_r tmp[t, r] * entry_b[j, r]
 //   R_out[t, j] = anchor[t, j] + gs_eff[j] * (s_hat - anchor[t, j]) + gm_eff[j] * delta
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
-__global__ void workspace_combine_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+__global__ void workspace_combine_kernel(const float* anchor, const float* __restrict__ ns,
                                          const float* __restrict__ rms_a, const float* __restrict__ tmp,
                                          const float* __restrict__ entry_b, const float* __restrict__ gs_eff,
-                                         const float* __restrict__ gm_eff, float* __restrict__ R_out, int n_embd,
+                                         const float* __restrict__ gm_eff, float* R_out, int n_embd,
                                          int hc, int hc_dim, int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
@@ -483,9 +667,9 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
 //   delta[t, j] = sum_r tmp[t, r] * mix_b[j, r]
 //   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
-__global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
+__global__ void mixer_combine_kernel(const float* x, const float* __restrict__ tmp,
                                      const float* __restrict__ mix_b, const float* __restrict__ g_eff,
-                                     const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
+                                     const float* __restrict__ dk_eff, float* R_out, int hc_dim,
                                      int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
@@ -511,10 +695,10 @@ __global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src
 }
 
 // WorkspaceEntry elementwise combine after cuBLAS computed delta [nt, hc_dim]
-__global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+__global__ void workspace_combine_delta_kernel(const float* anchor, const float* __restrict__ ns,
                                                const float* __restrict__ rms_a, const float* __restrict__ delta,
                                                const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
-                                               float* __restrict__ R_out, int n_embd, int hc, int hc_dim) {
+                                               float* R_out, int n_embd, int hc, int hc_dim) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
@@ -526,9 +710,9 @@ __global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor,
 }
 
 // CrossPassMixer elementwise combine after cuBLAS computed delta [nt, hc_dim]
-__global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const float* __restrict__ delta,
+__global__ void mixer_combine_delta_kernel(const float* x, const float* __restrict__ delta,
                                            const float* __restrict__ g_eff, const float* __restrict__ dk_eff,
-                                           float* __restrict__ R_out, int hc_dim) {
+                                           float* R_out, int hc_dim) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
@@ -554,8 +738,8 @@ __global__ void gdn_ab_epilogue_kernel(const float* __restrict__ alpha, const fl
 
 // Ratio-preserving LoopCD-Hidden with per-stream RMS match
 // Launch: grid(hc, n_tok), block(256)
-__global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
-                                      float* __restrict__ R_out, float omega, int n_embd, int hc) {
+__global__ void loop_cd_hidden_kernel(const float* m_cur, const float* __restrict__ m_ref,
+                                      float* R_out, float omega, int n_embd, int hc) {
     const int c = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -616,16 +800,47 @@ const char* target_suffix(LoopTarget t) {
     }
 }
 
+bool expected_target_dims(LoopTarget t, const LoopModelDims& d, int64_t& exp_in, int64_t& exp_out) {
+    switch (t) {
+        case LoopTarget::kGdnQkv: exp_in = d.n_embd; exp_out = d.ssm_conv_channels; break;
+        case LoopTarget::kGdnZ: exp_in = d.n_embd; exp_out = d.ssm_value_dim; break;
+        case LoopTarget::kGdnA:
+        case LoopTarget::kGdnB: exp_in = d.n_embd; exp_out = d.ssm_v_heads; break;
+        case LoopTarget::kGdnOut: exp_in = d.ssm_value_dim; exp_out = d.n_embd; break;
+        case LoopTarget::kQsaQ: exp_in = d.n_embd; exp_out = d.n_head * 2 * d.head_dim; break;
+        case LoopTarget::kQsaK:
+        case LoopTarget::kQsaV: exp_in = d.n_embd; exp_out = d.n_head_kv * d.head_dim; break;
+        case LoopTarget::kQsaO: exp_in = d.n_head * d.head_dim; exp_out = d.n_embd; break;
+        case LoopTarget::kMoeGate: exp_in = d.n_embd; exp_out = d.n_expert; break;
+        case LoopTarget::kShGate:
+        case LoopTarget::kShUp: exp_in = d.n_embd; exp_out = d.n_ff; break;
+        case LoopTarget::kShDown: exp_in = d.n_ff; exp_out = d.n_embd; break;
+        default: return false;
+    }
+    return exp_in > 0 && exp_out > 0;
+}
+
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
-                        const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        LoopLoraPair& dst, std::string& err) {
+                        const std::string& pfx, int64_t exp_in, int64_t exp_out, float lora_alpha, int p_idx,
+                        int rem_idx, bool per_pass, int max_slot, const float* shared_a, LoopLoraPair& dst,
+                        std::string& err) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
-    if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
+    if (ita == tensors.end() && itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
+    if (ita == tensors.end() || itb == tensors.end()) {
+        err = "loop_adapter: incomplete LoRA pair (missing lora_a or lora_b) for " + pfx;
+        return false;
+    }
     const HostTensor& ta = ita->second;
     const HostTensor& tb = itb->second;
     if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[0] != tb.shape[1]) {
         err = "loop_adapter: invalid LoRA shapes for " + pfx;
+        return false;
+    }
+    if (ta.shape[1] != exp_in || tb.shape[0] != exp_out) {
+        err = "loop_adapter: LoRA dims mismatch for " + pfx + " (got [" + std::to_string(tb.shape[0]) + ", " +
+              std::to_string(ta.shape[1]) + "], expected [" + std::to_string(exp_out) + ", " +
+              std::to_string(exp_in) + "])";
         return false;
     }
     const int rank = (int) ta.shape[0];
@@ -640,8 +855,18 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
-        if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
+        const bool has_p = (itp != tensors.end());
+        const bool has_r = (itr != tensors.end());
+        if (has_p != has_r) {
+            err = "loop_adapter: incomplete pass/rem_delta pair for " + pfx;
+            return false;
+        }
+        if (has_p) {
+            if (itp->second.shape.size() != 2 || itr->second.shape != itp->second.shape ||
+                itp->second.shape[0] <= 0 || itp->second.shape[1] != rank) {
+                err = "loop_adapter: invalid pass/rem_delta shapes for " + pfx;
+                return false;
+            }
             const int ns = (int) itp->second.shape[0];
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
@@ -658,7 +883,7 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
                 tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
         }
     }
-    dst.a = st.upload_f32(ta.data, err);
+    dst.a = shared_a ? shared_a : st.upload_f32(ta.data, err);
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
@@ -668,8 +893,8 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     return true;
 }
 
-bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
-                     bool per_pass_cond, std::string& err) {
+bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors,
+                     const LoopModelDims& dims, LoopAdapter& cfg, bool per_pass_cond, std::string& err) {
     st.reset();
     st.device = dev;
 
@@ -694,18 +919,20 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const HostTensor* gmb = req("workspace_entry.g_mix_base");
         if (!ns_w || !na_w || !ea || !eb || !gsb || !gmb) { st.reset(); return false; }
         if ((int64_t) ns_w->data.size() != cfg.hc_dim || (int64_t) na_w->data.size() != cfg.hc_dim ||
+            (int64_t) gsb->data.size() != cfg.hc_dim || (int64_t) gmb->data.size() != cfg.hc_dim ||
             ea->shape.size() != 2 || ea->shape[1] != 2 * cfg.hc_dim || eb->shape.size() != 2 ||
             eb->shape[0] != cfg.hc_dim || eb->shape[1] != ea->shape[0]) {
             err = "loop_adapter: workspace_entry tensor shape mismatch";
             st.reset();
             return false;
         }
-        cfg.entry_rank = (int) ea->shape[0];
-        if (cfg.entry_rank > kMaxRank) {
-            err = "loop_adapter: workspace_entry rank exceeds " + std::to_string(kMaxRank);
+        if (ea->shape[0] < 1 || ea->shape[0] > kMaxRank) {
+            err = "loop_adapter: workspace_entry rank " + std::to_string(ea->shape[0]) + " out of range [1, " +
+                  std::to_string(kMaxRank) + "]";
             st.reset();
             return false;
         }
+        cfg.entry_rank = (int) ea->shape[0];
         st.we.norm_s_w = st.upload_f32(ns_w->data, err);
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
         st.we.entry_a = st.upload_f32(ea->data, err);
@@ -720,13 +947,26 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         auto it_gsr = tensors.find("workspace_entry.g_state_rem");
         auto it_gmp = tensors.find("workspace_entry.g_mix_pass");
         auto it_gmr = tensors.find("workspace_entry.g_mix_rem");
+        const int n_we_cond = (int) (it_gsp != tensors.end()) + (int) (it_gsr != tensors.end()) +
+                              (int) (it_gmp != tensors.end()) + (int) (it_gmr != tensors.end());
+        const bool has_we_cond = (per_pass_cond && n_we_cond > 0);
+        if (has_we_cond) {
+            if (n_we_cond != 4 || it_gsp->second.shape.size() != 2 ||
+                it_gsr->second.shape != it_gsp->second.shape ||
+                it_gmp->second.shape != it_gsp->second.shape ||
+                it_gmr->second.shape != it_gsp->second.shape ||
+                it_gsp->second.shape[0] <= 0 || it_gsp->second.shape[1] != cfg.hc_dim) {
+                err = "loop_adapter: workspace_entry pass/rem tensor shape mismatch";
+                st.reset();
+                return false;
+            }
+        }
         for (int p = 1; p < num_passes; ++p) {
             const int p_idx = p - 1;
             const int rem_idx = num_passes - 1 - p;
             std::vector<float> gs = gsb->data;
             std::vector<float> gm = gmb->data;
-            if (per_pass_cond && it_gsp != tensors.end() && it_gsr != tensors.end() && it_gmp != tensors.end() &&
-                it_gmr != tensors.end()) {
+            if (has_we_cond) {
                 const int nsl = (int) it_gsp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
@@ -749,6 +989,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
     // 2. CrossPassMixers [core_len]
     st.mixers.resize((size_t) core_len);
+    cfg.mixer_rank = 0;
     for (int i = 0; i < core_len; ++i) {
         const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
         const HostTensor* nw = req(pfx + "norm.weight");
@@ -757,14 +998,23 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const HostTensor* gm = req(pfx + "gamma");
         const HostTensor* dk = req(pfx + "delta_kappa");
         if (!nw || !ma || !mb || !gm || !dk) { st.reset(); return false; }
-        if ((int64_t) nw->data.size() != cfg.hc_dim || ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim ||
+        if ((int64_t) nw->data.size() != cfg.hc_dim || (int64_t) gm->data.size() != cfg.hc_dim ||
+            (int64_t) dk->data.size() != cfg.hc_dim || ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim ||
             mb->shape.size() != 2 || mb->shape[0] != cfg.hc_dim || mb->shape[1] != ma->shape[0]) {
             err = "loop_adapter: mixer shape mismatch at core step " + std::to_string(i);
             st.reset();
             return false;
         }
-        cfg.mixer_rank = (int) ma->shape[0];
+        if (ma->shape[0] < 1 || ma->shape[0] > kMaxRank) {
+            err = "loop_adapter: mixer rank " + std::to_string(ma->shape[0]) + " out of range [1, " +
+                  std::to_string(kMaxRank) + "] at core step " + std::to_string(i);
+            st.reset();
+            return false;
+        }
+        const int mrank = (int) ma->shape[0];
+        cfg.mixer_rank = std::max(cfg.mixer_rank, mrank);
         auto& mx = st.mixers[(size_t) i];
+        mx.rank = mrank;
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
@@ -775,13 +1025,26 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         auto it_gr = tensors.find(pfx + "gamma_rem");
         auto it_dp = tensors.find(pfx + "dkappa_pass");
         auto it_dr = tensors.find(pfx + "dkappa_rem");
+        const int n_mx_cond = (int) (it_gp != tensors.end()) + (int) (it_gr != tensors.end()) +
+                              (int) (it_dp != tensors.end()) + (int) (it_dr != tensors.end());
+        const bool has_mx_cond = (per_pass_cond && n_mx_cond > 0);
+        if (has_mx_cond) {
+            if (n_mx_cond != 4 || it_gp->second.shape.size() != 2 ||
+                it_gr->second.shape != it_gp->second.shape ||
+                it_dp->second.shape != it_gp->second.shape ||
+                it_dr->second.shape != it_gp->second.shape ||
+                it_gp->second.shape[0] <= 0 || it_gp->second.shape[1] != cfg.hc_dim) {
+                err = "loop_adapter: mixer pass/rem tensor shape mismatch at core step " + std::to_string(i);
+                st.reset();
+                return false;
+            }
+        }
         for (int p = 1; p < num_passes; ++p) {
             const int p_idx = p - 1;
             const int rem_idx = num_passes - 1 - p;
             std::vector<float> gv = gm->data;
             std::vector<float> dv = dk->data;
-            if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
-                it_dr != tensors.end()) {
+            if (has_mx_cond) {
                 const int nsl = (int) it_gp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
@@ -798,7 +1061,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
     }
 
-    // 3. Core per-pass LoRAs
+    // 3. Core per-pass LoRAs (share lora_a across extra passes)
     const size_t n_tgt = (size_t) LoopTarget::kCount;
     st.core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
     int total_hooks = 0;
@@ -809,10 +1072,20 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         for (int i = 0; i < core_len; ++i) {
             const std::string lpfx = "core_steps." + std::to_string(i) + ".layer.";
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+                int64_t exp_in = 0, exp_out = 0;
+                if (!expected_target_dims((LoopTarget) t, dims, exp_in, exp_out)) {
+                    err = "loop_adapter: invalid model dimensions for target " + std::to_string(t);
+                    st.reset();
+                    return false;
+                }
+                const float* shared_a =
+                    (p > 1) ? st.core_loras[((size_t) 0 * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t].a
+                            : nullptr;
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
-                                        rem_idx, per_pass_cond, max_slot, dst, err)) {
+                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), exp_in, exp_out,
+                                        cfg.lora_alpha, p_idx, rem_idx, per_pass_cond, max_slot, shared_a, dst,
+                                        err)) {
                     st.reset();
                     return false;
                 }
@@ -831,9 +1104,15 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     for (int j = 0; j < cfg.coda_lora_layers; ++j) {
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+            int64_t exp_in = 0, exp_out = 0;
+            if (!expected_target_dims((LoopTarget) t, dims, exp_in, exp_out)) {
+                err = "loop_adapter: invalid model dimensions for target " + std::to_string(t);
+                st.reset();
+                return false;
+            }
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
-                                    max_slot, dst, err)) {
+            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), exp_in, exp_out,
+                                    cfg.lora_alpha, -1, -1, false, max_slot, nullptr, dst, err)) {
                 st.reset();
                 return false;
             }
@@ -844,21 +1123,40 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
     }
 
-    // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
+    // 5. Fixed scratch buffers + isolated cuBLAS handles & workspaces (main vs shared-expert stream)
     st.max_f16_in_dim = max_in_dim;
     st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
     st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
     st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
+    st.d_sh_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
     st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+    st.d_blas_ws = st.alloc_dev(kCublasWsBytes, err);
+    st.d_sh_blas_ws = st.alloc_dev(kCublasWsBytes, err);
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_sh_f16_tmp || !st.d_ws_ns || !st.d_ws_na ||
+        !st.d_ws_rms || !st.d_blas_ws || !st.d_sh_blas_ws) {
         st.reset();
         return false;
     }
-    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
-        st.blas = nullptr;  // graceful fallback to custom kernels
-    }
+    auto init_blas = [&](cublasHandle_t& handle, void* ws, const char* label) {
+        cublasStatus_t st_c = cublasCreate(&handle);
+        if (st_c != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "loop_adapter: cublasCreate(%s) failed (%d), falling back to custom kernels\n",
+                         label, (int) st_c);
+            handle = nullptr;
+            return;
+        }
+        st_c = cublasSetWorkspace(handle, ws, kCublasWsBytes);
+        if (st_c != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "loop_adapter: cublasSetWorkspace(%s) failed (%d), falling back to custom kernels\n",
+                         label, (int) st_c);
+            cublasDestroy(handle);
+            handle = nullptr;
+        }
+    };
+    init_blas(st.blas, st.d_blas_ws, "main");
+    init_blas(st.sh_blas, st.d_sh_blas_ws, "shared_expert");
 
     cfg.total_lora_hooks = total_hooks;
     st.ready = true;
@@ -869,10 +1167,24 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
+uint64_t LoopAdapter::identity_hash() const {
+    if (!loaded()) return 0;
+    uint64_t h = 14695981039346656037ull;
+    const float omega_norm = (cd_omega == 0.0f) ? 0.0f : cd_omega;
+    uint32_t omega_bits = 0;
+    std::memcpy(&omega_bits, &omega_norm, sizeof(omega_bits));
+    fnv1a_update(h, &adapter_hash, sizeof(adapter_hash));
+    fnv1a_update(h, &num_passes, sizeof(num_passes));
+    fnv1a_update(h, &core_start, sizeof(core_start));
+    fnv1a_update(h, &core_end, sizeof(core_end));
+    fnv1a_update(h, &coda_lora_layers, sizeof(coda_lora_layers));
+    fnv1a_update(h, &omega_bits, sizeof(omega_bits));
+    return (h == 0) ? 1ull : h;
+}
+
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;
-    const LoopAdapterStore& st = current_store();
-    if (!st.ready) return nullptr;
+    const LoopAdapterStore& st = require_ready_store();
     const int ti = (int) target;
     if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
     if (pass >= 1 && pass < num_passes && layer >= core_start && layer < core_end) {
@@ -891,13 +1203,19 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 }
 
 void loop_adapter_free() {
+    std::lock_guard<std::mutex> lk(g_load_mu);
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
+    g_dims = LoopModelDims{};
 }
 
-bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
-    loop_adapter_free();
+bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, const LoopModelDims& dims,
+                       std::string& summary, std::string& err) {
+    std::lock_guard<std::mutex> lk(g_load_mu);
+    for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
+    g_pub = LoopAdapter{};
+    g_dims = LoopModelDims{};
+
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
         return false;
@@ -906,14 +1224,22 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         err = "loop_adapter: --loop-passes > 8 is not supported";
         return false;
     }
+    if (!std::isfinite(cd_omega)) {
+        err = "loop_adapter: --loop-cd-omega must be finite";
+        return false;
+    }
+    if (dims.n_layers <= 0 || dims.n_embd <= 0 || dims.hc <= 0) {
+        err = "loop_adapter: invalid model dimensions";
+        return false;
+    }
 
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
-    cfg.n_layers = n_layers;
-    cfg.n_embd = n_embd;
-    cfg.hc = hc;
-    cfg.hc_dim = n_embd * hc;
+    cfg.n_layers = dims.n_layers;
+    cfg.n_embd = dims.n_embd;
+    cfg.hc = dims.hc;
+    cfg.hc_dim = dims.n_embd * dims.hc;
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
 
@@ -926,52 +1252,65 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         if (jf) {
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
-            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
-                };
-                auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
-                };
-                auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
-                };
-                auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
-                };
-                get_int("core_start", cfg.core_start);
-                get_int("core_end", cfg.core_end);
-                get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
-                get_flt("lora_alpha", cfg.lora_alpha);
-                get_bool("per_pass_conditioning", per_pass_cond);
-                get_str("mode", cfg.mode);
+            if (!parse_json(jtxt, jroot) || jroot.type != JsonVal::kObj) {
+                err = "loop_adapter: invalid sidecar JSON in " + jpath;
+                return false;
             }
+            auto get_int = [&](const char* k, int& dst) {
+                auto it = jroot.obj.find(k);
+                if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+            };
+            auto get_flt = [&](const char* k, float& dst) {
+                auto it = jroot.obj.find(k);
+                if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+            };
+            auto get_bool = [&](const char* k, bool& dst) {
+                auto it = jroot.obj.find(k);
+                if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+            };
+            auto get_str = [&](const char* k, std::string& dst) {
+                auto it = jroot.obj.find(k);
+                if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+            };
+            get_int("core_start", cfg.core_start);
+            get_int("core_end", cfg.core_end);
+            get_int("coda_lora_layers", cfg.coda_lora_layers);
+            get_int("t_max", cfg.t_max);
+            get_flt("lora_alpha", cfg.lora_alpha);
+            get_bool("per_pass_conditioning", per_pass_cond);
+            get_str("mode", cfg.mode);
         }
     }
 
-    if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
+    if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > dims.n_layers) {
         err = "loop_adapter: invalid core range [" + std::to_string(cfg.core_start) + ", " +
-              std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(n_layers);
+              std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(dims.n_layers);
         return false;
     }
     if (cfg.mode != "gated_workspace") {
         err = "loop_adapter: only mode='gated_workspace' is currently implemented (got '" + cfg.mode + "')";
         return false;
     }
+    if (cfg.t_max < 2) {
+        std::fprintf(stderr, "loop_adapter: warning: sidecar t_max=%d < 2, pass-slot clamping disabled\n", cfg.t_max);
+    } else if (num_passes > cfg.t_max) {
+        std::fprintf(stderr,
+                     "loop_adapter: warning: num_passes=%d exceeds trained t_max=%d; pass slots will clamp\n",
+                     num_passes, cfg.t_max);
+    }
 
     std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
+    uint64_t file_hash = 0;
+    if (!load_safetensors_cpu(safetensors_path, tensors, file_hash, err)) return false;
+    cfg.adapter_hash = file_hash;
 
-    const int dev = current_dev();
-    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    int dev = -1;
+    if (!current_dev_checked(dev, err)) return false;
+    if (!upload_to_store(g_stores[dev], dev, tensors, dims, cfg, per_pass_cond, err)) return false;
 
     cfg.is_loaded = true;
     g_pub = cfg;
+    g_dims = dims;
     g_per_pass_cond = per_pass_cond;
 
     char buf[256];
@@ -983,21 +1322,28 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 }
 
 bool loop_adapter_replicate(std::string& err) {
+    std::lock_guard<std::mutex> lk(g_load_mu);
     if (!g_pub.loaded()) return true;
-    const int dev = current_dev();
+    int dev = -1;
+    if (!current_dev_checked(dev, err)) return false;
     if (g_stores[dev].ready) return true;
     std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
+    uint64_t file_hash = 0;
+    if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, file_hash, err)) return false;
+    if (file_hash != g_pub.adapter_hash) {
+        err = "loop_adapter: checkpoint file changed on disk between primary load and replicate";
+        return false;
+    }
     LoopAdapter cfg_copy = g_pub;
-    return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
+    return upload_to_store(g_stores[dev], dev, tensors, g_dims, cfg_copy, g_per_pass_cond, err);
 }
 
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
+    if (!la.loaded() || layer_lo > la.core_start || layer_hi < la.core_end) return 0;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     int64_t n_core_gdn = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
+    for (int64_t l = la.core_start; l < la.core_end; ++l) {
         if ((l % I) != (I - 1)) ++n_core_gdn;
     }
     return n_core_gdn * (int64_t) la.extra_passes();
@@ -1005,10 +1351,10 @@ int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
 
 int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
+    if (!la.loaded() || layer_lo > la.core_start || layer_hi < la.core_end) return 0;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     int64_t n_core_qsa = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
+    for (int64_t l = la.core_start; l < la.core_end; ++l) {
         if ((l % I) == (I - 1)) ++n_core_qsa;
     }
     return n_core_qsa * (int64_t) la.extra_passes();
@@ -1072,7 +1418,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
                 else s.gdn_slot = next_extra_gdn++;
                 s.run_workspace_entry = (i == 0);
                 s.run_cross_pass_mixer = true;
-                s.save_mprev_after = (i == la.core_len() - 1);
+                s.save_mprev_after = (i == la.core_len() - 1) && (p < la.num_passes - 1 || la.cd_omega != 0.0f);
                 out.push_back(s);
             }
         }
@@ -1105,8 +1451,11 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
                           void* stream) {
     const LoopAdapter& la = g_pub;
     if (!la.loaded() || n_tok <= 0) return;
-    LoopAdapterStore& st = current_store();
-    if (!st.ready) return;
+    LoopAdapterStore& st = require_ready_store();
+    if (pass_idx < 0 || pass_idx >= la.extra_passes() ||
+        (size_t) pass_idx >= st.we.gs_eff.size() || (size_t) pass_idx >= st.we.gm_eff.size()) {
+        throw std::runtime_error("loop_workspace_entry: pass_idx out of range");
+    }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
@@ -1114,7 +1463,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const int rank = la.entry_rank;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas) cublasSetStream(st.blas, cs);
+    if (use_blas) check_cublas(cublasSetStream(st.blas, cs), "cublasSetStream(workspace_entry)");
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1124,26 +1473,35 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
 
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+        check_cuda_launch("workspace_entry norm_s");
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
+        check_cuda_launch("workspace_entry norm_a");
         if (use_blas) {
             // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
-                        st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
-                        st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank);
+            check_cublas(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a,
+                                     2 * hc_dim, st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank),
+                         "cublasSgemm(entry_a_left)");
+            check_cublas(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one,
+                                     st.we.entry_a + hc_dim, 2 * hc_dim, st.d_ws_na, hc_dim, &one, st.d_lora_tmp,
+                                     rank),
+                         "cublasSgemm(entry_a_right)");
             // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
-                        rank, &zero, st.d_ws_na, hc_dim);
+            check_cublas(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank,
+                                     st.d_lora_tmp, rank, &zero, st.d_ws_na, hc_dim),
+                         "cublasSgemm(entry_b)");
             workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
+            check_cuda_launch("workspace_combine_delta");
         } else {
             workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
+            check_cuda_launch("workspace_proj_a");
             workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            check_cuda_launch("workspace_combine");
         }
     }
 }
@@ -1152,17 +1510,26 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                            void* stream) {
     const LoopAdapter& la = g_pub;
     if (!la.loaded() || n_tok <= 0) return;
-    LoopAdapterStore& st = current_store();
-    if (!st.ready) return;
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    LoopAdapterStore& st = require_ready_store();
+    if (core_step < 0 || (size_t) core_step >= st.mixers.size()) {
+        throw std::runtime_error("loop_cross_pass_mixer: core_step out of range");
+    }
     const auto& mx = st.mixers[(size_t) core_step];
+    if (pass_idx < 0 || pass_idx >= la.extra_passes() ||
+        (size_t) pass_idx >= mx.g_eff.size() || (size_t) pass_idx >= mx.dk_eff.size()) {
+        throw std::runtime_error("loop_cross_pass_mixer: pass_idx out of range");
+    }
+    if (mx.rank <= 0 || mx.rank > kMaxRank) {
+        throw std::runtime_error("loop_cross_pass_mixer: invalid mixer rank");
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
-    const int rank = la.mixer_rank;
+    const int rank = mx.rank;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas) cublasSetStream(st.blas, cs);
+    if (use_blas) check_cublas(cublasSetStream(st.blas, cs), "cublasSetStream(cross_pass_mixer)");
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1172,19 +1539,25 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
 
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+        check_cuda_launch("cross_pass_mixer norm");
         if (use_blas) {
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
-                        hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
-                        &zero, st.d_ws_na, hc_dim);
+            check_cublas(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim,
+                                     st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank),
+                         "cublasSgemm(mix_a)");
+            check_cublas(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank,
+                                     st.d_lora_tmp, rank, &zero, st.d_ws_na, hc_dim),
+                         "cublasSgemm(mix_b)");
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            check_cuda_launch("mixer_combine_delta");
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
+            check_cuda_launch("mixer_proj_a");
             mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
+            check_cuda_launch("mixer_combine");
         }
     }
 }
@@ -1193,30 +1566,35 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
                    int n_tok, void* stream) {
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
-    LoopAdapterStore& st = current_store();
+    LoopAdapterStore& st = require_ready_store();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    cublasHandle_t handle = is_sh ? st.sh_blas : st.blas;
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const bool use_blas = (n_tok >= kCublasMinTok && handle != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas) cublasSetStream(st.blas, cs);
+    if (use_blas) check_cublas(cublasSetStream(handle, cs), "cublasSetStream(lora_add)");
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
-                        &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
-                        lp->rank, &one, yp, y_ld);
+            check_cublas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a,
+                                     lp->in_dim, xp, x_ld, &zero, tmp, lp->rank),
+                         "cublasSgemm(lora_a)");
+            check_cublas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff,
+                                     lp->rank, tmp, lp->rank, &one, yp, y_ld),
+                         "cublasSgemm(lora_b)");
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
+            check_cuda_launch("lora_proj_a_f32");
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            check_cuda_launch("lora_proj_b_add");
         }
     }
 }
@@ -1225,15 +1603,17 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
                        LoopTarget target, int n_tok, void* stream) {
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
-    LoopAdapterStore& st = current_store();
+    LoopAdapterStore& st = require_ready_store();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
+    float* f16_tmp = is_sh ? st.d_sh_f16_tmp : st.d_f16_tmp;
+    cublasHandle_t handle = is_sh ? st.sh_blas : st.blas;
+    const bool use_blas = (n_tok >= kCublasMinTok && handle != nullptr && f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas) cublasSetStream(st.blas, cs);
+    if (use_blas) check_cublas(cublasSetStream(handle, cs), "cublasSetStream(lora_add_f16)");
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1241,17 +1621,22 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
             const size_t total = (size_t) nt * (size_t) lp->in_dim;
-            f16_to_f32_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(xp, x_ld, st.d_f16_tmp,
+            f16_to_f32_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(xp, x_ld, f16_tmp,
                                                                                      lp->in_dim, nt);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
-                        st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
-                        lp->rank, &one, yp, y_ld);
+            check_cuda_launch("f16_to_f32_rows");
+            check_cublas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a,
+                                     lp->in_dim, f16_tmp, lp->in_dim, &zero, tmp, lp->rank),
+                         "cublasSgemm(lora_a_f16)");
+            check_cublas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff,
+                                     lp->rank, tmp, lp->rank, &one, yp, y_ld),
+                         "cublasSgemm(lora_b_f16)");
         } else {
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
+            check_cuda_launch("lora_proj_a_f16");
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            check_cuda_launch("lora_proj_b_add_f16");
         }
     }
 }
@@ -1262,13 +1647,25 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
     const int n = n_tok * hv;
     gdn_ab_epilogue_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
         alpha, beta, dt, ssm_a, gate_out, beta_out, hv, n_tok);
+    check_cuda_launch("loop_gdn_ab_epilogue");
 }
 
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream) {
     const LoopAdapter& la = g_pub;
     if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
-    loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
+    if (!std::isfinite(omega)) {
+        throw std::runtime_error("loop_cd_hidden: non-finite omega");
+    }
+    (void) require_ready_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const size_t hc_dim = (size_t) la.hc_dim;
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const size_t off = (size_t) t0 * hc_dim;
+        loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) nt), 256, 0, cs>>>(
+            m_cur + off, m_ref + off, R_out + off, omega, (int) la.n_embd, (int) la.hc);
+        check_cuda_launch("loop_cd_hidden");
+    }
 }
 
 }  // namespace strata::kernels

@@ -136,6 +136,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <optional>
 #include <future>
 #include <new>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -846,6 +847,7 @@ struct Options {
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    bool loop_passes_set = false;
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
@@ -2909,8 +2911,29 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
-        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
-        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+        else if (a == "--loop-passes") {
+            const char* s = next("--loop-passes");
+            char* ep = nullptr;
+            errno = 0;
+            const long v = std::strtol(s, &ep, 10);
+            if (errno != 0 || ep == s || *ep != '\0' || v < 2 || v > 8) {
+                std::fprintf(stderr, "--loop-passes: expected integer in 2..8, got '%s'\n", s);
+                return 2;
+            }
+            o.loop_passes = (int) v;
+            o.loop_passes_set = true;
+        }
+        else if (a == "--loop-cd-omega") {
+            const char* s = next("--loop-cd-omega");
+            char* ep = nullptr;
+            errno = 0;
+            const float v = std::strtof(s, &ep);
+            if (errno != 0 || ep == s || *ep != '\0' || !std::isfinite(v)) {
+                std::fprintf(stderr, "--loop-cd-omega: expected finite float, got '%s'\n", s);
+                return 2;
+            }
+            o.loop_cd_omega = v;
+        }
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -4001,9 +4024,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;
         }
-        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        const int passes = o.loop_passes_set ? o.loop_passes : 2;
+        strata::kernels::LoopModelDims loop_dims{
+            g.n_layers, g.n_embd, g.hc, g.ssm_conv_channels, g.ssm_value_dim, g.ssm_v_heads,
+            g.n_head, g.n_head_kv, g.head_dim, g.n_expert, g.n_ff,
+        };
         std::string loop_sum, loop_err;
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, loop_dims,
                                                 loop_sum, loop_err)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
@@ -10268,6 +10295,11 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                if (strata::kernels::loop_adapter().loaded()) {
+                    const auto& la = strata::kernels::loop_adapter();
+                    c.switches.push_back({"loop_identity", (int64_t) la.identity_hash()});
+                    c.switches.push_back({"loop_passes", (int64_t) la.num_passes});
+                }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
