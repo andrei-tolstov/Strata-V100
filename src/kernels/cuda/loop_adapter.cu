@@ -1566,6 +1566,12 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
                    int n_tok, void* stream) {
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
+    if (x_ld < lp->in_dim || y_ld < lp->out_dim) {
+        throw std::runtime_error("loop_adapter: invalid stride for target " + std::to_string((int) target) +
+                                 " (x_ld=" + std::to_string(x_ld) + ", in_dim=" + std::to_string(lp->in_dim) +
+                                 ", y_ld=" + std::to_string(y_ld) + ", out_dim=" + std::to_string(lp->out_dim) +
+                                 ")");
+    }
     LoopAdapterStore& st = require_ready_store();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool is_sh =
@@ -1603,6 +1609,12 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
                        LoopTarget target, int n_tok, void* stream) {
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
+    if (x_ld < lp->in_dim || y_ld < lp->out_dim) {
+        throw std::runtime_error("loop_adapter: invalid stride for target " + std::to_string((int) target) +
+                                 " (x_ld=" + std::to_string(x_ld) + ", in_dim=" + std::to_string(lp->in_dim) +
+                                 ", y_ld=" + std::to_string(y_ld) + ", out_dim=" + std::to_string(lp->out_dim) +
+                                 ")");
+    }
     LoopAdapterStore& st = require_ready_store();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool is_sh =
