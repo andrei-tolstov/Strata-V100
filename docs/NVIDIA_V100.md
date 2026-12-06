@@ -2,7 +2,9 @@
 
 Upstream Strata's ready-made engine and support matrix start at compute capability 7.5 (RTX 20).
 A V100 (7.0) runs the same engine compiled for it. This fork publishes a Linux x86-64
-CUDA 12.8 `sm_70` engine in [release v0.1.45.14](https://github.com/jmnargi/Strata-V100/releases/tag/v0.1.45.14).
+CUDA 12.8 `sm_70` engine in [release v0.1.45.15](https://github.com/jmnargi/Strata-V100/releases/tag/v0.1.45.15).
+That release also carries a `q4_lite` build of the same source for Qwen4-35B-A3B; the default archive is the
+Flash-Next engine and is unchanged.
 It is community-tested, not an upstream-supported build. The binary needs an AVX2 CPU
 and the CUDA 12 runtime libraries; it does not include models, the server or the vision encoder.
 It also needs glibc 2.38 or newer and libstdc++ with `GLIBCXX_3.4.32`.
@@ -10,6 +12,12 @@ Build from source for other platforms or a mix of GPU architectures. The measure
 below state their hardware and do not establish performance on every V100 system.
 
 For the separate Inkling 2 Mini Q4 engine, see [Inkling 2 Mini on two V100s](INKLING2_V100.md).
+
+For Qwen4-35B-A3B (the `q4_lite` shape), see [Qwen4-35B-A3B on a Tesla V100](QWEN4_35B_A3B_V100.md): build
+with `-DSTRATA_GEOMETRY=q4_lite` and serve the Unsloth UD-Q4_K_S GGUF after a one-time conversion. On one
+V100 at PCIe 3.0 x4 it decodes chat at 58.5 tok/s and reads 3.2K/12.7K prompts at 167.9/222.8 tok/s. The
+page has the recipe, the measured table, and the current limit (the batched prompt path is not correct at
+this shape yet, so prompts are read through the decode windows).
 
 ## Hy4-Flash Maya-S
 
