@@ -3265,6 +3265,32 @@ def engine_args(cfg: dict) -> list[str]:
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
+    loop_adapter = os.environ.get("STRATA_LOOP_ADAPTER", "").strip()
+    if loop_adapter and "--loop-adapter" not in args:
+        if not os.path.isfile(loop_adapter):
+            raise FileNotFoundError(
+                f"STRATA_LOOP_ADAPTER={loop_adapter!r} does not exist inside container (check volume mount)"
+            )
+        args += ["--loop-adapter", loop_adapter]
+    if "--loop-adapter" in args:
+        loop_passes = os.environ.get("STRATA_LOOP_PASSES", "").strip()
+        if loop_passes and "--loop-passes" not in args:
+            try:
+                lp = int(loop_passes)
+            except ValueError as exc:
+                raise ValueError(f"STRATA_LOOP_PASSES must be an integer in 2..8, got {loop_passes!r}") from exc
+            if lp < 2 or lp > 8:
+                raise ValueError(f"STRATA_LOOP_PASSES must be in 2..8, got {lp}")
+            args += ["--loop-passes", str(lp)]
+        loop_cd_omega = os.environ.get("STRATA_LOOP_CD_OMEGA", "").strip()
+        if loop_cd_omega and "--loop-cd-omega" not in args:
+            try:
+                om = float(loop_cd_omega)
+            except ValueError as exc:
+                raise ValueError(f"STRATA_LOOP_CD_OMEGA must be a finite float, got {loop_cd_omega!r}") from exc
+            if not math.isfinite(om):
+                raise ValueError(f"STRATA_LOOP_CD_OMEGA must be finite, got {loop_cd_omega!r}")
+            args += ["--loop-cd-omega", loop_cd_omega]
     return learned_profile_args(cfg, args)
 
 

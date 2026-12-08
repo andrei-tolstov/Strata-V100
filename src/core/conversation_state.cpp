@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -131,8 +132,11 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
     const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
-    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
-        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
+    // a looped adapter's extra passes carve their own rows after the stage's base range
+    const int64_t x_gdn = strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval);
+    const int64_t x_qsa = strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
+    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn + x_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
+        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa + x_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
     // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
@@ -328,6 +332,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.terminal_from = 0;
     captured.geometry = conversation_geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.loop_identity = strata::kernels::loop_adapter().identity_hash();
     if (view.live_state) captured.live = *view.live_state;
     else { captured.live.ids = view.ids; captured.live.imgs = view.images; }
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
@@ -355,6 +360,7 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     SavedConversation captured;
     captured.geometry = conversation_geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.loop_identity = strata::kernels::loop_adapter().identity_hash();
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
@@ -408,6 +414,8 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     // an image holds exactly one carve's running state and K/V: same layer range or nothing
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
+    if (image.loop_identity != strata::kernels::loop_adapter().identity_hash())
+        return fail(error, "snapshot loop adapter mismatch");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
@@ -464,6 +472,7 @@ bool conversation_stage_save(SavedConversation& image, const ConversationView& v
     SavedConversation captured;
     captured.terminal_from = 0;   // a fresh capture: the caller records its input boundary
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.loop_identity = strata::kernels::loop_adapter().identity_hash();
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     captured.cvec = view.cvec; captured.checkpoints = view.checkpoints;
     const size_t layers = owned_qsa(ss);
@@ -482,6 +491,8 @@ bool conversation_stage_validate(const SavedConversation& image, const SessionSt
     if (image.geometry != conversation_geometry_key(g)) return fail(error, "incompatible runtime geometry");
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
+    if (image.loop_identity != strata::kernels::loop_adapter().identity_hash())
+        return fail(error, "snapshot loop adapter mismatch");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
@@ -552,6 +563,7 @@ bool conversation_disk_delta_save(SavedConversation& out, const ConversationView
     out.geometry = conversation_geometry_key(g);
     out.layer_lo = ss.layer_lo;
     out.layer_hi = ss.layer_hi;
+    out.loop_identity = strata::kernels::loop_adapter().identity_hash();
     out.cvec = view.cvec;
     // The live checkpoint's ids are the SLICE after first_token: the store concatenates the chain's
     // slices back into the full token list on read, and the merged image validates normally.

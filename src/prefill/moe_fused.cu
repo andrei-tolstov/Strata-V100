@@ -1,3 +1,4 @@
+#include "strata/core/geometry.hpp"
 // src/prefill/moe_fused.cu - see include/strata/prefill/moe_fused.hpp (#136: the Q2_0 pack's prompt experts on
 // Strata's own int8 tensor-core kernels, with the grouping on the GPU).
 //
@@ -677,6 +678,7 @@ bool available() { return dev_info().cc >= 75; }
 // close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf); STRATA_PF_FUSED=0 keeps MMQ.  The native packs' kernels
 // (moe_fused_iq) stay opt-in: STRATA_PF_FUSED=1 (requested()).
 bool enabled() {
+    if constexpr (strata::core::kCompiledGeometry.n_embd != 2560 || strata::core::kCompiledGeometry.n_ff != 640) return false;
     static const bool env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
 #if defined(__HIPCC__)
