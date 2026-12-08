@@ -161,7 +161,9 @@ bool build_nodemask(const std::vector<int>& nodes, std::vector<unsigned long>& m
     const size_t words = ((size_t) max_id + kWordBits) / kWordBits;
     mask.assign(std::max<size_t>(1, words), 0UL);
     for (int n : nodes) mask[(size_t) n / kWordBits] |= (1UL << ((size_t) n % kWordBits));
-    maxnode_out = (unsigned long) (max_id + 1);
+    // Linux mbind(2)/set_mempolicy(2) kernel contract: get_nodes() reads (maxnode - 1) bits,
+    // so encoding node ID `max_id` requires maxnode >= max_id + 2 (maxnode == 1 means 0 bits -> EINVAL on node 0).
+    maxnode_out = (unsigned long) (max_id + 2);
     return true;
 }
 
@@ -634,7 +636,17 @@ static bool mbind_page_range(uintptr_t start, uintptr_t end, const std::vector<i
     unsigned long maxnode = 0;
     if (!build_nodemask(nodes, mask, maxnode)) return false;
     const unsigned flags = move_pages ? MPOL_MF_MOVE : 0U;
-    return syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, flags) == 0;
+    if (syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, flags) == 0) {
+        return true;
+    }
+    // DMA-pinned (cudaHostRegister) or mlocked pages cannot be migrated by MPOL_MF_MOVE (kernel returns EIO/EBUSY/EINVAL).
+    // Fall back to setting the VMA policy without migration (flags=0) so placement succeeds when pages are already local.
+    if (move_pages && (errno == EIO || errno == EBUSY || errno == EINVAL)) {
+        if (syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, 0U) == 0) {
+            return true;
+        }
+    }
+    return false;
 #else
     (void) start; (void) end; (void) nodes; (void) move_pages;
     return false;
@@ -761,6 +773,12 @@ std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t b
 
     if (plan.mode == HostNumaMode::Isolate || plan.mode == HostNumaMode::Mirror) {
         p->mbind_ok = bind_memory_nodes(base, bytes, {plan.primary_node}, true);
+        // If mbind on the primary pinned/driver VMA was still refused, allow mirror creation when the primary arena
+        // is already resident on primary_node (e.g. via MPOL_PREFERRED / local first-touch).
+        if (!p->mbind_ok && plan.mode == HostNumaMode::Mirror &&
+            query_page_numa_node(base) == plan.primary_node) {
+            p->mbind_ok = true;
+        }
     } else {
         p->mbind_ok = bind_pinned_shards(base, bytes, plan.pinned_shards);
     }
