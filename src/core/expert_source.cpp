@@ -4321,8 +4321,9 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (complement_partial_ &&
         complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] > complement_pin_limit_) return false;
     // STRATA_NUMA_EXPERTS: the GPU only ever copies an expert that lives on its own NUMA node; a blob sharded
-    // onto a remote node is not page-locked for it, so it stays a CPU miss (see numa_blocks_gpu).
-    if (gpu_must_stay_numa_local(numa_placement_.get(), complement_host_ + (size_t) complement_offsets_[index]))
+    // onto a remote node is not page-locked for it, so it stays a CPU miss (see numa_blocks_gpu).  The gate reads
+    // the slot the blob will actually be read from (at_index), matching the partial-pin check above.
+    if (gpu_must_stay_numa_local(numa_placement_.get(), complement_host_ + (size_t) complement_offsets_[at_index]))
         return false;
     return true;
 }
@@ -4335,7 +4336,9 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     // defense in depth: pinned() already refuses a blob off the GPU's NUMA node under STRATA_NUMA_EXPERTS
-    if (gpu_must_stay_numa_local(numa_placement_.get(), complement_host_ + (size_t) complement_offsets_[index]))
+    const size_t gate_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
+    if (gpu_must_stay_numa_local(numa_placement_.get(),
+                                 complement_host_ + (size_t) complement_offsets_[gate_index]))
         return nullptr;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
