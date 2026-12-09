@@ -4335,12 +4335,15 @@ const uint8_t* FileExpertSource::pinned_blob(int64_t layer, int64_t expert) cons
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    // Exchange buffers are allocated outside the NUMA arena (cudaHostAlloc/malloc), so the NUMA gate does not
+    // apply to them: pinned() already returned true through its exchange branch, and the blob the GPU reads
+    // lives in the exchange buffer, not in a sharded arena page.
+    if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
     // defense in depth: pinned() already refuses a blob off the GPU's NUMA node under STRATA_NUMA_EXPERTS
     const size_t gate_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (gpu_must_stay_numa_local(numa_placement_.get(),
                                  complement_host_ + (size_t) complement_offsets_[gate_index]))
         return nullptr;
-    if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
         return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
