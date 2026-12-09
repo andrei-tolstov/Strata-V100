@@ -61,6 +61,10 @@ struct HostNumaPlan {
     int service_cpu = -1;
     std::vector<HostNumaNodePlan> node_plans;
     std::vector<HostNumaShard> pinned_shards;
+    /// True when the shards came from a per-node expert count (STRATA_NUMA_EXPERTS) instead of the free-RAM
+    /// proportional split.  The mode is then always Sharded, and numa_blocks_gpu() restricts every host-to-GPU
+    /// expert copy to blobs on the primary node (the GPU's own NUMA node).
+    bool expert_counts = false;
 
     int node_of_offset(size_t offset) const noexcept;
 };
@@ -68,6 +72,18 @@ struct HostNumaPlan {
 /// Parses STRATA_NUMA_POLICY=auto|isolate|sharded|mirror (default Auto).
 NumaPolicy parse_numa_policy(const char* value = nullptr) noexcept;
 const char* numa_mode_name(HostNumaMode mode) noexcept;
+
+/// Parses STRATA_NUMA_EXPERTS (comma/space separated non-negative counts, one per node, GPU node first; the last
+/// listed node takes every remaining expert).  Empty result = unset or no valid number.
+std::vector<uint32_t> parse_numa_expert_counts(const char* value = nullptr) noexcept;
+
+/// Maps the first counts[i] arena blobs (in slot order, any blob sizes) onto nodes[i]; the LAST node takes the
+/// remainder.  A zero count for node i < nodes.size()-1 yields no shard.  Returns shards covering [0, total)
+/// exactly; empty when nothing can be placed.
+std::vector<HostNumaShard> plan_expert_count_shards(const std::vector<uint64_t>& blob_sizes,
+                                                    const std::vector<int>& nodes,
+                                                    const std::vector<uint32_t>& counts,
+                                                    uint64_t page_size = 0);
 
 /// Parses a Linux sysfs-style NUMA hierarchy under `sys_base` (typically "/sys").
 /// Exposed for synthetic multi-socket unit testing.
@@ -137,5 +153,10 @@ struct NumaArenaPlacement {
 /// Applies `plan` to `[base, base + bytes)` (mbind Isolate/Sharded, or mbind + read-only mirrors for Mirror).
 std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t bytes, const HostNumaPlan& plan,
                                                             bool create_mirrors = true);
+
+/// The GPU gate: true when `blob_ptr` (inside a placed arena) may NOT be handed to the GPU.  Active only for a
+/// placement built from expert counts that mbind applied (Sharded + expert_counts + mbind_ok); otherwise always
+/// false, so the default placement never changes GPU behaviour.
+bool numa_blocks_gpu(const NumaArenaPlacement* np, const void* blob_ptr) noexcept;
 
 }  // namespace strata::kernels::cpu

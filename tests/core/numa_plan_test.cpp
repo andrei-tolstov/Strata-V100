@@ -79,6 +79,96 @@ static void test_policy_parsing() {
     CHECK(cpu::parse_numa_policy("unknown-value") == cpu::NumaPolicy::Auto);
 }
 
+static void test_expert_count_parsing() {
+    CHECK(cpu::parse_numa_expert_counts("").empty());
+    CHECK((cpu::parse_numa_expert_counts("48,16") == std::vector<uint32_t>{48, 16}));
+    CHECK((cpu::parse_numa_expert_counts(" 8 , 4 ,2 ") == std::vector<uint32_t>{8, 4, 2}));
+    CHECK((cpu::parse_numa_expert_counts("0,3") == std::vector<uint32_t>{0, 3}));
+    CHECK((cpu::parse_numa_expert_counts("1,,2") == std::vector<uint32_t>{1, 2}));  // repeated separators collapse
+    CHECK(cpu::parse_numa_expert_counts("abc").empty());       // garbage refuses the whole setting
+    CHECK(cpu::parse_numa_expert_counts("-1,2").empty());      // negative refused
+    CHECK(cpu::parse_numa_expert_counts("1,x").empty());
+    CHECK(cpu::parse_numa_expert_counts(",").empty());
+}
+
+static void test_expert_count_shards() {
+    constexpr uint64_t kPage = 4096;
+    // 6 equal blobs over 2 nodes, counts 4/2: node A gets the first 4, node B the rest.
+    std::vector<uint64_t> blobs(6, kPage);
+    auto sh = cpu::plan_expert_count_shards(blobs, {0, 1}, {4, 2}, kPage);
+    CHECK(sh.size() == 2);
+    CHECK(sh[0].numa_node == 0 && sh[0].offset == 0 && sh[0].bytes == 4 * kPage);
+    CHECK(sh[1].numa_node == 1 && sh[1].offset == 4 * kPage && sh[1].bytes == 2 * kPage);
+
+    // The LAST node takes the remainder: counts may be shorter than the node list.
+    sh = cpu::plan_expert_count_shards(blobs, {0, 1, 2}, {1}, kPage);
+    CHECK(sh.size() == 2);
+    CHECK(sh[0].numa_node == 0 && sh[0].bytes == kPage);
+    CHECK(sh[1].numa_node == 2 && sh[1].bytes == 5 * kPage);
+
+    // A zero count for a non-final node yields no shard there; the next node starts at the boundary.
+    sh = cpu::plan_expert_count_shards(blobs, {0, 1}, {0, 6}, kPage);
+    CHECK(sh.size() == 1);
+    CHECK(sh[0].numa_node == 1 && sh[0].offset == 0 && sh[0].bytes == 6 * kPage);
+
+    // All-zero counts: the remainder still goes to the last listed node (the rule never leaves the arena unplaced).
+    sh = cpu::plan_expert_count_shards(blobs, {0, 1}, {0, 0}, kPage);
+    CHECK(sh.size() == 1);
+    CHECK(sh[0].numa_node == 1 && sh[0].bytes == 6 * kPage);
+
+    // Unequal blob sizes (native packs): boundaries follow the actual sizes.
+    const std::vector<uint64_t> mixed = {1000, 2000, 500, 4096, 1};
+    sh = cpu::plan_expert_count_shards(mixed, {0, 1}, {3, 2}, kPage);
+    CHECK(sh.size() == 2);
+    CHECK(sh[0].numa_node == 0 && sh[0].offset == 0 && sh[0].bytes == 3500);
+    CHECK(sh[1].numa_node == 1 && sh[1].offset == 3500 && sh[1].bytes == 4097);
+
+    // Total coverage is exact for every case.
+    uint64_t covered = 0;
+    for (const auto& s : sh) covered += s.bytes;
+    uint64_t total = 0;
+    for (uint64_t b : mixed) total += b;
+    CHECK(covered == total);
+
+    // Degenerate inputs place nothing.
+    CHECK(cpu::plan_expert_count_shards({}, {0}, {1}, kPage).empty());
+    CHECK(cpu::plan_expert_count_shards(blobs, {}, {1}, kPage).empty());
+    CHECK(cpu::plan_expert_count_shards(blobs, {0}, {}, kPage).empty());
+    CHECK(cpu::plan_expert_count_shards({0, 0}, {0, 1}, {1, 1}, kPage).empty());   // nothing to place
+}
+
+static void test_numa_blocks_gpu() {
+    std::vector<uint8_t> buf(2 * 8192, 0);
+    // No placement: nothing is blocked.
+    CHECK(!cpu::numa_blocks_gpu(nullptr, buf.data()));
+
+    cpu::NumaArenaPlacement np;
+    np.base = buf.data();
+    np.bytes = buf.size();
+    np.plan.mode = cpu::HostNumaMode::Sharded;
+    np.plan.primary_node = 0;
+    np.plan.pinned_shards = {
+        cpu::HostNumaShard{0, 8192, 0},
+        cpu::HostNumaShard{8192, 8192, 1},
+    };
+    // Without expert_counts the gate is off: the default placement never changes GPU behaviour.
+    CHECK(!cpu::numa_blocks_gpu(&np, buf.data()));
+    CHECK(!cpu::numa_blocks_gpu(&np, buf.data() + 8192));
+
+    // With expert_counts + mbind applied, a blob off the primary node is refused for the GPU.
+    np.plan.expert_counts = true;
+    np.mbind_ok = false;
+    CHECK(!cpu::numa_blocks_gpu(&np, buf.data() + 8192));   // mbind failed: gate stays off
+    np.mbind_ok = true;
+    CHECK(!cpu::numa_blocks_gpu(&np, buf.data()));           // primary node: allowed
+    CHECK(cpu::numa_blocks_gpu(&np, buf.data() + 8192));     // remote node: refused
+    CHECK(!cpu::numa_blocks_gpu(&np, nullptr));
+
+    // A non-sharded placement never gates, even with expert_counts set.
+    np.plan.mode = cpu::HostNumaMode::Isolate;
+    CHECK(!cpu::numa_blocks_gpu(&np, buf.data() + 8192));
+}
+
 static void test_synthetic_2p_planning() {
     const auto tmp = std::filesystem::temp_directory_path() / "strata_numa_plan_test_sysfs";
     std::error_code ec;
@@ -315,6 +405,9 @@ static void test_linux_node0_mbind() {
 
 int main() {
     test_policy_parsing();
+    test_expert_count_parsing();
+    test_expert_count_shards();
+    test_numa_blocks_gpu();
     test_synthetic_2p_planning();
     test_linux_node0_mbind();
     test_pool_numa_parity();

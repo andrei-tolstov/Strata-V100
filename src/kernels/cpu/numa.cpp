@@ -260,6 +260,76 @@ NumaPolicy parse_numa_policy(const char* value) noexcept {
     return NumaPolicy::Auto;
 }
 
+std::vector<uint32_t> parse_numa_expert_counts(const char* value) noexcept {
+    std::vector<uint32_t> out;
+    const char* raw = value != nullptr ? value : std::getenv("STRATA_NUMA_EXPERTS");
+    if (raw == nullptr || raw[0] == '\0') return out;
+    std::string text(raw);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t start = text.find_first_not_of(" ,\t\r\n", pos);
+        if (start == std::string::npos) break;
+        const size_t end = text.find_first_of(" ,\t\r\n", start);
+        const std::string token = text.substr(start, (end == std::string::npos ? text.size() : end) - start);
+        char* stop = nullptr;
+        const long v = std::strtol(token.c_str(), &stop, 10);
+        if (stop == token.c_str() || *stop != '\0' || v < 0 || v > UINT32_MAX) return std::vector<uint32_t>{};
+        out.push_back((uint32_t) v);
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return out;
+}
+
+std::vector<HostNumaShard> plan_expert_count_shards(const std::vector<uint64_t>& blob_sizes,
+                                                    const std::vector<int>& nodes,
+                                                    const std::vector<uint32_t>& counts,
+                                                    uint64_t page_size) {
+    std::vector<HostNumaShard> shards;
+    (void) page_size;   // the shards keep the blobs' natural boundaries; mbind rounds to pages itself
+    if (blob_sizes.empty() || nodes.empty() || counts.empty()) return shards;
+
+    // The LAST node listed takes every remaining expert: counts may be shorter than the node list.
+    uint64_t total = 0;
+    for (uint64_t b : blob_sizes) total += b;
+
+    // Byte pass: counts[i] is the NUMBER of experts placed on nodes[i], in slot order.  Walk the blobs, giving
+    // each to the current node's remaining quota; when a node's quota runs out move to the next count entry.
+    // Once every entry is used up the remainder goes to the LAST listed node, whatever the counts list's length.
+    shards.clear();
+    size_t entry = 0;
+    uint64_t remaining = entry < counts.size() ? (uint64_t) counts[entry] : 0;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < blob_sizes.size(); ++i) {
+        // Move to the next entry whenever the current one is exhausted (a zero-sized blob still consumes quota).
+        while (remaining == 0 && entry + 1 < counts.size()) {
+            ++entry;
+            remaining = (uint64_t) counts[entry];
+        }
+        const bool all_used = entry + 1 >= counts.size() && remaining == 0;
+        const int node = all_used ? nodes.back()
+                                  : (entry < nodes.size() ? nodes[entry] : nodes.back());
+        if (remaining > 0) --remaining;
+        if (blob_sizes[i] == 0) continue;
+        if (shards.empty() || shards.back().numa_node != node) {
+            shards.push_back(HostNumaShard{offset, blob_sizes[i], node});
+        } else {
+            shards.back().bytes += blob_sizes[i];
+        }
+        offset += blob_sizes[i];
+    }
+    shards.erase(std::remove_if(shards.begin(), shards.end(),
+                                [](const HostNumaShard& s) { return s.bytes == 0; }),
+                 shards.end());
+    return shards;
+}
+
+bool numa_blocks_gpu(const NumaArenaPlacement* np, const void* blob_ptr) noexcept {
+    if (np == nullptr || blob_ptr == nullptr) return false;
+    if (!np->plan.expert_counts || np->plan.mode != HostNumaMode::Sharded || !np->mbind_ok) return false;
+    return np->node_of_addr(blob_ptr) != np->plan.primary_node;
+}
+
 const char* numa_mode_name(HostNumaMode mode) noexcept {
     switch (mode) {
         case HostNumaMode::Isolate: return "isolate";
