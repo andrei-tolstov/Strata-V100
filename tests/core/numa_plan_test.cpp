@@ -12,6 +12,9 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -289,9 +292,31 @@ static void test_pool_numa_parity() {
 #endif
 }
 
+static void test_linux_node0_mbind() {
+#if defined(__linux__)
+    const auto topo = cpu::host_numa_topology();
+    if (topo.find(0) == nullptr) return;
+    const size_t len = 65536;
+    void* buf = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(buf != MAP_FAILED);
+    // Regression check for Linux mbind/set_mempolicy maxnode off-by-one on node 0 (maxnode must be >= max_id + 2).
+    CHECK(cpu::bind_memory_nodes(buf, len, {0}, false));
+    std::memset(buf, 0x5a, len);
+    CHECK(cpu::bind_memory_nodes(buf, len, {0}, true));
+    CHECK(cpu::query_page_numa_node(buf) == 0);
+    CHECK(cpu::query_page_numa_node((const uint8_t*) buf + len - 1) == 0);
+    {
+        cpu::ScopedThreadMemPolicy guard(0);
+        CHECK(guard.active());
+    }
+    munmap(buf, len);
+#endif
+}
+
 int main() {
     test_policy_parsing();
     test_synthetic_2p_planning();
+    test_linux_node0_mbind();
     test_pool_numa_parity();
     std::printf("numa_plan_test: PASS\n");
     return 0;
