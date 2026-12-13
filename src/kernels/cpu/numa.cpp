@@ -152,6 +152,7 @@ std::vector<int> current_allowed_cpus(uint32_t& quota_cpus_out) {
 }
 
 bool build_nodemask(const std::vector<int>& nodes, std::vector<unsigned long>& mask, unsigned long& maxnode_out) {
+    if (nodes.empty()) return false;
     int max_id = 0;
     for (int n : nodes) {
         if (n < 0 || n >= 1024) return false;
@@ -640,9 +641,17 @@ static bool mbind_page_range(uintptr_t start, uintptr_t end, const std::vector<i
         return true;
     }
     // DMA-pinned (cudaHostRegister) or mlocked pages cannot be migrated by MPOL_MF_MOVE (kernel returns EIO/EBUSY/EINVAL).
-    // Fall back to setting the VMA policy without migration (flags=0) so placement succeeds when pages are already local.
+    // Fall back to setting the VMA policy without migration (flags=0), but only report success when any already-resident
+    // pages at the range boundaries actually reside on one of the target nodes (avoids false positives on wrong-node DMA pages).
     if (move_pages && (errno == EIO || errno == EBUSY || errno == EINVAL)) {
         if (syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, 0U) == 0) {
+            const void* probes[2] = {(const void*) start, (const void*) (end - 1)};
+            for (const void* probe : probes) {
+                const int n = query_page_numa_node(probe);
+                if (n >= 0 && std::find(nodes.begin(), nodes.end(), n) == nodes.end()) {
+                    return false;
+                }
+            }
             return true;
         }
     }
@@ -776,7 +785,8 @@ std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t b
         // If mbind on the primary pinned/driver VMA was still refused, allow mirror creation when the primary arena
         // is already resident on primary_node (e.g. via MPOL_PREFERRED / local first-touch).
         if (!p->mbind_ok && plan.mode == HostNumaMode::Mirror &&
-            query_page_numa_node(base) == plan.primary_node) {
+            query_page_numa_node(base) == plan.primary_node &&
+            query_page_numa_node((const uint8_t*) base + (bytes - 1)) == plan.primary_node) {
             p->mbind_ok = true;
         }
     } else {
