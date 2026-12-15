@@ -92,6 +92,20 @@ static void test_expert_count_parsing() {
     CHECK((cpu::parse_numa_expert_counts("4294967295") == std::vector<uint32_t>{UINT32_MAX}));
     CHECK(cpu::parse_numa_expert_counts("1,x").empty());
     CHECK(cpu::parse_numa_expert_counts(",").empty());
+
+    // Single NUMA node parsing (STRATA_PLE_NUMA_NODE / STRATA_KV_NUMA_NODE / CLI flags).
+    CHECK(cpu::parse_numa_node(nullptr, "") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "auto") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "off") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "none") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "-1") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "0") == 0);
+    CHECK(cpu::parse_numa_node(nullptr, " 1 ") == 1);
+    CHECK(cpu::parse_numa_node(nullptr, "1023") == 1023);
+    CHECK(cpu::parse_numa_node(nullptr, "1024") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "+1") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "-2") == cpu::kNoNumaNode);
+    CHECK(cpu::parse_numa_node(nullptr, "node1") == cpu::kNoNumaNode);
 }
 
 static void test_expert_count_shards() {

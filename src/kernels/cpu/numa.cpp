@@ -283,6 +283,24 @@ std::vector<uint32_t> parse_numa_expert_counts(const char* value) noexcept {
     return out;
 }
 
+int parse_numa_node(const char* env_name, const char* value) noexcept {
+    const char* raw = value != nullptr ? value : (env_name != nullptr ? std::getenv(env_name) : nullptr);
+    if (raw == nullptr || raw[0] == '\0') return kNoNumaNode;
+    std::string text(raw);
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return kNoNumaNode;
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    const std::string token = text.substr(first, last - first + 1);
+    const std::string low = to_lower_ascii(token);
+    if (low == "auto" || low == "off" || low == "none" || low == "-1") return kNoNumaNode;
+    if (!std::isdigit((unsigned char) token[0])) return kNoNumaNode;
+    errno = 0;
+    char* stop = nullptr;
+    const unsigned long long v = std::strtoull(token.c_str(), &stop, 10);
+    if (errno == ERANGE || stop == token.c_str() || *stop != '\0' || v >= 1024ULL) return kNoNumaNode;
+    return (int) v;
+}
+
 std::vector<HostNumaShard> plan_expert_count_shards(const std::vector<uint64_t>& blob_sizes,
                                                     const std::vector<int>& nodes,
                                                     const std::vector<uint32_t>& counts,

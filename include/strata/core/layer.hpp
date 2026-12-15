@@ -293,6 +293,10 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// state's K/V in a windowed ring of that many cells over its own pinned host copy (the MTP drafter's layout,
 /// mtp.cpp), while the main layers still follow `qsa_set_kv_resident`; -1 forces a fully resident state.
 void qsa_set_kv_resident(int64_t cells);
+/// Linux: bind host-resident KV buffers (KV streaming under `--kv-resident` and the MTP drafter ring) to this NUMA
+/// node (-1 = OS default; also readable via `STRATA_KV_NUMA_NODE` when unset).
+void qsa_set_kv_numa_node(int node);
+int qsa_kv_numa_node();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

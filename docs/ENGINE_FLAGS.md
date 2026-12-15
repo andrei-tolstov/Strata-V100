@@ -82,6 +82,7 @@ The engine keeps the key-value (KV) state of each attention layer in VRAM by def
 |---|---|---|---|
 | `--kv` | `fp16\|int8\|q4_0\|k8v4\|tq3\|tq4\|tq6\|tq8` | `fp16` | KV storage; int8 halves the VRAM, q4_0 halves it again, tqN uses rotated codebooks; all but fp16 change the answers |
 | `--kv-resident` | `N` | `0` (all in VRAM) | keep N cells of each full-attention (QSA) layer in VRAM; the rest streams from pinned RAM |
+| `--kv-numa-node` | `N` | `-1` (OS default) | Linux (`--kv-resident`): bind host-resident KV cache buffers (streamed KV and MTP drafter ring) to NUMA node `N` (`0..1023`, or `auto`/`off`/`-1`); overrides `STRATA_KV_NUMA_NODE` |
 | `--kv-grow` | no value | off | the K/V takes VRAM only for the cells requests reach; needs `--expert-profile` |
 | `--no-kv-grow` | no value | off | turn the elastic K/V off; the same as the default |
 
@@ -401,6 +402,7 @@ differ there are listed in the table. See [QWEN36.md](QWEN36.md).
 | `--help` | no value | none | print the usage text to stderr and exit `0` |
 | `--version` | no value | none | print `strata 0.1.45.8` and exit `0` |
 | `--ple-io` | `direct\|mmap\|ram` | `direct` | PLE table reads: unbuffered SSD, mmap, or the whole table locked in RAM |
+| `--ple-numa-node` | `N` | `-1` (OS default) | Linux (`--ple-io ram`): bind the RAM-resident PLE table to NUMA node `N` (`0..1023`, or `auto`/`off`/`-1`) via anonymous `mbind(MPOL_BIND)` + `mlock`; overrides `STRATA_PLE_NUMA_NODE` |
 | `--ple-row-cache` | `N` | `1048576` rows | cache budget in rows of 90 B, held as whole pages; `0` = off |
 | `--ple-inflight` | `N` | `256` | outstanding PLE SSD reads; range `1..1024` |
 | `--ple-delay-us` | `U` | `0` (off) | fault injection: a row read completes no earlier than U microseconds |

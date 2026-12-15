@@ -16,6 +16,11 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #endif
+#if defined(__linux__)
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -245,6 +250,8 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
+    uint8_t* anon_buf = nullptr;
+    uint64_t anon_bytes = 0;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
     mutable uint64_t bytes_read = 0;
@@ -404,33 +411,102 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
 #else
         const uint64_t page = 4096;
-        const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
+        bool numa_bound = false;
+#if defined(__linux__) && defined(__NR_mbind)
+        if (io.numa_node >= 0 && io.numa_node < 1024 && need > 0) {
+            void* buf = mmap(nullptr, (size_t) need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (buf != MAP_FAILED) {
+                constexpr size_t kWordBits = sizeof(unsigned long) * 8;
+                const size_t words = ((size_t) io.numa_node + kWordBits) / kWordBits;
+                std::vector<unsigned long> mask(std::max<size_t>(1, words), 0UL);
+                mask[(size_t) io.numa_node / kWordBits] |= (1UL << ((size_t) io.numa_node % kWordBits));
+                const unsigned long maxnode = (unsigned long) (io.numa_node + 2);
+                if (syscall(__NR_mbind, buf, (size_t) need, MPOL_BIND, mask.data(), maxnode, 0U) == 0) {
+                    constexpr uint64_t kPiece = 64ull << 20;
+                    const uint64_t pieces = (need + kPiece - 1) / kPiece;
+                    const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                    std::atomic<uint64_t> next{0};
+                    auto copy_work = [&] {
+                        for (uint64_t i; (i = next.fetch_add(1)) < pieces;) {
+                            const uint64_t off = i * kPiece;
+                            const uint64_t len = std::min<uint64_t>(kPiece, need - off);
+                            std::memcpy((uint8_t*) buf + off, impl_->data + off, (size_t) len);
+                            const uintptr_t fa0 = ((uintptr_t) (impl_->data + off) + page - 1) & ~(uintptr_t) (page - 1);
+                            const uintptr_t fa1 = ((uintptr_t) (impl_->data + off + len)) & ~(uintptr_t) (page - 1);
+                            if (fa1 > fa0) (void) madvise((void*) fa0, fa1 - fa0, MADV_DONTNEED);
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    for (unsigned t = 0; t < threads; ++t) pool.emplace_back(copy_work);
+                    for (auto& t : pool) t.join();
+                    (void) mprotect(buf, (size_t) need, PROT_READ);
+                    delete impl_->file;
+                    impl_->file = nullptr;
+                    impl_->anon_buf = (uint8_t*) buf;
+                    impl_->anon_bytes = need;
+                    impl_->data = impl_->anon_buf;
+                    if (mlock(buf, (size_t) need) == 0) {
+                        impl_->locked = true;
+                    } else {
+                        std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay "
+                                             "resident on NUMA node %d but may be reclaimed\n",
+                                     std::strerror(errno), io.numa_node);
+                    }
+                    int n0 = -1, n1 = -1;
+#if defined(__NR_get_mempolicy)
+                    (void) syscall(__NR_get_mempolicy, &n0, nullptr, 0UL, buf, MPOL_F_NODE | MPOL_F_ADDR);
+                    (void) syscall(__NR_get_mempolicy, &n1, nullptr, 0UL, (uint8_t*) buf + (need - 1),
+                                   MPOL_F_NODE | MPOL_F_ADDR);
+#endif
+                    std::fprintf(stderr,
+                                 "strata: PLE table bound to NUMA node %d (%.2f GiB anonymous RAM, first/last page "
+                                 "nodes %d/%d)\n",
+                                 io.numa_node, (double) need / 1073741824.0, n0, n1);
+                    numa_bound = true;
+                } else {
+                    std::fprintf(stderr,
+                                 "strata: PLE table NUMA bind to node %d failed (%s): falling back to default "
+                                 "--ple-io ram\n",
+                                 io.numa_node, std::strerror(errno));
+                    munmap(buf, (size_t) need);
+                }
+            } else {
+                std::fprintf(stderr,
+                             "strata: PLE table anonymous mmap (%.2f GiB) for NUMA node %d failed (%s): falling back "
+                             "to default --ple-io ram\n",
+                             (double) need / 1073741824.0, io.numa_node, std::strerror(errno));
+            }
         }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
-        } else {
-            std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                 "but may be reclaimed\n", std::strerror(errno));
+#endif
+        if (!numa_bound) {
+            const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
+            const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
+            // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
+            // and mlock only pins them.
+            {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::thread> pool;
+                for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+                for (auto& t : pool) t.join();
+            }
+            if (mlock((const void*) a0, a1 - a0) == 0) {
+                impl_->locked = true;
+            } else {
+                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                     "but may be reclaimed\n", std::strerror(errno));
+            }
         }
 #endif
     }
@@ -480,6 +556,13 @@ void PleTable::close() {
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
+#if !defined(_WIN32)
+    if (impl_->anon_buf != nullptr && impl_->anon_bytes > 0) {
+        munmap(impl_->anon_buf, (size_t) impl_->anon_bytes);
+    }
+#endif
+    impl_->anon_buf = nullptr;
+    impl_->anon_bytes = 0;
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;

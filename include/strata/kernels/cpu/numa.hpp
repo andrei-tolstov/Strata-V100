@@ -77,6 +77,10 @@ const char* numa_mode_name(HostNumaMode mode) noexcept;
 /// listed node takes every remaining expert).  Empty result = unset or no valid number.
 std::vector<uint32_t> parse_numa_expert_counts(const char* value = nullptr) noexcept;
 
+/// Parses a single non-negative NUMA node id ([0, 1023]) from `value` (if non-null) or environment variable
+/// `env_name`.  Returns kNoNumaNode (-1) when unset, empty, "auto"/"off"/"-1", or invalid.
+int parse_numa_node(const char* env_name, const char* value = nullptr) noexcept;
+
 /// Maps the first counts[i] arena blobs (in slot order, any blob sizes) onto nodes[i]; the LAST node takes the
 /// remainder.  A zero count for node i < nodes.size()-1 yields no shard.  Returns shards covering [0, total)
 /// exactly; empty when nothing can be placed.

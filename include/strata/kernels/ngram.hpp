@@ -167,6 +167,10 @@ struct PleIoOptions {
     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
     /// the process working-set minimum plus VirtualLock on Windows; `locked()` reports the outcome.
     bool lock = false;
+    /// Linux `--ple-io ram` only: bind the RAM-resident PLE table to this NUMA node (-1 = OS default).
+    /// Copies the table into an anonymous mbind(MPOL_BIND) buffer so pages are guaranteed to live on the target
+    /// node even if the GGUF file was already cached in the page cache of another node.
+    int numa_node = -1;
     /// Direct mode with the I/O worker only: keep the SSD awake while rows are asked for - one page of the table
     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows
     /// (see PleReader::set_keepalive).
