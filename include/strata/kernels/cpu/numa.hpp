@@ -109,8 +109,14 @@ HostNumaPlan plan_host_numa(const NumaTopology& topo, int gpu_node, uint64_t pin
 
 /// Linux mbind / set_mempolicy / get_mempolicy wrappers (safe no-op returning false on non-Linux or seccomp refusal).
 bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, bool move_pages = true) noexcept;
-bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShard>& shards) noexcept;
+bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShard>& shards,
+                        bool move_pages = true) noexcept;
 int query_page_numa_node(const void* addr) noexcept;
+/// Samples resident pages across each shard (first, last, and interior points) via get_mempolicy(MPOL_F_NODE|MPOL_F_ADDR).
+/// Returns true when every sampled resident page lies on its shard's target NUMA node.  If `first_last_out` is non-null,
+/// appends `{first_page_node, last_page_node}` per shard.
+bool verify_numa_shards(const void* base, size_t bytes, const std::vector<HostNumaShard>& shards,
+                        std::vector<std::pair<int, int>>* first_last_out = nullptr) noexcept;
 
 /// RAII scope setting the calling thread's Linux MPOL_BIND policy and restoring its prior policy on exit.
 class ScopedThreadMemPolicy {
@@ -155,8 +161,10 @@ struct NumaArenaPlacement {
 };
 
 /// Applies `plan` to `[base, base + bytes)` (mbind Isolate/Sharded, or mbind + read-only mirrors for Mirror).
+/// When `prebound` is true, the caller already applied `mbind(MPOL_BIND, flags=0)` on the fresh anonymous mapping
+/// before faulting/pinning pages, so `mbind(..., MPOL_MF_MOVE)` is skipped.
 std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t bytes, const HostNumaPlan& plan,
-                                                            bool create_mirrors = true);
+                                                            bool create_mirrors = true, bool prebound = false);
 
 /// The GPU gate: true when `blob_ptr` (inside a placed arena) may NOT be handed to the GPU.  Active only for a
 /// placement built from expert counts that mbind applied (Sharded + expert_counts + mbind_ok); otherwise always

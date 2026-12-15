@@ -767,6 +767,8 @@ struct Options {
     /// Explicit pins remain protected. Matching requests replay only the suffix after a retained anchor.
     int prompt_cache = 6;
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+    int conversation_cache_numa_node = -1; // Linux: bind parked conversation buffers to NUMA node (-1 = env/default)
+    bool conversation_cache_numa_explicit = false;
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     /// --serve: the L3 disk tier for parked conversations (conversation_disk.hpp).  Both the directory and a
@@ -954,6 +956,8 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
+                 "  --conversation-cache-numa-node N  Linux (--serve): bind parked conversation cache buffers to NUMA\n"
+                 "                       node N (env: STRATA_CONVERSATION_CACHE_NUMA_NODE; -1 = OS default)\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
@@ -2845,6 +2849,11 @@ int main(int argc, char** argv) {
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+        else if (a == "--conversation-cache-numa-node") {
+            o.conversation_cache_numa_node =
+                strata::kernels::cpu::parse_numa_node(nullptr, next("--conversation-cache-numa-node"));
+            o.conversation_cache_numa_explicit = true;
+        }
         else if (a == "--conversation-cache-disk") o.conversation_cache_disk = next("--conversation-cache-disk");
         else if (a == "--conversation-cache-disk-gib" || a == "--conversation-cache-disk-slots" ||
                  a == "--conversation-cache-disk-min-free-mib") {
@@ -3410,6 +3419,14 @@ int main(int argc, char** argv) {
                      "strata generate: note: --kv-numa-node / STRATA_KV_NUMA_NODE=%d set without --kv-resident "
                      "(main KV cache stays in VRAM; only host-resident KV rings use NUMA node %d)\n",
                      kv_numa, kv_numa);
+    const int cc_numa = o.conversation_cache_numa_explicit
+        ? o.conversation_cache_numa_node
+        : strata::kernels::cpu::parse_numa_node("STRATA_CONVERSATION_CACHE_NUMA_NODE");
+    strata::core::set_conversation_cache_numa_node(cc_numa);
+    if (cc_numa >= 0) {
+        std::fprintf(stderr, "strata generate: conversation cache buffers bound to NUMA node %d%s\n",
+                     cc_numa, o.conversation_cache_mib <= 0 ? " (note: --conversation-cache-mib is 0)" : "");
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.

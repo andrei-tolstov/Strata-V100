@@ -426,6 +426,47 @@ static void test_linux_node0_mbind() {
 #endif
 }
 
+static void test_linux_prefault_sharded_mbind_and_verify() {
+#if defined(__linux__)
+    const auto topo = cpu::host_numa_topology();
+    if (topo.nodes.empty()) return;
+    const int n0 = topo.nodes[0].node_id;
+    const int n1 = topo.nodes.size() > 1 ? topo.nodes[1].node_id : n0;
+    const size_t shard_bytes = 256 * 1024;
+    const size_t total_bytes = 2 * shard_bytes;
+    void* buf = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(buf != MAP_FAILED);
+
+    const std::vector<cpu::HostNumaShard> shards = {
+        cpu::HostNumaShard{0, shard_bytes, n0},
+        cpu::HostNumaShard{shard_bytes, shard_bytes, n1},
+    };
+    // Pre-fault mbind (flags=0) BEFORE any touch or mlock: pages must land on their target nodes on first fault.
+    if (cpu::bind_pinned_shards(buf, total_bytes, shards, /*move_pages=*/false)) {
+        std::memset(buf, 0x3c, total_bytes);
+        (void) mlock(buf, total_bytes);  // optional under low RLIMIT_MEMLOCK; locality holds either way
+        std::vector<std::pair<int, int>> fl;
+        CHECK(cpu::verify_numa_shards(buf, total_bytes, shards, &fl));
+        CHECK(fl.size() == 2);
+        CHECK(fl[0].first == n0 && fl[0].second == n0);
+        CHECK(fl[1].first == n1 && fl[1].second == n1);
+        CHECK(cpu::query_page_numa_node(buf) == n0);
+        CHECK(cpu::query_page_numa_node((const uint8_t*) buf + shard_bytes) == n1);
+        CHECK(cpu::query_page_numa_node((const uint8_t*) buf + total_bytes - 1) == n1);
+        if (n0 != n1) {
+            // Negative check: swapped shard targets must be rejected by verify_numa_shards().
+            const std::vector<cpu::HostNumaShard> wrong = {
+                cpu::HostNumaShard{0, shard_bytes, n1},
+                cpu::HostNumaShard{shard_bytes, shard_bytes, n0},
+            };
+            CHECK(!cpu::verify_numa_shards(buf, total_bytes, wrong));
+        }
+        (void) munlock(buf, total_bytes);
+    }
+    munmap(buf, total_bytes);
+#endif
+}
+
 int main() {
     test_policy_parsing();
     test_expert_count_parsing();
@@ -433,6 +474,7 @@ int main() {
     test_numa_blocks_gpu();
     test_synthetic_2p_planning();
     test_linux_node0_mbind();
+    test_linux_prefault_sharded_mbind_and_verify();
     test_pool_numa_parity();
     std::printf("numa_plan_test: PASS\n");
     return 0;

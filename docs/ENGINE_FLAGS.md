@@ -222,6 +222,7 @@ See [MULTI_GPU.md](MULTI_GPU.md) and [BATCHING.md](BATCHING.md).
 | Flag | Value | Default | Description |
 |---|---|---|---|
 | `--conversation-cache-mib` | `N` | `0` (off) | serve: RAM budget for parked conversations |
+| `--conversation-cache-numa-node` | `N` | `-1` (OS default) | Linux (`--serve`): bind parked conversation cache buffers (KV segments and checkpoint payloads) to NUMA node `N` (`0..1023`, or `auto`/`off`/`-1`); overrides `STRATA_CONVERSATION_CACHE_NUMA_NODE` |
 | `--conversation-cache-slots` | `N` | `4` | at most N parked conversations |
 | `--conversation-cache-min-free-mib` | `N` | `2560` | RAM floor under `MemAvailable`, the cgroup limits, and `--memory-limit-mib` |
 | `--conversation-cache-min-tokens` | `N` | `0` (park any) | park only conversations of at least N tokens |
