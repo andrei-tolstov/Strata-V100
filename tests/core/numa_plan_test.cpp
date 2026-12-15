@@ -87,6 +87,9 @@ static void test_expert_count_parsing() {
     CHECK((cpu::parse_numa_expert_counts("1,,2") == std::vector<uint32_t>{1, 2}));  // repeated separators collapse
     CHECK(cpu::parse_numa_expert_counts("abc").empty());       // garbage refuses the whole setting
     CHECK(cpu::parse_numa_expert_counts("-1,2").empty());      // negative refused
+    CHECK(cpu::parse_numa_expert_counts("+1,2").empty());      // explicit plus refused
+    CHECK(cpu::parse_numa_expert_counts("4294967296").empty()); // > UINT32_MAX refused
+    CHECK((cpu::parse_numa_expert_counts("4294967295") == std::vector<uint32_t>{UINT32_MAX}));
     CHECK(cpu::parse_numa_expert_counts("1,x").empty());
     CHECK(cpu::parse_numa_expert_counts(",").empty());
 }
@@ -129,6 +132,12 @@ static void test_expert_count_shards() {
     uint64_t total = 0;
     for (uint64_t b : mixed) total += b;
     CHECK(covered == total);
+
+    // More counts than nodes: extra entries spill onto the last listed node and merge into one shard.
+    sh = cpu::plan_expert_count_shards(blobs, {0, 1}, {2, 2, 2}, kPage);
+    CHECK(sh.size() == 2);
+    CHECK(sh[0].numa_node == 0 && sh[0].offset == 0 && sh[0].bytes == 2 * kPage);
+    CHECK(sh[1].numa_node == 1 && sh[1].offset == 2 * kPage && sh[1].bytes == 4 * kPage);
 
     // Degenerate inputs place nothing.
     CHECK(cpu::plan_expert_count_shards({}, {0}, {1}, kPage).empty());

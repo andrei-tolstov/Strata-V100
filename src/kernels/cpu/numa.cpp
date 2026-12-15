@@ -271,9 +271,11 @@ std::vector<uint32_t> parse_numa_expert_counts(const char* value) noexcept {
         if (start == std::string::npos) break;
         const size_t end = text.find_first_of(" ,\t\r\n", start);
         const std::string token = text.substr(start, (end == std::string::npos ? text.size() : end) - start);
+        if (token.empty() || !std::isdigit((unsigned char) token[0])) return std::vector<uint32_t>{};
+        errno = 0;
         char* stop = nullptr;
-        const long v = std::strtol(token.c_str(), &stop, 10);
-        if (stop == token.c_str() || *stop != '\0' || v < 0 || v > UINT32_MAX) return std::vector<uint32_t>{};
+        const unsigned long long v = std::strtoull(token.c_str(), &stop, 10);
+        if (errno == ERANGE || stop == token.c_str() || *stop != '\0' || v > UINT32_MAX) return std::vector<uint32_t>{};
         out.push_back((uint32_t) v);
         if (end == std::string::npos) break;
         pos = end + 1;
@@ -290,9 +292,6 @@ std::vector<HostNumaShard> plan_expert_count_shards(const std::vector<uint64_t>&
     if (blob_sizes.empty() || nodes.empty() || counts.empty()) return shards;
 
     // The LAST node listed takes every remaining expert: counts may be shorter than the node list.
-    uint64_t total = 0;
-    for (uint64_t b : blob_sizes) total += b;
-
     // Byte pass: counts[i] is the NUMBER of experts placed on nodes[i], in slot order.  Walk the blobs, giving
     // each to the current node's remaining quota; when a node's quota runs out move to the next count entry.
     // Once every entry is used up the remainder goes to the LAST listed node, whatever the counts list's length.
