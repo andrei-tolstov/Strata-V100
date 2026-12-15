@@ -3,8 +3,12 @@
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -13,7 +17,92 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace strata::core {
+
+namespace conversation_numa_detail {
+
+inline std::atomic<int>& node_slot() noexcept {
+    static std::atomic<int> slot{-2};   // -2 = uninitialized (read env lazily), -1 = disabled, >=0 = NUMA node id
+    return slot;
+}
+
+inline int parse_env_node(const char* raw) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return -1;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+    if (*raw == '\0' || !std::isdigit((unsigned char) *raw)) return -1;
+    errno = 0;
+    char* stop = nullptr;
+    const unsigned long long v = std::strtoull(raw, &stop, 10);
+    if (errno == ERANGE || stop == raw || v >= 1024ULL) return -1;
+    while (*stop == ' ' || *stop == '\t' || *stop == '\r' || *stop == '\n') ++stop;
+    return *stop == '\0' ? (int) v : -1;
+}
+
+class ScopedNodePolicy {
+public:
+    explicit ScopedNodePolicy(int node_id) noexcept {
+#if defined(__linux__) && defined(__NR_set_mempolicy) && defined(__NR_get_mempolicy)
+        if (node_id < 0 || node_id >= 1024) return;
+        constexpr size_t kWordBits = sizeof(unsigned long) * 8;
+        prev_mask_.assign((1024 + kWordBits - 1) / kWordBits, 0UL);
+        if (syscall(__NR_get_mempolicy, &prev_mode_, prev_mask_.data(), 1024UL + 1UL, nullptr, 0UL) != 0) return;
+        captured_ = true;
+        const size_t words = ((size_t) node_id + kWordBits) / kWordBits;
+        std::vector<unsigned long> mask(std::max<size_t>(1, words), 0UL);
+        mask[(size_t) node_id / kWordBits] |= (1UL << ((size_t) node_id % kWordBits));
+        const unsigned long maxnode = (unsigned long) (node_id + 2);
+        if (syscall(__NR_set_mempolicy, MPOL_BIND, mask.data(), maxnode) == 0) active_ = true;
+#else
+        (void) node_id;
+#endif
+    }
+    ~ScopedNodePolicy() noexcept {
+#if defined(__linux__) && defined(__NR_set_mempolicy)
+        if (active_ && captured_) {
+            if (prev_mode_ == MPOL_DEFAULT || prev_mode_ < 0) {
+                (void) syscall(__NR_set_mempolicy, MPOL_DEFAULT, nullptr, 0UL);
+            } else {
+                (void) syscall(__NR_set_mempolicy, prev_mode_, prev_mask_.data(), 1024UL + 1UL);
+            }
+        }
+#endif
+    }
+    ScopedNodePolicy(const ScopedNodePolicy&) = delete;
+    ScopedNodePolicy& operator=(const ScopedNodePolicy&) = delete;
+
+private:
+#if defined(__linux__) && defined(__NR_set_mempolicy) && defined(__NR_get_mempolicy)
+    int prev_mode_ = MPOL_DEFAULT;
+    std::vector<unsigned long> prev_mask_;
+    bool captured_ = false;
+    bool active_ = false;
+#endif
+};
+
+}  // namespace conversation_numa_detail
+
+/// Linux: bind newly allocated conversation-cache buffers (parked KV segments and checkpoint payloads) to `node`
+/// (`0..1023`, or `-1` for OS default).  Overrides `STRATA_CONVERSATION_CACHE_NUMA_NODE`.
+inline void set_conversation_cache_numa_node(int node) noexcept {
+    conversation_numa_detail::node_slot().store((node >= 0 && node < 1024) ? node : -1, std::memory_order_relaxed);
+}
+
+inline int conversation_cache_numa_node() noexcept {
+    int v = conversation_numa_detail::node_slot().load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = conversation_numa_detail::parse_env_node(std::getenv("STRATA_CONVERSATION_CACHE_NUMA_NODE"));
+        int expected = -2;
+        conversation_numa_detail::node_slot().compare_exchange_strong(expected, v, std::memory_order_relaxed);
+        v = conversation_numa_detail::node_slot().load(std::memory_order_relaxed);
+    }
+    return v;
+}
 
 // Snapshot-owned host storage.  The payload is a list of pieces, each a shared
 // 16 MiB allocation plus the number of bytes of it this buffer uses.  A copy, a
@@ -235,6 +324,7 @@ private:
     void unshare_piece(size_t index) {
         Piece& piece = pieces_[index];
         if ((piece.seg.use_count() == 1)) return;
+        conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
         auto copy = std::make_shared<Segment>();
         copy->reserve(piece.len);
         copy->assign(piece.seg->begin() + piece.start, piece.seg->begin() + piece.start + piece.len);
@@ -280,19 +370,23 @@ private:
         const size_t extra = n - size_ - extend;
         pieces_.reserve(pieces_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
         if (extend) {
+            conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
             pieces_.back().seg->resize(pieces_.back().start + pieces_.back().len + extend, value);
             pieces_.back().len += extend;
             size_ += extend;
         }
-        while (size_ < n) {
-            const size_t count = std::min(segment_bytes, n - size_);
-            const size_t previous = pieces_.empty() || (pieces_.back().seg.use_count() != 1) ?
-                0 : pieces_.back().seg->capacity();
-            auto segment = std::make_shared<Segment>();
-            segment->reserve(segment_capacity(count, previous, growing, held));
-            segment->resize(count, value);
-            pieces_.push_back(Piece{std::move(segment), 0, count});
-            size_ += count;
+        if (size_ < n) {
+            conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
+            while (size_ < n) {
+                const size_t count = std::min(segment_bytes, n - size_);
+                const size_t previous = pieces_.empty() || (pieces_.back().seg.use_count() != 1) ?
+                    0 : pieces_.back().seg->capacity();
+                auto segment = std::make_shared<Segment>();
+                segment->reserve(segment_capacity(count, previous, growing, held));
+                segment->resize(count, value);
+                pieces_.push_back(Piece{std::move(segment), 0, count});
+                size_ += count;
+            }
         }
     }
     template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
@@ -356,18 +450,25 @@ public:
     // copy-on-write of the whole running state.
     uint8_t* writable_all() {
         if (!block_) return nullptr;
-        if ((block_.use_count() != 1)) block_ = std::make_shared<std::vector<uint8_t>>(block_->size());
+        if ((block_.use_count() != 1)) {
+            conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
+            block_ = std::make_shared<std::vector<uint8_t>>(block_->size());
+        }
         return block_->data();
     }
     // The writable form detaches this payload from every other holder first.
     std::vector<uint8_t>& vec() {
-        if (block_ && (block_.use_count() != 1)) block_ = std::make_shared<std::vector<uint8_t>>(*block_);
+        if (block_ && (block_.use_count() != 1)) {
+            conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
+            block_ = std::make_shared<std::vector<uint8_t>>(*block_);
+        }
         if (!block_) block_ = std::make_shared<std::vector<uint8_t>>();
         return *block_;
     }
     void resize(size_t n, uint8_t value = 0) {
         if (n == 0) { block_.reset(); return; }
         if (block_ && block_->size() == n) return;
+        conversation_numa_detail::ScopedNodePolicy numa_guard(conversation_cache_numa_node());
         vec().resize(n, value);
     }
     void assign(size_t n, uint8_t value) { vec().assign(n, value); }

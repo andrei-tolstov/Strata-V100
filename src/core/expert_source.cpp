@@ -89,37 +89,152 @@ int current_cuda_pci_numa_node() {
 #endif
 }
 
-void setup_arena_numa(const void* arena_ptr, uint64_t bytes, const char* tag,
-                      std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>& slot) {
-    slot.reset();
+/// STRATA_NUMA_EXPERTS: the per-node expert counts, re-reading the environment once per setup.  The last node
+/// listed takes the remainder, so a short list still covers the arena.
+std::vector<uint32_t> numa_expert_counts() {
+    return strata::kernels::cpu::parse_numa_expert_counts();
+}
+
+/// The node order the expert counts apply to: the GPU's NUMA node first, then the remaining nodes by id.
+std::vector<int> numa_node_order(const strata::kernels::cpu::NumaTopology& topo, int gpu_node) {
+    std::vector<int> order;
+    for (const auto& n : topo.nodes) if (n.node_id == gpu_node) order.push_back(n.node_id);
+    for (const auto& n : topo.nodes) if (n.node_id != gpu_node) order.push_back(n.node_id);
+    return order;
+}
+
+/// Replaces a RAM-proportional plan's shards with a per-node expert-count placement; returns false (and leaves
+/// the plan untouched) when the counts cannot cover the arena, so the caller keeps the default behaviour.
+bool apply_numa_expert_counts(strata::kernels::cpu::HostNumaPlan& plan, const std::vector<uint64_t>& blob_sizes,
+                              const std::vector<int>& node_order, const std::vector<uint32_t>& counts,
+                              uint64_t bound_bytes) {
+    if (counts.empty() || blob_sizes.empty() || node_order.empty() || bound_bytes == 0) return false;
+    uint64_t total = 0;
+    for (uint64_t b : blob_sizes) total += b;
+    if (total == 0 || bound_bytes < total) return false;
+    auto shards = strata::kernels::cpu::plan_expert_count_shards(blob_sizes, node_order, counts);
+    if (shards.empty()) return false;
+    uint64_t covered = 0;
+    for (const auto& s : shards) covered += s.bytes;
+    if (covered != total) return false;   // the shards must tile the expert bytes exactly
+    // The arena may be a few bytes longer than the experts (ArenaExpertSource's spare blob); the tail joins the
+    // last shard's node so the mbind covers the whole arena.
+    if (bound_bytes > total && !shards.empty()) shards.back().bytes += bound_bytes - total;
+    plan.pinned_shards = shards;
+    plan.mode = strata::kernels::cpu::HostNumaMode::Sharded;
+    plan.expert_counts = true;
+    return true;
+}
+
 #if defined(__linux__)
-    if (arena_ptr == nullptr || bytes == 0) return;
+bool build_arena_numa_plan(uint64_t bytes, const char* tag, const std::vector<uint64_t>* blob_sizes, int gpu_node,
+                           strata::kernels::cpu::HostNumaPlan& plan_out, size_t& topo_nodes_out, int& gpu_node_out) {
+    topo_nodes_out = 1;
+    gpu_node_out = gpu_node;
+    if (bytes == 0) return false;
     const auto topo = strata::kernels::cpu::host_numa_topology();
-    if (!topo.multi_node()) return;
-    const int gpu_node = current_cuda_pci_numa_node();
+    topo_nodes_out = topo.node_count();
+    if (!topo.multi_node()) return false;
+    if (gpu_node < 0) gpu_node = current_cuda_pci_numa_node();
+    gpu_node_out = gpu_node;
     const auto policy = strata::kernels::cpu::parse_numa_policy();
     const auto cpu_topo = strata::kernels::cpu::detect_cpu_topology(true);
     const auto pool_plan = strata::kernels::cpu::plan_pool_workers(strata::kernels::cpu::pool_plan_input(cpu_topo));
     const uint32_t workers = pool_plan.workers > 0 ? (uint32_t) pool_plan.workers : 0U;
-    const auto plan = strata::kernels::cpu::plan_host_numa(topo, gpu_node, bytes, workers, policy);
+    const auto counts = numa_expert_counts();
+    const auto effective_policy = !counts.empty() ? strata::kernels::cpu::NumaPolicy::Sharded : policy;
+    plan_out = strata::kernels::cpu::plan_host_numa(topo, gpu_node, bytes, workers, effective_policy);
+
+    // STRATA_NUMA_EXPERTS: place a fixed NUMBER of experts per node instead of splitting by free RAM.  The GPU
+    // node comes first; the last listed node takes the remainder.  When the counts cannot cover the arena, fall
+    // back to the default plan for `policy`, so the default behaviour is never lost.
+    if (!counts.empty()) {
+        const auto order = numa_node_order(topo, gpu_node);
+        std::vector<uint64_t> sizes;
+        if (blob_sizes != nullptr) sizes = *blob_sizes;
+        if (!apply_numa_expert_counts(plan_out, sizes, order, counts, bytes)) {
+            plan_out = strata::kernels::cpu::plan_host_numa(topo, gpu_node, bytes, workers, policy);
+            std::fprintf(stderr,
+                         "%s: STRATA_NUMA_EXPERTS ignored (counts do not cover the arena or no node order); "
+                         "keeping the default NUMA placement\n", tag);
+        } else {
+            std::fprintf(stderr, "%s: STRATA_NUMA_EXPERTS: %zu counts over %zu nodes (gpu node %d), %llu experts\n",
+                         tag, counts.size(), order.size(), gpu_node, (unsigned long long) sizes.size());
+        }
+    }
+    return true;
+}
+#endif
+
+void setup_arena_numa(const void* arena_ptr, uint64_t bytes, const char* tag,
+                      const std::vector<uint64_t>* blob_sizes, int gpu_node,
+                      std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>& slot,
+                      const strata::kernels::cpu::HostNumaPlan* preplanned = nullptr,
+                      bool prebound = false) {
+    slot.reset();
+#if defined(__linux__)
+    if (arena_ptr == nullptr || bytes == 0) return;
+    strata::kernels::cpu::HostNumaPlan plan;
+    size_t node_count = 1;
+    if (preplanned != nullptr) {
+        plan = *preplanned;
+        node_count = strata::kernels::cpu::host_numa_topology().node_count();
+        if (gpu_node < 0) gpu_node = current_cuda_pci_numa_node();
+    } else {
+        if (!build_arena_numa_plan(bytes, tag, blob_sizes, gpu_node, plan, node_count, gpu_node)) return;
+    }
+
     // mbind/mirroring only updates VM node placement and never mutates the caller's bytes.
-    slot = strata::kernels::cpu::place_expert_arena_numa(const_cast<void*>(arena_ptr), (size_t) bytes, plan, true);
+    slot = strata::kernels::cpu::place_expert_arena_numa(const_cast<void*>(arena_ptr), (size_t) bytes, plan, true, prebound);
     if (slot) {
         strata::kernels::cpu::ExpertPool::default_numa_placement().store(slot.get(), std::memory_order_release);
         if (!slot->mbind_ok) {
             std::fprintf(stderr, "%s: NUMA placement (%s) not applied (mbind refused by host policy, 1x RAM %.2f GiB)\n",
                          tag, strata::kernels::cpu::numa_mode_name(slot->plan.mode), (double) bytes / 1073741824.0);
         } else {
-            const double total_gib = (double) bytes * (double) (1 + slot->mirrors.size()) / 1073741824.0;
-            std::fprintf(stderr,
-                         "%s: NUMA mode %s (%zu nodes, primary node %d, gpu node %d, %zu mirrors, host RAM %.2f GiB, mbind applied)\n",
-                         tag, strata::kernels::cpu::numa_mode_name(slot->plan.mode), topo.node_count(),
-                         slot->plan.primary_node, gpu_node, slot->mirrors.size(), total_gib);
+            std::vector<std::pair<int, int>> first_last;
+            const bool verified = strata::kernels::cpu::verify_numa_shards(
+                arena_ptr, (size_t) bytes, slot->plan.pinned_shards, &first_last);
+            if (slot->plan.expert_counts) {
+                std::fprintf(stderr,
+                             "%s: NUMA mode %s by expert count (%zu nodes, primary node %d, gpu node %d, %zu shards, "
+                             "host RAM %.2f GiB, %s); GPU copies stay on the primary node\n",
+                             tag, strata::kernels::cpu::numa_mode_name(slot->plan.mode), node_count,
+                             slot->plan.primary_node, gpu_node, slot->plan.pinned_shards.size(),
+                             (double) bytes / 1073741824.0, prebound ? "mbind pre-bound" : "mbind applied");
+            } else {
+                const double total_gib = (double) bytes * (double) (1 + slot->mirrors.size()) / 1073741824.0;
+                std::fprintf(stderr,
+                             "%s: NUMA mode %s (%zu nodes, primary node %d, gpu node %d, %zu mirrors, host RAM %.2f GiB, %s)\n",
+                             tag, strata::kernels::cpu::numa_mode_name(slot->plan.mode), node_count,
+                             slot->plan.primary_node, gpu_node, slot->mirrors.size(), total_gib,
+                             prebound ? "mbind pre-bound" : "mbind applied");
+            }
+            for (size_t si = 0; si < slot->plan.pinned_shards.size(); ++si) {
+                const auto& sh = slot->plan.pinned_shards[si];
+                const int n0 = si < first_last.size() ? first_last[si].first : -1;
+                const int n1 = si < first_last.size() ? first_last[si].second : -1;
+                std::fprintf(stderr,
+                             "%s:   shard %zu: target node %d, %.2f GiB, verified first/last page nodes %d/%d\n",
+                             tag, si, sh.numa_node, (double) sh.bytes / 1073741824.0, n0, n1);
+            }
+            if (!verified) {
+                std::fprintf(stderr,
+                             "%s: WARNING: sampled pages do not match target NUMA shards (pages may have been "
+                             "faulted or pinned before mbind, or target node ran out of RAM)\n", tag);
+            }
         }
     }
 #else
-    (void) arena_ptr; (void) bytes; (void) tag;
+    (void) arena_ptr; (void) bytes; (void) tag; (void) blob_sizes; (void) gpu_node;
+    (void) preplanned; (void) prebound;
 #endif
+}
+
+/// The GPU gate: false unless an expert-count placement was actually applied (mbind succeeded), so the GPU only
+/// ever reads blobs on its own NUMA node when the operator asked for that placement.
+bool gpu_must_stay_numa_local(const strata::kernels::cpu::NumaArenaPlacement* np, const void* blob_ptr) {
+    return strata::kernels::cpu::numa_blocks_gpu(np, blob_ptr);
 }
 
 void clear_arena_numa(std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>& slot) {
@@ -1223,6 +1338,10 @@ void FileExpertSource::close() {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+#if !defined(_WIN32)
+            if (complement_mmap_ && complement_mmap_bytes_ > 0) (void) munmap(complement_arena_, (size_t) complement_mmap_bytes_);
+            else
+#endif
             std::free(complement_arena_);
         }
     }
@@ -1247,6 +1366,8 @@ void FileExpertSource::close() {
     complement_pinned_ = false;
     complement_partial_ = false;
     complement_registered_ = false;
+    complement_mmap_ = false;
+    complement_mmap_bytes_ = 0;
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
@@ -3366,6 +3487,8 @@ bool FileExpertSource::pin_cache_complement(
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     bool paced = false;         ///< #1250: the pages are taken in steps and page-locked afterwards
+    bool arena_is_mmap = false;
+    uint64_t arena_mmap_bytes = 0;
     uint64_t locked = 0;
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
@@ -3376,10 +3499,39 @@ bool FileExpertSource::pin_cache_complement(
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+#if !defined(_WIN32)
+            if (arena_is_mmap && arena_mmap_bytes > 0) (void) munmap(arena, (size_t) arena_mmap_bytes);
+            else
+#endif
             std::free(arena);
         }
         arena = nullptr;
+        arena_is_mmap = false;
+        arena_mmap_bytes = 0;
     };
+    // Plan NUMA placement BEFORE allocation so we can mmap(MAP_ANONYMOUS) and apply mbind(MPOL_BIND, flags=0)
+    // before any page is faulted, copied, or DMA-pinned via cudaHostRegister/mlock.
+    strata::kernels::cpu::HostNumaPlan pre_numa_plan;
+    bool pre_numa_active = false;
+    bool pre_mbind_ok = false;
+    int pre_numa_gpu_node = -1;
+#if defined(__linux__)
+    if (bytes > 0) {
+        std::vector<std::pair<uint64_t, uint64_t>> placed;
+        placed.reserve(offsets.size());
+        for (size_t i = 0; i < offsets.size(); ++i)
+            if (offsets[i] != detail::kNoCacheComplement)
+                placed.emplace_back(offsets[i], layer_blob_bytes_[(size_t) (i / (size_t) n_expert_)]);
+        std::sort(placed.begin(), placed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<uint64_t> arena_blob_sizes;
+        arena_blob_sizes.reserve(placed.size());
+        for (const auto& p : placed) arena_blob_sizes.push_back(p.second);
+        size_t topo_nodes = 1;
+        pre_numa_active = build_arena_numa_plan(bytes, "FileExpertSource", &arena_blob_sizes,
+                                                current_cuda_pci_numa_node(), pre_numa_plan, topo_nodes,
+                                                pre_numa_gpu_node);
+    }
+#endif
 #if defined(__linux__)
     // #1250: the cached pages of the model files this source maps (the engine read them itself), given back
     auto drop_file_cache = [&]() {
@@ -3433,7 +3585,10 @@ bool FileExpertSource::pin_cache_complement(
             }
         }
 #endif
-        if (pin && !paced) {
+        // On multi-node Linux, skip cudaHostAlloc so we can allocate an untouched MAP_ANONYMOUS mapping, apply
+        // mbind(MPOL_BIND, flags=0) per shard BEFORE any page fault, and then cudaHostRegister/mlock it.
+        const bool numa_prebind_mmap = pre_numa_active;
+        if (pin && !paced && !numa_prebind_mmap) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
             if (allocated == cudaSuccess) {
@@ -3464,14 +3619,42 @@ bool FileExpertSource::pin_cache_complement(
                 std::fflush(stderr);
             }
             errno = 0;
-            if (paced) {   // page-aligned: the steps are registered on page boundaries
-#if !defined(_WIN32)
-                void* aligned = nullptr;
+#if defined(__linux__)
+            if (numa_prebind_mmap) {
                 const uint64_t page = 4096;
-                if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+                const uint64_t aligned_bytes = (bytes + page - 1) / page * page;
+                void* mapped = mmap(nullptr, (size_t) aligned_bytes, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (mapped != MAP_FAILED) {
+                    arena = mapped;
+                    arena_is_mmap = true;
+                    arena_mmap_bytes = aligned_bytes;
+                    // Apply mbind(MPOL_BIND, flags=0) BEFORE any page fault, touch, copy, or cudaHostRegister.
+                    if (pre_numa_plan.mode == strata::kernels::cpu::HostNumaMode::Sharded) {
+                        pre_mbind_ok = strata::kernels::cpu::bind_pinned_shards(
+                            arena, (size_t) bytes, pre_numa_plan.pinned_shards, /*move_pages=*/false);
+                    } else {
+                        pre_mbind_ok = strata::kernels::cpu::bind_memory_nodes(
+                            arena, (size_t) bytes, {pre_numa_plan.primary_node}, /*move_pages=*/false);
+                    }
+                    if (!pre_mbind_ok) {
+                        std::fprintf(stderr,
+                                     "FileExpertSource: pre-fault NUMA mbind (%s) refused; pages will use OS default policy\n",
+                                     strata::kernels::cpu::numa_mode_name(pre_numa_plan.mode));
+                    }
+                }
+            }
 #endif
-            } else {
-                arena = std::malloc((size_t) bytes);
+            if (arena == nullptr) {
+                if (paced) {   // page-aligned: the steps are registered on page boundaries
+#if !defined(_WIN32)
+                    void* aligned = nullptr;
+                    const uint64_t page = 4096;
+                    if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+#endif
+                } else {
+                    arena = std::malloc((size_t) bytes);
+                }
             }
             if (arena == nullptr) {
                 const int allocation_errno = errno;
@@ -3556,6 +3739,26 @@ bool FileExpertSource::pin_cache_complement(
                                       (double) partial_pin / 1073741824.0);
                     note += std::string(note.empty() ? "" : "; ") + msg;
                     if (stop != nullptr) std::fprintf(stderr, "FileExpertSource: %s\n", msg);
+                } else if (numa_prebind_mmap && arena_is_mmap) {
+                    // Non-paced multi-node Linux path: mbind(MPOL_BIND, flags=0) was applied to the fresh mmap above;
+                    // cudaHostRegister now faults and pins every page directly onto its target NUMA node.
+                    if (cudaHostRegister(arena, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
+                        cudaSuccess) {
+                        void* alias = nullptr;
+                        if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
+                            device = (const uint8_t*) alias;
+                            partial_pin = bytes;
+                            lock_off = bytes;
+                            note = "page-locked and mapped (NUMA pre-bound)";
+                        } else {
+                            note = "no device alias after NUMA pre-bound register";
+                            (void) cudaGetLastError();
+                            (void) cudaHostUnregister(arena);
+                        }
+                    } else {
+                        note = "page-locking refused after NUMA pre-bound mmap";
+                        (void) cudaGetLastError();
+                    }
                 } else if (budget_bytes > 0 && partial_on) {
                     const uint64_t step = 2ull << 30;
                     for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
@@ -3747,14 +3950,22 @@ bool FileExpertSource::pin_cache_complement(
     complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
     complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
     complement_registered_ = !pinned_ok && partial_pin > 0;
-    // a paced registration that covers the whole arena is as good as a cudaHostAlloc'd one
-    complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
+    complement_mmap_ = arena_is_mmap;
+    complement_mmap_bytes_ = arena_mmap_bytes;
+    // a full registration that covers the whole arena is as good as a cudaHostAlloc'd one
+    complement_partial_ = complement_registered_ && partial_pin < bytes;
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
-    setup_arena_numa(host, bytes, "FileExpertSource", numa_placement_);
+    if (pre_numa_active) {
+        setup_arena_numa(host, bytes, "FileExpertSource", nullptr, pre_numa_gpu_node, numa_placement_,
+                         &pre_numa_plan, pre_mbind_ok);
+    } else {
+        // Fallback (non-Linux or single-node): still call setup_arena_numa to clear/reset the slot.
+        setup_arena_numa(host, bytes, "FileExpertSource", nullptr, current_cuda_pci_numa_node(), numa_placement_);
+    }
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
@@ -4240,8 +4451,14 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
     // a partial pin (CS-T): only the registered prefix
-    return !complement_partial_ ||
-           complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
+    if (complement_partial_ &&
+        complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] > complement_pin_limit_) return false;
+    // STRATA_NUMA_EXPERTS: the GPU only ever copies an expert that lives on its own NUMA node; a blob sharded
+    // onto a remote node is not page-locked for it, so it stays a CPU miss (see numa_blocks_gpu).  The gate reads
+    // the slot the blob will actually be read from (at_index), matching the partial-pin check above.
+    if (gpu_must_stay_numa_local(numa_placement_.get(), complement_host_ + (size_t) complement_offsets_[at_index]))
+        return false;
+    return true;
 }
 
 const uint8_t* FileExpertSource::pinned_blob(int64_t layer, int64_t expert) const {
@@ -4251,7 +4468,15 @@ const uint8_t* FileExpertSource::pinned_blob(int64_t layer, int64_t expert) cons
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    // Exchange buffers are allocated outside the NUMA arena (cudaHostAlloc/malloc), so the NUMA gate does not
+    // apply to them: pinned() already returned true through its exchange branch, and the blob the GPU reads
+    // lives in the exchange buffer, not in a sharded arena page.
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
+    // defense in depth: pinned() already refuses a blob off the GPU's NUMA node under STRATA_NUMA_EXPERTS
+    const size_t gate_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
+    if (gpu_must_stay_numa_local(numa_placement_.get(),
+                                 complement_host_ + (size_t) complement_offsets_[gate_index]))
+        return nullptr;
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
         return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
@@ -5631,12 +5856,6 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (!ranges_) {
             pin_start_.clear(); pin_end_.clear(); pin_dev_.clear();
             pinned_bytes_ = 0;
-        } else {
-            layer_pcie_.assign((size_t) n_layers, 0);
-            n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
-            for (int64_t l = 0; l < n_layers; ++l)
-                for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
-                    layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
         }
     } else if (a->registered_bytes > 0) {
         std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
@@ -5659,7 +5878,25 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     load_read_s_ = st.read_seconds;
     load_copy_s_ = st.copy_seconds;
     record_inputs(path, gguf_, lay, from_gguf);
-    setup_arena_numa(base_, want, "ArenaExpertSource", numa_placement_);
+    {   // the arena's blobs in slot order (a padded arena counts each slot's whole stride, as the arena does).
+        // The arena is one spare blob longer than the experts; the trailing bytes are not an expert, so they are
+        // appended to the last shard's node (see setup_arena_numa's tail handling) rather than placed as one.
+        std::vector<uint64_t> arena_blob_sizes;
+        arena_blob_sizes.reserve((size_t) blobs_);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const uint64_t b = padded_ ? pad_.stride[(size_t) l] : lay.blob_bytes(l);
+            for (int64_t e = 0; e < n_expert; ++e) arena_blob_sizes.push_back(b);
+        }
+        setup_arena_numa(base_, arena_bytes + (uint64_t) blob, "ArenaExpertSource", &arena_blob_sizes,
+                         current_cuda_pci_numa_node(), numa_placement_);
+    }
+    if (ranges_) {
+        // Compute layer_pcie_ after setup_arena_numa() so STRATA_NUMA_EXPERTS remote-node gating is reflected.
+        layer_pcie_.assign((size_t) n_layers, 0);
+        for (int64_t l = 0; l < n_layers; ++l)
+            for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
+                layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
+    }
     return true;
 }
 
@@ -5734,6 +5971,9 @@ bool ArenaExpertSource::pcie_layer(int64_t layer) const {
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
+    // STRATA_NUMA_EXPERTS: the GPU only ever copies an expert that lives on its own NUMA node; a blob sharded
+    // onto a remote node stays a CPU miss (see numa_blocks_gpu).
+    if (gpu_must_stay_numa_local(numa_placement_.get(), base_ + arena_off(layer, expert))) return false;
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
     return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
 }
@@ -5745,8 +5985,10 @@ const uint8_t* ArenaExpertSource::pinned_blob(int64_t layer, int64_t expert) con
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
+    // defense in depth: pinned() already refuses a blob off the GPU's NUMA node under STRATA_NUMA_EXPERTS
+    if (gpu_must_stay_numa_local(numa_placement_.get(), base_ + arena_off(layer, expert))) return nullptr;
     if (ranges_) {   // pin by need: the range's device base + the blob's offset inside it
-        if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
         const auto& rl = strata::kernels::cpu::expert_layout();
         const uint64_t off = arena_off(layer, expert);
         const int64_t i = pin_range_of(off, rl.blob_bytes(layer));

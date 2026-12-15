@@ -2,6 +2,7 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/kernels/cpu/numa.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -575,6 +576,8 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
+int g_kv_numa_node = -1;
+bool g_kv_numa_node_set = false;
 uint64_t g_kv_host_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
@@ -600,9 +603,30 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
         return std::filesystem::exists("/dev/dxg");
     }();
-    auto register_anon = [](uint64_t n) -> uint8_t* {
+    const int numa_node = qsa_kv_numa_node();
+    auto host_alloc_numa = [&](uint64_t n) -> uint8_t* {
+        if (numa_node >= 0) {
+            strata::kernels::cpu::ScopedThreadMemPolicy mem_pol(numa_node);
+            return host_alloc(n);
+        }
+        return host_alloc(n);
+    };
+    auto register_anon = [&](uint64_t n) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
+        bool numa_ok = false;
+        if (numa_node >= 0) {
+            numa_ok = strata::kernels::cpu::bind_memory_nodes(m, (size_t) n, {numa_node}, /*move_pages=*/false);
+            if (!numa_ok) {
+                static bool warned = false;
+                if (!warned) {
+                    std::fprintf(stderr,
+                                 "strata: KV streaming: NUMA bind to node %d failed; keeping OS default placement\n",
+                                 numa_node);
+                    warned = true;
+                }
+            }
+        }
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);
@@ -610,16 +634,26 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         static bool said = false;
         if (!said) {
-            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+            if (numa_node >= 0 && numa_ok) {
+                const int actual = strata::kernels::cpu::query_page_numa_node(m);
+                std::fprintf(stderr,
+                             "strata: KV streaming: host copy pinned with cudaHostRegister on NUMA node %d "
+                             "(verified page node %d)\n",
+                             numa_node, actual);
+            } else {
+                std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+            }
             said = true;
         }
         return (uint8_t*) m;
     };
-    if (register_first) {
+    // When a specific NUMA node is requested, prefer mmap(MAP_ANONYMOUS) + mbind(flags=0) before cudaHostRegister so
+    // the driver pins physical pages directly on that node.
+    if (register_first || numa_node >= 0) {
         if (uint8_t* m = register_anon(bytes)) return m;
-        return host_alloc(bytes);
+        return host_alloc_numa(bytes);
     }
-    if (uint8_t* h = host_alloc(bytes)) return h;
+    if (uint8_t* h = host_alloc_numa(bytes)) return h;
     return register_anon(bytes);
 #endif
 }
@@ -789,6 +823,14 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
+void qsa_set_kv_numa_node(int node) {
+    g_kv_numa_node = (node >= 0 && node < 1024) ? node : -1;
+    g_kv_numa_node_set = true;
+}
+int qsa_kv_numa_node() {
+    if (g_kv_numa_node_set) return g_kv_numa_node;
+    return strata::kernels::cpu::parse_numa_node("STRATA_KV_NUMA_NODE");
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {

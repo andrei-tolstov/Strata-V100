@@ -260,6 +260,93 @@ NumaPolicy parse_numa_policy(const char* value) noexcept {
     return NumaPolicy::Auto;
 }
 
+std::vector<uint32_t> parse_numa_expert_counts(const char* value) noexcept {
+    std::vector<uint32_t> out;
+    const char* raw = value != nullptr ? value : std::getenv("STRATA_NUMA_EXPERTS");
+    if (raw == nullptr || raw[0] == '\0') return out;
+    std::string text(raw);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t start = text.find_first_not_of(" ,\t\r\n", pos);
+        if (start == std::string::npos) break;
+        const size_t end = text.find_first_of(" ,\t\r\n", start);
+        const std::string token = text.substr(start, (end == std::string::npos ? text.size() : end) - start);
+        if (token.empty() || !std::isdigit((unsigned char) token[0])) return std::vector<uint32_t>{};
+        errno = 0;
+        char* stop = nullptr;
+        const unsigned long long v = std::strtoull(token.c_str(), &stop, 10);
+        if (errno == ERANGE || stop == token.c_str() || *stop != '\0' || v > UINT32_MAX) return std::vector<uint32_t>{};
+        out.push_back((uint32_t) v);
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return out;
+}
+
+int parse_numa_node(const char* env_name, const char* value) noexcept {
+    const char* raw = value != nullptr ? value : (env_name != nullptr ? std::getenv(env_name) : nullptr);
+    if (raw == nullptr || raw[0] == '\0') return kNoNumaNode;
+    std::string text(raw);
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return kNoNumaNode;
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    const std::string token = text.substr(first, last - first + 1);
+    const std::string low = to_lower_ascii(token);
+    if (low == "auto" || low == "off" || low == "none" || low == "-1") return kNoNumaNode;
+    if (!std::isdigit((unsigned char) token[0])) return kNoNumaNode;
+    errno = 0;
+    char* stop = nullptr;
+    const unsigned long long v = std::strtoull(token.c_str(), &stop, 10);
+    if (errno == ERANGE || stop == token.c_str() || *stop != '\0' || v >= 1024ULL) return kNoNumaNode;
+    return (int) v;
+}
+
+std::vector<HostNumaShard> plan_expert_count_shards(const std::vector<uint64_t>& blob_sizes,
+                                                    const std::vector<int>& nodes,
+                                                    const std::vector<uint32_t>& counts,
+                                                    uint64_t page_size) {
+    std::vector<HostNumaShard> shards;
+    (void) page_size;   // the shards keep the blobs' natural boundaries; mbind rounds to pages itself
+    if (blob_sizes.empty() || nodes.empty() || counts.empty()) return shards;
+
+    // The LAST node listed takes every remaining expert: counts may be shorter than the node list.
+    // Byte pass: counts[i] is the NUMBER of experts placed on nodes[i], in slot order.  Walk the blobs, giving
+    // each to the current node's remaining quota; when a node's quota runs out move to the next count entry.
+    // Once every entry is used up the remainder goes to the LAST listed node, whatever the counts list's length.
+    shards.clear();
+    size_t entry = 0;
+    uint64_t remaining = entry < counts.size() ? (uint64_t) counts[entry] : 0;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < blob_sizes.size(); ++i) {
+        // Move to the next entry whenever the current one is exhausted (a zero-sized blob still consumes quota).
+        while (remaining == 0 && entry + 1 < counts.size()) {
+            ++entry;
+            remaining = (uint64_t) counts[entry];
+        }
+        const bool all_used = entry + 1 >= counts.size() && remaining == 0;
+        const int node = all_used ? nodes.back()
+                                  : (entry < nodes.size() ? nodes[entry] : nodes.back());
+        if (remaining > 0) --remaining;
+        if (blob_sizes[i] == 0) continue;
+        if (shards.empty() || shards.back().numa_node != node) {
+            shards.push_back(HostNumaShard{offset, blob_sizes[i], node});
+        } else {
+            shards.back().bytes += blob_sizes[i];
+        }
+        offset += blob_sizes[i];
+    }
+    shards.erase(std::remove_if(shards.begin(), shards.end(),
+                                [](const HostNumaShard& s) { return s.bytes == 0; }),
+                 shards.end());
+    return shards;
+}
+
+bool numa_blocks_gpu(const NumaArenaPlacement* np, const void* blob_ptr) noexcept {
+    if (np == nullptr || blob_ptr == nullptr) return false;
+    if (!np->plan.expert_counts || np->plan.mode != HostNumaMode::Sharded || !np->mbind_ok) return false;
+    return np->node_of_addr(blob_ptr) != np->plan.primary_node;
+}
+
 const char* numa_mode_name(HostNumaMode mode) noexcept {
     switch (mode) {
         case HostNumaMode::Isolate: return "isolate";
@@ -641,13 +728,15 @@ static bool mbind_page_range(uintptr_t start, uintptr_t end, const std::vector<i
         return true;
     }
     // DMA-pinned (cudaHostRegister) or mlocked pages cannot be migrated by MPOL_MF_MOVE (kernel returns EIO/EBUSY/EINVAL).
-    // Fall back to setting the VMA policy without migration (flags=0), but only report success when any already-resident
-    // pages at the range boundaries actually reside on one of the target nodes (avoids false positives on wrong-node DMA pages).
+    // Fall back to setting the VMA policy without migration (flags=0), but only report success when sampled resident
+    // pages across the range actually reside on one of the target nodes (avoids false positives on wrong-node DMA pages).
     if (move_pages && (errno == EIO || errno == EBUSY || errno == EINVAL)) {
         if (syscall(__NR_mbind, (void*) start, (size_t) (end - start), MPOL_BIND, mask.data(), maxnode, 0U) == 0) {
-            const void* probes[2] = {(const void*) start, (const void*) (end - 1)};
-            for (const void* probe : probes) {
-                const int n = query_page_numa_node(probe);
+            constexpr size_t kSamples = 16;
+            const uintptr_t span = (end - 1) - start;
+            for (size_t i = 0; i < kSamples; ++i) {
+                const uintptr_t off = (kSamples > 1 && span > 0) ? (uintptr_t) (((uint64_t) span * i) / (kSamples - 1)) : 0;
+                const int n = query_page_numa_node((const void*) (start + off));
                 if (n >= 0 && std::find(nodes.begin(), nodes.end(), n) == nodes.end()) {
                     return false;
                 }
@@ -678,7 +767,8 @@ bool bind_memory_nodes(void* addr, size_t bytes, const std::vector<int>& nodes, 
 #endif
 }
 
-bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShard>& shards) noexcept {
+bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShard>& shards,
+                        bool move_pages) noexcept {
 #if defined(__linux__) && defined(__NR_mbind)
     if (base == nullptr || bytes == 0 || shards.empty()) return false;
     const long ps = sysconf(_SC_PAGESIZE);
@@ -702,9 +792,52 @@ bool bind_pinned_shards(void* base, size_t bytes, const std::vector<HostNumaShar
         const uintptr_t end = std::min(raw_end, limit_end);
         if (end <= start) continue;
         ++bound_shards;
-        if (!mbind_page_range(start, end, {s.numa_node}, true)) all_ok = false;
+        if (!mbind_page_range(start, end, {s.numa_node}, move_pages)) all_ok = false;
     }
     return bound_shards > 0 && all_ok;
+#else
+    (void) base; (void) bytes; (void) shards; (void) move_pages;
+    return false;
+#endif
+}
+
+bool verify_numa_shards(const void* base, size_t bytes, const std::vector<HostNumaShard>& shards,
+                        std::vector<std::pair<int, int>>* first_last_out) noexcept {
+    if (first_last_out != nullptr) first_last_out->clear();
+#if defined(__linux__) && defined(__NR_get_mempolicy)
+    if (base == nullptr || bytes == 0 || shards.empty()) return false;
+    const long ps = sysconf(_SC_PAGESIZE);
+    const size_t p_sz = ps > 0 ? (size_t) ps : 4096ULL;
+    bool all_match = true;
+    size_t checked = 0;
+    for (size_t si = 0; si < shards.size(); ++si) {
+        const auto& s = shards[si];
+        if (s.bytes == 0 || s.numa_node < 0 || s.offset >= bytes) {
+            if (first_last_out != nullptr) first_last_out->emplace_back(kNoNumaNode, kNoNumaNode);
+            continue;
+        }
+        const size_t len = std::min(s.bytes, bytes - s.offset);
+        const uintptr_t s_addr = (uintptr_t) base + s.offset;
+        // Skip a trailing partial page shared with the next shard when probing the shard interior.
+        uintptr_t last_addr = s_addr + len - 1;
+        if (si + 1 < shards.size()) {
+            const uintptr_t boundary = s_addr + len;
+            const uintptr_t prev_page_end = (boundary & ~(uintptr_t) (p_sz - 1));
+            if (prev_page_end > s_addr) last_addr = prev_page_end - 1;
+        }
+        const int first_node = query_page_numa_node((const void*) s_addr);
+        const int last_node = query_page_numa_node((const void*) last_addr);
+        if (first_last_out != nullptr) first_last_out->emplace_back(first_node, last_node);
+        ++checked;
+        constexpr size_t kSamples = 16;
+        const uintptr_t span = last_addr > s_addr ? (last_addr - s_addr) : 0;
+        for (size_t i = 0; i < kSamples; ++i) {
+            const uintptr_t off = (kSamples > 1 && span > 0) ? (uintptr_t) (((uint64_t) span * i) / (kSamples - 1)) : 0;
+            const int n = query_page_numa_node((const void*) (s_addr + off));
+            if (n >= 0 && n != s.numa_node) all_match = false;
+        }
+    }
+    return checked > 0 && all_match;
 #else
     (void) base; (void) bytes; (void) shards;
     return false;
@@ -773,14 +906,16 @@ const uint8_t* NumaArenaPlacement::resolve_blob(const uint8_t* blob, int worker_
 }
 
 std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t bytes, const HostNumaPlan& plan,
-                                                            bool create_mirrors) {
+                                                            bool create_mirrors, bool prebound) {
     auto p = std::make_unique<NumaArenaPlacement>();
     p->plan = plan;
     p->base = (const uint8_t*) base;
     p->bytes = bytes;
     if (base == nullptr || bytes == 0) return p;
 
-    if (plan.mode == HostNumaMode::Isolate || plan.mode == HostNumaMode::Mirror) {
+    if (prebound) {
+        p->mbind_ok = true;
+    } else if (plan.mode == HostNumaMode::Isolate || plan.mode == HostNumaMode::Mirror) {
         p->mbind_ok = bind_memory_nodes(base, bytes, {plan.primary_node}, true);
         // If mbind on the primary pinned/driver VMA was still refused, allow mirror creation when the primary arena
         // is already resident on primary_node (e.g. via MPOL_PREFERRED / local first-touch).
@@ -790,7 +925,7 @@ std::unique_ptr<NumaArenaPlacement> place_expert_arena_numa(void* base, size_t b
             p->mbind_ok = true;
         }
     } else {
-        p->mbind_ok = bind_pinned_shards(base, bytes, plan.pinned_shards);
+        p->mbind_ok = bind_pinned_shards(base, bytes, plan.pinned_shards, true);
     }
 
     if (!p->mbind_ok) {

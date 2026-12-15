@@ -39,6 +39,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/cpu/numa.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -517,12 +518,16 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
+    int ple_numa_node = -1;            ///< Linux --ple-io ram: bind PLE table to this NUMA node (-1 = env/default)
+    bool ple_numa_explicit = false;
     int64_t ple_row_cache = 1 << 20;   ///< cache budget in rows of 90 B, held as whole pages; 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    int kv_numa_node = -1;             ///< Linux --kv-resident: bind host KV copy to this NUMA node (-1 = env/default)
+    bool kv_numa_explicit = false;
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure, one controller per GPU stage)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -762,6 +767,8 @@ struct Options {
     /// Explicit pins remain protected. Matching requests replay only the suffix after a retained anchor.
     int prompt_cache = 6;
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+    int conversation_cache_numa_node = -1; // Linux: bind parked conversation buffers to NUMA node (-1 = env/default)
+    bool conversation_cache_numa_explicit = false;
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     /// --serve: the L3 disk tier for parked conversations (conversation_disk.hpp).  Both the directory and a
@@ -868,6 +875,8 @@ void usage() {
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
+                 "  --ple-numa-node N    Linux (--ple-io ram): bind the RAM-resident PLE table to NUMA node N\n"
+                 "                       (env: STRATA_PLE_NUMA_NODE; -1 = OS default)\n"
                  "  --ple-row-cache N    cache budget in rows of 90 B, held as whole pages (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
@@ -885,6 +894,8 @@ void usage() {
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-numa-node N     Linux (--kv-resident): bind host-resident KV cache buffers to NUMA node N\n"
+                 "                       (env: STRATA_KV_NUMA_NODE; -1 = OS default)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows. GPU only:\n"
                  "                       a layer split runs one controller per stage, each growing its own card's\n"
@@ -945,6 +956,8 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
+                 "  --conversation-cache-numa-node N  Linux (--serve): bind parked conversation cache buffers to NUMA\n"
+                 "                       node N (env: STRATA_CONVERSATION_CACHE_NUMA_NODE; -1 = OS default)\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
@@ -2643,12 +2656,20 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
+        else if (a == "--ple-numa-node") {
+            o.ple_numa_node = strata::kernels::cpu::parse_numa_node(nullptr, next("--ple-numa-node"));
+            o.ple_numa_explicit = true;
+        }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-numa-node") {
+            o.kv_numa_node = strata::kernels::cpu::parse_numa_node(nullptr, next("--kv-numa-node"));
+            o.kv_numa_explicit = true;
+        }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -2827,6 +2848,11 @@ int main(int argc, char** argv) {
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
+        }
+        else if (a == "--conversation-cache-numa-node") {
+            o.conversation_cache_numa_node =
+                strata::kernels::cpu::parse_numa_node(nullptr, next("--conversation-cache-numa-node"));
+            o.conversation_cache_numa_explicit = true;
         }
         else if (a == "--conversation-cache-disk") o.conversation_cache_disk = next("--conversation-cache-disk");
         else if (a == "--conversation-cache-disk-gib" || a == "--conversation-cache-disk-slots" ||
@@ -3386,6 +3412,21 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    const int kv_numa = o.kv_numa_explicit ? o.kv_numa_node : strata::kernels::cpu::parse_numa_node("STRATA_KV_NUMA_NODE");
+    strata::core::qsa_set_kv_numa_node(kv_numa);
+    if (kv_numa >= 0 && o.kv_resident <= 0)
+        std::fprintf(stderr,
+                     "strata generate: note: --kv-numa-node / STRATA_KV_NUMA_NODE=%d set without --kv-resident "
+                     "(main KV cache stays in VRAM; only host-resident KV rings use NUMA node %d)\n",
+                     kv_numa, kv_numa);
+    const int cc_numa = o.conversation_cache_numa_explicit
+        ? o.conversation_cache_numa_node
+        : strata::kernels::cpu::parse_numa_node("STRATA_CONVERSATION_CACHE_NUMA_NODE");
+    strata::core::set_conversation_cache_numa_node(cc_numa);
+    if (cc_numa >= 0) {
+        std::fprintf(stderr, "strata generate: conversation cache buffers bound to NUMA node %d%s\n",
+                     cc_numa, o.conversation_cache_mib <= 0 ? " (note: --conversation-cache-mib is 0)" : "");
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -4297,6 +4338,12 @@ int main(int argc, char** argv) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.numa_node = o.ple_numa_explicit ? o.ple_numa_node : strata::kernels::cpu::parse_numa_node("STRATA_PLE_NUMA_NODE");
+        if (pio.numa_node >= 0 && !pio.lock)
+            std::fprintf(stderr,
+                         "strata generate: WARNING: --ple-numa-node / STRATA_PLE_NUMA_NODE=%d ignored with --ple-io %s "
+                         "(use --ple-io ram to keep PLE in RAM and bind it to a NUMA node)\n",
+                         pio.numa_node, o.ple_io.c_str());
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
