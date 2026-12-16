@@ -6,6 +6,7 @@
 // exact bytes BEFORE the expert cache is committed and treats expert residency as the elastic consumer.
 
 #include "strata/prefill/vram_plan.hpp"
+#include "strata/core/auto_cache.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -165,7 +166,7 @@ VramPlan plan_startup_vram(const StartupVramInput& in) {
     // the planned cache under a byte budget: a uniform slot count, then the per-pair sizes inside it
     auto build_cache = [&](uint64_t budget) {
         int64_t n = (int64_t) (budget / (uint64_t) blob);
-        if (in.profile_pairs >= 0) n = std::min<int64_t>(n, in.profile_pairs);
+        n = strata::core::cap_auto_cache_slots(n, in.profile_pairs, in.model_experts);
         return build_layout(n, budget);
     };
 
