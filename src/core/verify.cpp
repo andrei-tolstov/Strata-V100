@@ -1329,14 +1329,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;   // fused_gr_read_multi always writes a.mixed (with or without q8_mixed)
                 if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
-            if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
+            if (!(tap_block_ && tap_out_ != nullptr && tap_n_ > 0) && strata::kernels::fused_gr_read_persist(fa, n, cs))
+                return false;   // STRATA_HC_PERSIST=1; skipped when block-input taps read mixed_
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
@@ -2158,12 +2159,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // DFlash2 taps: STRATA_FUSE_HEAD_GR folds the last layer's write into the head's read, which runs after post() -
     // the layer's completed residual is never materialized in R then, so a tap on it cannot be captured.  Refuse
     // rather than hand the drafter a stale row.
-    if (fuse_head_gr && tap_out_ != nullptr) {
-        for (int k = 0; k < tap_n_; ++k)
+    if (tap_out_ != nullptr && tap_n_ > 0) {
+        for (int k = 0; k < tap_n_; ++k) {
             if (tap_layers_[k] >= g.n_layers - 1) {
-                err = "verify: a DFlash2 tap on the last layer needs STRATA_FUSE_HEAD_GR=0";
-                return false;
+                if (tap_block_) {
+                    err = "verify: block-input DFlash2 tap cannot target the last layer (no successor layer)";
+                    return false;
+                }
+                if (fuse_head_gr) {
+                    err = "verify: a DFlash2 tap on the last layer needs STRATA_FUSE_HEAD_GR=0";
+                    return false;
+                }
             }
+        }
     }
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];

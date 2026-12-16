@@ -37,7 +37,6 @@
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -563,7 +562,9 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
-                assert(g_ != nullptr || !q4_head_);
+                if (q4_head_ && g_ == nullptr) {
+                    std::fprintf(stderr, "strata mtp: WARNING: bind_bytes called with null geometry under --mtp-q4\n");
+                }
                 const int64_t row_cap = mtp_draft_head_row_cap((int64_t) head_row_bytes, g_ ? g_->n_embd : 0, q4_head_);
                 bytes += (uint64_t) (size / 4) * (uint64_t) row_cap + (uint64_t) size;
             }
