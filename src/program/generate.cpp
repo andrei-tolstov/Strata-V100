@@ -14715,7 +14715,7 @@ int main(int argc, char** argv) {
             const int64_t n = (int64_t) ids.size();
             // --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one; a request whose
             // prompt has N tokens or more drafts one MTP token (window of 2). Not with DFlash2 (its own window rule).
-            if (o.spec_long_ctx > 0 && use_mtp && !use_df2) {
+            if (o.spec_long_ctx > 0 && use_mtp && !d2.on) {
                 S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
                 mtp.set_max_drafts(S_mtp - 1);
             }
