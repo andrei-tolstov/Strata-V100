@@ -1,0 +1,38 @@
+[
+ {
+  "label": "4156",
+  "target": 4156,
+  "prompt_tokens": 4145,
+  "reused": 0,
+  "prompt_ms": 5899.5,
+  "prompt_tok_s": 702.6,
+  "output_tokens": 128,
+  "decode_ms": 2411.0,
+  "decode_tok_s": 53.1,
+  "hit_rate": 0.87,
+  "duration_s": 8.3,
+  "wall_s": 8.4,
+  "seed": 42,
+  "base": "http://127.0.0.1:8092",
+  "model": "local",
+  "max_tokens": 128
+ },
+ {
+  "label": "8801",
+  "target": 8801,
+  "prompt_tokens": 8789,
+  "reused": 0,
+  "prompt_ms": 6899.6,
+  "prompt_tok_s": 1273.8,
+  "output_tokens": 128,
+  "decode_ms": 1826.2,
+  "decode_tok_s": 70.1,
+  "hit_rate": 0.952,
+  "duration_s": 8.8,
+  "wall_s": 8.8,
+  "seed": 42,
+  "base": "http://127.0.0.1:8092",
+  "model": "local",
+  "max_tokens": 128
+ }
+]

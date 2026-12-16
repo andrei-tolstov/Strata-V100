@@ -312,6 +312,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(prefill_plan_test PRIVATE include)
   add_test(NAME prefill_plan_test COMMAND prefill_plan_test)
 
+  add_executable(terminal_draft_kv_test tests/program/terminal_draft_kv_test.cpp)
+  target_include_directories(terminal_draft_kv_test PRIVATE include)
+  add_test(NAME terminal_draft_kv_test COMMAND terminal_draft_kv_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
@@ -576,11 +580,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    # --dflash2: the DFlash2 block drafter (include/strata/core/dflash2.hpp).  It is a .cu with cuBLAS (its
+    # projections are fp16 GEMMs), so it lives in this CUDA-enabled target and brings the BLAS target with it.
+    src/core/dflash2.cu
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp
     src/core/conversation_disk.cpp src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp
     src/core/conversation_file.cpp src/core/peer_experts.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target}
+    ${_strata_gpu_blas_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -705,6 +713,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME expert_cache_slot_guard_test COMMAND expert_cache_slot_guard_test)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    # The draft residual must preserve values above FP16 range before final normalization.
+    add_executable(dflash2_overflow_test tests/core/dflash2_overflow_test.cu)
+    target_link_libraries(dflash2_overflow_test PRIVATE strata_engine)
+    add_test(NAME dflash2_overflow_test COMMAND dflash2_overflow_test)
+    set_tests_properties(dflash2_overflow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # The block attention has one writer per output dimension: the keys are split over the block's
+    # warps, so a value pass that let each warp store its own partial sum to the same output is a
+    # race that survives as one warp's mixture.  The private attn_kernel is launched the way the
+    # backend launches it and every row is checked against a CPU double softmax - ring wrap, the
+    # strict 2048 window bound, GQA, head_dim 8..256 (no device: 77).
+    add_executable(dflash2_attention_test tests/core/dflash2_attention_test.cu)
+    target_link_libraries(dflash2_attention_test PRIVATE strata_engine)
+    add_test(NAME dflash2_attention_test COMMAND dflash2_attention_test)
+    set_tests_properties(dflash2_attention_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
@@ -775,6 +799,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(prefill_qsa_geometry_test tests/prefill/prefill_qsa_geometry_test.cpp)
+    target_include_directories(prefill_qsa_geometry_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(prefill_qsa_geometry_test PRIVATE strata_prefill CUDA::cudart)
+    add_test(NAME prefill_qsa_geometry_test COMMAND prefill_qsa_geometry_test)
+    set_tests_properties(prefill_qsa_geometry_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     # the GDN prompt recurrence: the fast four-accumulator chain split (STRATA_GDN_REC_FAST=1) against the baseline
     # pipelined kernel on the same bounded inputs (exit 77 without a CUDA device)
     add_executable(prefill_gdn_parity tests/cuda/prefill_gdn_parity.cpp)

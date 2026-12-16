@@ -1959,3 +1959,64 @@ for measured gains, fixed settings, and numerical checks.
 | `STRATA_Q8_GATHER_WIDE=0` | turns off the 8-wide int8 KV gather (#1095) that the experimental build uses below compute capability 7.5 | +11% on the gather kernel |
 | `STRATA_GDN_REC_WARP=2` | Select the chain-split DeltaNet recurrence explicitly. `1` selects the sync-free control. The fork's normal dispatch already uses `STRATA_GDN_REC_FAST` on Volta. For the original pipelined control, set both `STRATA_GDN_REC_WARP=0` and `STRATA_GDN_REC_FAST=0`. `STRATA_GDN_CHUNK=1` selects the chunked path. | Contributor: +6-9% on the recurrence; not a new gain over this fork |
 | `STRATA_VERIFY_ECAP=N` | Caps the verify window's expert set: token 0 keeps all K picks, the tail keeps the top `N-K` by weight, and a dropped pick joins a kept expert at weight 0. Opt-in, decode windows only. It changes the output. A cap under one entry per draft row (`N < K + spec - 1`, `spec` being the draft window after the suffix/lookup adjustment) is refused at start-up; under two per row the engine warns. | 32K decode, three paired prompts of 512 greedy tokens: +17.7 % at `N=20` and +16.2 % at `N=16`. 2.49 -> 2.81 and 3.24 tokens/window at a flat ms/window. Prompt unchanged. |
+
+## Selected upstream 0.2.29 Qwen4 ports (2026-12-09)
+
+Upstream's 0.2.29 release carries a large Qwen4 speed programme. Most of it targets Blackwell
+(`m16n8k32`, DFlash2, cp.async GDN, 64-row verify windows) or HIP / SYCL / Metal, none of which an
+`sm_70` build can use. This port takes the CUDA parts of upstream `a389331b9` (the qwen4-opt work
+originally from alesha-pro/Strata `0d42d69f1a`) that the fork's own Qwen4 decode profile called out
+as missing: the fused 256 x 8 router and the 2048-wide BF16 reads. The fork's q4_lite CMake guard
+already defined `STRATA_Q4_OPT`; the header and its consumers were absent, so they are added here.
+Every change is compiled only for the q4_lite CUDA geometry: other builds keep the text they had.
+
+| Port | Upstream code | Effect / guard |
+| --- | --- | --- |
+| 2048-wide BF16 GEMV and GDN a/b unrolls | `a389331b9`, `native_bf16.cu` + `verify_kernels.cu` | Constant trip counts for the q4_lite width; the FMAs are in the old order, so the arithmetic is bit-for-bit the same. Compile-time only; the A/B switch cannot turn these off. |
+| Fast 256 x 8 router on the logits | `a389331b9`, `native_router.cu`, `layer.cpp`, `mtp.cpp`, `verify.cpp` | Eight `expf` calls instead of 256; picks the same experts. Weights differ within fp32 rounding, so this is the lossy part and it follows `q4_router_fast()` (`STRATA_Q4_OPT=1`, shape 256/8). |
+| Router and all-resident plan in one launch; one-warp resident plan | `a389331b9`, `verify_kernels.cu` | The fused plan runs only when every routed expert is resident and the device reports compute capability 7 or newer (`__match_any_sync`). The one-warp plan replaces the 128-thread plan for up to 32 entries; otherwise the old kernel runs. |
+| Shared-expert gate row in the router GEMV launch | `a389331b9`, `native_bf16.cu`, `verify.cpp` | One extra CTA for a 1..4 row window under `STRATA_LFUSE`; bitwise the separate launch. |
+| One-token decode windows with no drafter | `a389331b9`, `generate.cpp` | The native-pack path skips verifying a window of empty drafts; a suffix/lookup draft can still widen it. `STRATA_Q4_NO_DRAFT_T1=0` restores the old windows. This is the largest measured 2K-prompt win here; decode was mixed, so see the measurement below before enabling it on a different workload. |
+
+`STRATA_Q4_OPT=0` restores the old host-side routing, planning and window paths in the same binary.
+It does not change the bitwise unrolls. The fused router is deliberately **not** used by the 512/10
+Flash-Next geometry or for Qwen3.6's 256/8 kernel.
+
+Reviewed and not taken: the Blackwell Wave-2 / DFlash2 / `m16n8k32` commits, the HIP / SYCL / Metal
+tiers, upstream's Q4_K i8 down type (this fork has no equivalent `i8_d_type` path), the `kMaxBatch`
+raise (the fused MoE path it serves is gated to sm_80+ here), and upstream's QFUSE one-token
+self-commit correction (the fork's `commit()` has different gating; changing it here would be a
+separate behavioural change).
+
+### Before/after A/B on the removed slow profile (diagnostic)
+
+One Tesla V100-PCIE-16GB, Qwen4-35B-A3B UD-Q4_K_S, int8 KV, the **removed** slow local
+`qwen4-win.json` settings (`--prefill 2048`, `--short-read 98304`, 3,000 expert slots,
+prompt/conversation caches off), `bench/run_v100_prefill.py`, one cold request per size, 32 greedy
+tokens, cooldown to 70 C before each request. This is not the batched profile used for current
+speeds; both arms used identical prompts and settings. The baseline was the pre-port `strata.exe`
+(`sha256 1d21b08f…`) and the ported arm `b60532ba…`, built with CUDA 12.6 for `compute_70/sm_70`.
+
+| Prompt tokens | Baseline prompt ms | Ported prompt ms | Speed-up | Baseline decode tok/s | Ported decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 42,040.5 | 23,192.4 | 1.81x | 43.4 | 40.4 |
+| 8,192 | 81,767.4 | 62,025.5 | 1.32x | 50.8 | 54.4 |
+| 32,768 | 285,538.0 | 223,466.3 | 1.28x | 52.9 | 50.0 |
+
+Prompt rates went 48.7 -> 88.3, 100.2 -> 132.1 and 114.8 -> 146.6 tokens/s. Decode is **not** an
+established gain: it is down at 2K and 32K and up at 8K in this single run. GPU mean temperatures
+were 71-81 C; the 32K rows saw thermal-slowdown samples in both arms (39 baseline, 30 ported).
+
+A diagnostic rerun with `STRATA_Q4_NO_DRAFT_T1=0` took 42,337 ms and 81,343 ms on the 2K and 8K
+prompts (32K: 250,025 ms): the 2K/8K gains come from the window change, while the 32K gain survives
+without it and comes from the kernel ports. No repeats were taken, so treat the 1.28-1.32x rows
+as directional.
+
+The faster router rounds its eight weights differently, so greedy output is not guaranteed to be
+identical: the 2K request's first token changed (16 -> 15), while 8K and 32K kept their first token
+but diverged later. All requests completed with `finish=length` and no errors. Raw rows are in
+`bench/results/q4opt-ab-{baseline,candidate}/result-*.json`.
+
+For current absolute speeds on this card at PCIe 3.0 x16 with the batched profile, see the
+[9 December 64K sweep](../benchmarks/2026-12-09-qwen4-v100-x16-64k.md): 1,569 / 2,944 / 3,031 /
+2,885 prompt tokens/s at 2K / 8K / 32K / 64K, with 85-102 tokens/s decode on short greedy replies.

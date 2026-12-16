@@ -28,6 +28,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1068,8 +1069,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
-               shared_expert_native_bf16_enabled();
+        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch &&
+#ifdef STRATA_Q4_OPT   // upstream a389331b9: the q4_lite shape also fuses a one-row window (n >= 1)
+               (n > 1 || strata::core::q4_opt_enabled()) &&
+#else
+               n > 1 &&
+#endif
+               n <= 8 && shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
@@ -1156,6 +1162,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // so post(sidx, 0)'s whole-window quantize must not run and overwrite it with the unrotated `mixed` (upstream's
     // guards, one flag per step because the folded layers are the ones that rewrite it).
     std::vector<uint8_t> q8_ready(loop_plan.size(), 0);
+    // DFlash2 taps (set_dflash2_taps, include/strata/core/dflash2.hpp): layer `l`'s COMPLETED residual for this
+    // group's rows now lives in R - either because the layer's successor folded its pending write into it (pre, the
+    // usual case) or because the layer applied that write itself (post's last layer and its control-vector case).
+    // Copy it out for the drafter.  A plain device-to-device copy, so it captures with the window's graph.  A batch
+    // window captures nothing: no drafter drafts in one.
+    auto tap_copy = [&](int64_t l, int grp, int64_t n, cudaStream_t cs, std::string& err) -> bool {
+        if (tap_out_ == nullptr || batch_rec_ || tap_n_ <= 0) return true;
+        const int tb = tb_[grp];
+        const size_t row = tap_block_ ? (size_t) N : (size_t) (HC * N);
+        const float* src = tap_block_ ? mixed_ + (size_t) tb * (size_t) N : R_ + (size_t) tb * row;
+        for (int k = 0; k < tap_n_; ++k) {
+            if (tap_layers_[k] != l) continue;
+            if (cudaMemcpyAsync(tap_out_ + ((size_t) k * (size_t) MT + (size_t) tb) * row, src,
+                                (size_t) n * row * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "verify: the DFlash2 tap copy failed";
+                return false;
+            }
+        }
+        return true;
+    };
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -1311,6 +1337,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        // DFlash2 taps: the read above folded layer l-1's pending write into R, so R now holds layer l-1's completed
+        // residual - the value this layer's mixer is about to read - and `mixed_` holds this layer's block input
+        // (the Qwen4 / RadixArk tap).  Copy the requested one out before anything else writes it.
+        if (l > 0 && !tap_copy(l - 1, grp, n, cs, err)) return false;
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -1924,6 +1954,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
+        bool plan_fused = false;
+        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; the q4_lite 256 x 8 for 1+ rows (upstream a389331b9)
+        const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
+#ifdef STRATA_Q4_OPT
+                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+#else
+                                        n > 1 && NE == 512 && K == 10;
+#endif
         if (has_gate_l && w_router != nullptr) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
@@ -1935,7 +1973,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                     router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router (loop): " + std::string(e.what()); return false; }
-        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        } else if (route_native_multi) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -1944,6 +1982,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+#ifdef STRATA_Q4_OPT
+                if (NE == 256) {
+                    if (ar_on() && K == 8 && n <= 8 && route_and_plan_256x8_supported()) {
+                        route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                             hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                             (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                             (long long) max_t_ * K, cs, m_plan_err_);
+                        plan_fused = true;
+                    } else {
+                        native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                    }
+                } else
+#endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
@@ -1986,6 +2037,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (ecap > K && n > 1 && n <= strata::kernels::kVerifyMaxT)
             strata::kernels::verify_ecap(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, ecap, cs);
         if (ar_on()) {
+            if (!plan_fused)
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
@@ -2043,7 +2095,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0),
+                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0),
                                     loop_on ? pass : -1, loop_on ? l : -1);
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
@@ -2083,6 +2135,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }();
     const bool fuse_head_gr = !loop_on && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
+    // DFlash2 taps: STRATA_FUSE_HEAD_GR folds the last layer's write into the head's read, which runs after post() -
+    // the layer's completed residual is never materialized in R then, so a tap on it cannot be captured.  Refuse
+    // rather than hand the drafter a stale row.
+    if (fuse_head_gr && tap_out_ != nullptr) {
+        for (int k = 0; k < tap_n_; ++k)
+            if (tap_layers_[k] >= g.n_layers - 1) {
+                err = "verify: a DFlash2 tap on the last layer needs STRATA_FUSE_HEAD_GR=0";
+                return false;
+            }
+    }
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
         const int64_t l = stp.layer;
@@ -2262,6 +2324,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (batch_rec_) cvec_apply_rows(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, brow_ + tb, cs);
             else cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
+        // DFlash2 taps: the last layer has no successor to fold its write in, so its completed residual is here.
+        // (Every other layer's tap is taken by its successor's read; a control vector's layer is complete there too.)
+        if (!tap_block_ && l == g.n_layers - 1 && !tap_copy(l, grp, n, cs, err)) return false;
         return true;
     };
 
@@ -3347,8 +3412,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
-        // a one-token window has advanced the state itself (record_window): no commit graph
+    if (last_t_ == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit()) {
+        // a one-token window has advanced the state itself (record_window): no commit graph; record_window only
+        // self-commits under these same conditions (STRATA_QFUSE and batch windows still need the commit graph)
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the

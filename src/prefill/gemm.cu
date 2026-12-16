@@ -813,6 +813,10 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    // Qwen4-35B-A3B (q4_lite, n_embd 2048): attn_qkv/attn_q at 8192 rows and attn_gate at 4096 rows.
+    // Ported from upstream PR #9774 (measured on Tesla P40, cc 6.x; opt-in STRATA_DENSE_F32=1).
+    if (K == 2048 && N == 8192) return 2048;
+    if (K == 2048 && N == 4096) return 4096;
     return 0;
 }
 #endif
