@@ -79,6 +79,17 @@ English).
 
 ## Release notes
 
+### Upstream sync v0.1.45.15 and V100 ports — 16 December 2026
+
+This update merges upstream Strata v0.1.45.15 while keeping the Volta kernels, the
+pipeline profile, the NUMA placement, and the conversation cache of this fork. It adds
+selected performance ports measured on this fork's two-V100 machine: `STRATA_CUDA_STACK_BYTES`,
+`STRATA_NATIVE_DENSE_ARENA`, `STRATA_ROPE_TABLE_SKIP`, the `--spec-long-ctx` long-context
+speculative-decode option (refused together with `--batch`), a skip of a dead FP32 mixed
+write in half 0 prefill, QSA 8-row score chunking, and a cap on the MTP Q4 draft-head rows.
+The engine version is 0.1.45.15. See [NVIDIA_V100.md](docs/NVIDIA_V100.md) for measurements
+and limits.
+
 ### Engine 0.1.45.8 — 16 November 2026
 
 [Release v0.1.45.8](https://github.com/jmnargi/Strata-V100/releases/tag/v0.1.45.8)
@@ -445,7 +456,7 @@ For the full evidence and implementation scope, see [PR #1](https://github.com/j
 - **Older graphics cards** (Tesla P40 / V100, GTX 10, Radeon VII / MI50, RX 6700 XT, RX 5500 XT): [Older GPUs](docs/OLDER_GPUS.md).
 - **Intel Arc**, built from source on Linux: [Intel Arc](docs/INTEL_ARC.md).
 - **AMD Ryzen AI Max (Strix Halo)**, built from source on Linux: [Strix Halo](docs/STRIX_HALO.md).
-- **Older processors without AVX2**: they work, but slowly. [Older CPUs](docs/INSTALL.md#older-cpus-experimental).
+- **Older processors without AVX2**: they work, but slowly; the CPU path also carries AVX1/F16C dual-ISA kernels. [Older CPUs](docs/INSTALL.md#older-cpus-experimental).
 
 ## Install and start
 
@@ -522,6 +533,21 @@ How it behaves:
 - After `idle_s` seconds without an image request the encoder stops, and the expert caches grow back to their full size. Encoded images stay cached on disk, so sending the same picture again does not re-encode it.
 - Measured on this fork's two-V100 layer split: the caches hold **14,005** resident experts while the encoder is idle (12,688 with the encoder resident), a cold image request answered in **5.9 s**, and both caches returned to 14,005 after the encoder unloaded. See [details](docs/DETAILS.md).
 
+### NUMA placement (Linux, opt-in)
+
+On multi-socket Linux hosts the engine can place experts and buffers by NUMA node instead
+of the default OS spread:
+
+- `STRATA_NUMA_EXPERTS=n0,n1,...` places a fixed number of experts per node (the first
+  count is the GPU's own node) and makes every host-to-GPU expert copy read from that node
+  only. Without it the `sharded` split follows free RAM.
+- `--ple-numa-node N` binds the RAM-resident PLE n-gram table to node N.
+- `--kv-numa-node N` binds the host-resident KV cache buffers to node N.
+
+All three are ignored with a warning when the node binding fails, and the default placement
+is kept. See [ENVIRONMENT.md](docs/ENVIRONMENT.md) and
+[ENGINE_FLAGS.md](docs/ENGINE_FLAGS.md) for exact behaviour and limits.
+
 ## Something went wrong
 
 The common problems and their fixes are in [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). That page covers
@@ -548,15 +574,14 @@ See [`benchmarks/README.md`](benchmarks/README.md) and [`docs/DETAILS.md`](docs/
 
 ## Project history
 
-This fork develops V100 support and V100-specific work while retaining Strata's upstream development. Recent integration and performance pull requests illustrate that process:
+This fork develops V100 support and V100-specific work while retaining Strata's upstream development. The [commit history](https://github.com/andrei-tolstov/Strata-V100/commits/main) records every integration and performance change. Selected merged work:
 
-- [#14 — Merge upstream v0.1.36 while preserving V100 support](https://github.com/jmnargi/Strata-V100/pull/14)
-- [#15 — Port measured V100 KV gather and GDN recurrence changes from upstream PR #627](https://github.com/jmnargi/Strata-V100/pull/15)
-- [#16 — Reduce V100 decode-attention shuffles and shared-memory traffic](https://github.com/jmnargi/Strata-V100/pull/16)
-- [#17 — Port upstream PR #600's Volta prompt-attention kernel](https://github.com/jmnargi/Strata-V100/pull/17)
-- [#88 — Read Gyro-L's pair-trellis experts (TQP5/6/7), fix the folded decode window and the layer split's prompt helper, and move the V100 profile to `layer_split 14`](https://github.com/jmnargi/Strata-V100/pull/88)
+- AVX1/F16C dual-ISA ggml-cpu and NUMA placement for pre-AVX2 CPUs (PR #1 and follow-ups, December 2026)
+- A `--loop-adapter` recurrent core with cuBLAS prefill ported to CUDA (December 2026)
+- NUMA expert-count placement, PLE/host-KV node pinning, and mbind locality repairs (December 2026)
+- Upstream v0.1.45.15 merge plus `STRATA_CUDA_STACK_BYTES`, `STRATA_NATIVE_DENSE_ARENA`, `STRATA_ROPE_TABLE_SKIP`, and `--spec-long-ctx` (December 2026)
 
-These reports describe specific tested changes; they are not a blanket claim of faster performance across models or GPUs. For more detail, browse the [complete pull request history](https://github.com/jmnargi/Strata-V100/pulls?q=is%3Apr+is%3Amerged) and [commit history](https://github.com/jmnargi/Strata-V100/commits/main).
+These reports describe specific tested changes; they are not a blanket claim of faster performance across models or GPUs.
 
 ## Credits and license
 
