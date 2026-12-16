@@ -43,7 +43,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <stdexcept>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -714,8 +713,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         std::vector<uint8_t> raw;
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
+            if (g_ == nullptr) { err = "mtp: model geometry not loaded"; return false; }
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            const int64_t row_cap = mtp_draft_head_row_cap(row_bytes, g_ ? g_->n_embd : 0, q4_head_);
+            const int64_t row_cap = mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_cap)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
@@ -975,8 +975,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 float* kc = kcur_ + t * NKV * HD;
                 if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
                 else {
-                    if (st_.cos_tab == nullptr || st_.sin_tab == nullptr)
-                        throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path");
+                    if (st_.cos_tab == nullptr || st_.sin_tab == nullptr) {
+                        err = "mtp: RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path";
+                        return false;
+                    }
                     rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
                 }
             }
@@ -1018,11 +1020,7 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     const QsaShapes s = shapes_of(*g_);
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
-    else {
-        if (st_.cos_tab == nullptr || st_.sin_tab == nullptr)
-            throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path");
-        rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
-    }
+    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -1051,6 +1049,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
                                   (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
                 err = "mtp: q split failed";
+                return false;
+            }
+            if (!native_rope_enabled() && (st_.cos_tab == nullptr || st_.sin_tab == nullptr)) {
+                err = "mtp: RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path";
                 return false;
             }
             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);

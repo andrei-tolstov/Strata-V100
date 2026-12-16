@@ -75,7 +75,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <stdexcept>
 #include <immintrin.h>
 
 #if defined(STRATA_GPU_METAL)
@@ -1550,16 +1549,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
+                if (!native_rope_enabled() && (st.cos_tab == nullptr || st.sin_tab == nullptr)) {
+                    err = "verify: RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path";
+                    return false;
+                }
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
                     if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, sx);
                     else rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, sx);
                     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, sx);
-                    else {
-                        if (st.cos_tab == nullptr || st.sin_tab == nullptr)
-                            throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path");
-                        rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, sx);
-                    }
+                    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, sx);
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
@@ -1830,10 +1829,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         pr.p[t - tb] = qsa_attn_pools(sx);
                     }
-                    // QsaScoreRows holds at most 8 rows per launch (qsa_select.hpp), whereas rows_ok
-                    // allows up to kAttnRowsMax for qsa_decode_attn_batch_rows; chunk scores by 8.
-                    for (int t0 = tb; t0 < te; t0 += 8) {
-                        const int m = std::min(te - t0, 8);
+                    // QsaScoreRows holds at most kScoreRowsChunk rows per launch (qsa_select.hpp), whereas rows_ok
+                    // allows up to kAttnRowsMax for qsa_decode_attn_batch_rows; chunk scores by capacity.
+                    constexpr int kScoreRowsChunk =
+                        (int) (sizeof(strata::kernels::QsaScoreRows::pooled) / sizeof(strata::kernels::QsaScoreRows::pooled[0]));
+                    for (int t0 = tb; t0 < te; t0 += kScoreRowsChunk) {
+                        const int m = std::min(te - t0, kScoreRowsChunk);
                         strata::kernels::QsaScoreRows sr;
                         sr.n = m;
                         for (int i = 0; i < m; ++i) {
@@ -2109,6 +2110,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    // gate+up pair launch is for n > 1; at n == 1 (STRATA_Q4_OPT) only sg_ready applies
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0),
                                     loop_on ? pass : -1, loop_on ? l : -1);
                 sg_gated_[grp] = sg_ready;

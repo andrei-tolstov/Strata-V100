@@ -1608,7 +1608,8 @@ void usage() {
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
                  "  --spec-long-ctx N    a request whose prompt has N tokens or more drafts one token per check whatever\n"
-                 "                       --spec says (a deeper window pays at a short context, costs at a long one); 0 = off\n"
+                 "                       --spec says (a deeper window pays at a short context, costs at a long one;\n"
+                 "                       not with --batch); 0 = off\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -5219,6 +5220,16 @@ int main(int argc, char** argv) {
                          (int) strata::kernels::kVerifyMaxT);
             return 2;
         }
+        if (o.dflash2_block > 0 && o.spec < o.dflash2_block) {
+            std::fprintf(stderr, "strata generate: WARNING: --spec %d is smaller than --dflash2-block %d; "
+                                 "only %d of %d draft proposals will be verified per window (recommend --spec %d)\n",
+                         o.spec, o.dflash2_block, o.spec - 1, o.dflash2_block - 1, o.dflash2_block);
+        }
+    }
+    if (o.spec_long_ctx > 0 && o.batch > 0) {
+        std::fprintf(stderr, "strata generate: --spec-long-ctx cannot be combined with --batch "
+                             "(per-slot draft width is shared across batch slots)\n");
+        return 2;
     }
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
     // --pipeline-windows (opt-in): one conversation's windows with the two stages of a layer split overlapped.  Decided
@@ -13413,9 +13424,6 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         const int S_mtp_uncapped = S_mtp;   // --spec-long-ctx: the window before a long prompt caps it
-        if (o.spec_long_ctx > 0 && o.batch > 0 && use_mtp && !d2.on) {
-            std::fprintf(stderr, "strata serve: --spec-long-ctx is disabled under --batch to keep per-slot draft width isolated\n");
-        }
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);

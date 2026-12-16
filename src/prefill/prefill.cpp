@@ -1514,7 +1514,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool compact) {
     // The fused kernels' blob is the Flash-Next Q2_0 layout (640 values a row); take the larger of that and the
     // compiled shape's own width so a pack that takes either path never under-allocates.
     return {std::max<size_t>(ts * K * GUW, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max<size_t>(ts * K * NFF, (fused::act_bytes((int64_t) (T * K), 640) + 3) / 4),
+            std::max<size_t>(ts * K * NFF, (fused::act_bytes((int64_t) (T * K), std::max<int64_t>(NFF, 640)) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), NFF)};
 }
