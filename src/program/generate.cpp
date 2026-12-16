@@ -4384,7 +4384,9 @@ int main(int argc, char** argv) {
         const unsigned long long req = starts_digit ? std::strtoull(stk_env, &endp, 10) : 0;
         if (!starts_digit || endp == stk_env || *endp != '\0') {
             std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not a non-negative integer; ignored\n", stk_env);
-        } else if (req > 0) {
+        } else if (req == 0) {
+            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=0: keeping default CUDA stack limit\n");
+        } else {
             constexpr unsigned long long kMinStack = 64;
             constexpr unsigned long long kMaxStack = 65536;
             const size_t target = (size_t) std::min(std::max(req, kMinStack), kMaxStack);
@@ -5203,6 +5205,7 @@ int main(int argc, char** argv) {
                               : !o.mtp.empty() ? "it and --mtp are two drafters for one window"
                               : batch_mtp_raw ? "it and --batch-mtp are two drafters for one window"
                               : o.batch >= 2 ? "it needs serial requests; --batch 2 or more is not supported"
+                              : !o.loop_adapter.empty() ? "it cannot be combined with --loop-adapter"
                               : o.pipeline_windows >= 2
                                     ? "it has no teacher-forced draft chain (--pipeline-windows 2); use 0 or 1"
                                     : nullptr;
@@ -13410,6 +13413,9 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         const int S_mtp_uncapped = S_mtp;   // --spec-long-ctx: the window before a long prompt caps it
+        if (o.spec_long_ctx > 0 && o.batch > 0 && use_mtp && !d2.on) {
+            std::fprintf(stderr, "strata serve: --spec-long-ctx is disabled under --batch to keep per-slot draft width isolated\n");
+        }
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -14715,8 +14721,8 @@ int main(int argc, char** argv) {
             }
             const int64_t n = (int64_t) ids.size();
             // --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one; a request whose
-            // prompt has N tokens or more drafts one MTP token (window of 2). Not with DFlash2 (its own window rule).
-            if (o.spec_long_ctx > 0 && use_mtp && !d2.on) {
+            // prompt has N tokens or more drafts one MTP token (window of 2). Not with DFlash2 or --batch.
+            if (o.spec_long_ctx > 0 && o.batch == 0 && use_mtp && !d2.on) {
                 S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
                 mtp.set_max_drafts(S_mtp - 1);
             }
@@ -19673,11 +19679,15 @@ int main(int argc, char** argv) {
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        if (o.spec_long_ctx > 0 && use_mtp && !d2.on && (int64_t) o.tokens.size() >= o.spec_long_ctx && S_mtp > 2)
+            S_mtp = 2;
+        if (use_mtp && (S_mtp < o.spec || mtp.max_t() > S_mtp)) mtp.set_max_drafts(S_mtp - 1);
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
         if (use_mtp && !first_window &&
-            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
+            !mtp.draft_first(S_mtp, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -19691,10 +19701,6 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-        if (o.spec_long_ctx > 0 && use_mtp && !d2.on && (int64_t) o.tokens.size() >= o.spec_long_ctx && S_mtp > 2)
-            S_mtp = 2;
-        if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         std::vector<int32_t> sbuf((size_t) o.spec, 0);

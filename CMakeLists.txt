@@ -332,6 +332,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(mtp_head_rule_test PRIVATE include)
   add_test(NAME mtp_head_rule_test COMMAND mtp_head_rule_test)
 
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)

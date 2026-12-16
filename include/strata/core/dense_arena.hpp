@@ -7,9 +7,9 @@ namespace strata::core {
 /// vectorized loads, Tensor Core / cp.async, and packed Q8_0 matrices).
 constexpr uint64_t kDenseArenaAlign = 256;
 
-/// Opt-in gate for STRATA_NATIVE_DENSE_ARENA: unset, empty, or "0" keeps legacy per-matrix cudaMalloc.
+/// Opt-in gate for STRATA_NATIVE_DENSE_ARENA: only exact "1" enables the contiguous arena.
 inline bool dense_arena_enabled(const char* env) {
-    return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
 /// Round `bytes` up to a multiple of `align` (power of two). Returns 0 on overflow.

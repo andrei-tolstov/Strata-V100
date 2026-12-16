@@ -2,7 +2,6 @@
 // regression exercises the same row slicing as Prefill, without loading a model.
 #pragma once
 
-#include "strata/core/geometry.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
