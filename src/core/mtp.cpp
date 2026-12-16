@@ -562,7 +562,7 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
-                const int64_t row_cap = mtp_draft_head_row_cap((int64_t) head_row_bytes, g_.n_embd, q4_head_);
+                const int64_t row_cap = mtp_draft_head_row_cap((int64_t) head_row_bytes, g_ ? g_->n_embd : 0, q4_head_);
                 bytes += (uint64_t) (size / 4) * (uint64_t) row_cap + (uint64_t) size;
             }
         }
@@ -714,7 +714,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            const int64_t row_cap = mtp_draft_head_row_cap(row_bytes, g_.n_embd, q4_head_);
+            const int64_t row_cap = mtp_draft_head_row_cap(row_bytes, g_ ? g_->n_embd : 0, q4_head_);
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_cap)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
