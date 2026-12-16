@@ -8560,6 +8560,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                                                           config_bytes, launch_args)
     if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
         ap.error("batch_telemetry must be true or false")
+    if "allow_no_api_key" in cfg and type(cfg["allow_no_api_key"]) is not bool:
+        ap.error("allow_no_api_key must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -8605,8 +8607,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     except ValueError as e:
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
-    if a.host not in ("127.0.0.1", "localhost", "::1") and not preflight_api_key:
-        print("[strata] a non-loopback bind requires an inference API key", file=sys.stderr, flush=True)
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not preflight_api_key and cfg.get("allow_no_api_key") is not True:
+        print("[strata] a non-loopback bind requires an inference API key "
+              "(or \"allow_no_api_key\": true in the config)", file=sys.stderr, flush=True)
         return 2
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()

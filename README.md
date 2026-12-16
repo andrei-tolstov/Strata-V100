@@ -352,6 +352,23 @@ that stage is the x4 card, which streams 1.77 GiB of the 16.8 GiB a read moves. 
 
 ## V100 benchmark
 
+### Qwen4-35B-A3B, current q4_lite build (9 December 2026)
+
+One Tesla V100-PCIE-16GB at PCIe 3.0 x16, Ryzen 5 3600, 96 GiB RAM (DIMMs report DDR4-3200; a DDR4-2133 host was not available), driver 560.76, CUDA 12.6, engine `b60532ba` (commit `902aa7ab5`). UD-Q4_K_S, int8 KV, 3,000 expert slots, `--prefill 8192`, `--short-read 0`, `STRATA_SELECT_SIMT=1`. Three cold uncached requests per size, 64 greedy output tokens, cooldown to 70 C; values are medians. The old `qwen4-win.json` short-read profile was removed — its ~90-150 tokens/s rows were a configuration artefact.
+
+| Prompt | Prefill (tokens/s) | Median prompt ms | Decode (tokens/s) | Median decode ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 2K | 1,569 | 1,305 | 95.1 | 673 |
+| 4K | 2,336 | 1,754 | 84.8 | 755 |
+| 8K | 2,944 | 2,782 | 86.3 | 741 |
+| 16K | 3,037 | 5,395 | 87.4 | 732 |
+| 32K | 3,031 | 10,813 | 101.5 | 630 |
+| 64K | 2,885 | 22,714 | 87.9 | 728 |
+
+Decode includes lookup-draft windows and is not a chat-conversation decode test. [Full report and raw rows](benchmarks/2026-12-09-qwen4-v100-x16-64k.md).
+
+### Qwen3.8-Flash-Next Q2_0 (historical, 2 October 2026)
+
 The table below records a single-card run on one Tesla V100-PCIE-16GB using PCIe Gen3 x16. The test machine also has a second V100 on PCIe Gen3 x4; it was not used for this run. Results from a two-card setup or from a machine with two full-width links may differ and could be better. It is a reproducible measurement, not a promise of speed on other systems.
 
 | Target prompt | Median prompt tokens | Prefill (tokens/s) | Decode (tokens/s) | Maximum GPU temperature |
@@ -378,6 +395,22 @@ Recent V100 pull requests include measured kernel-level changes and explicitly r
 ## V100 performance work
 
 The V100 work spans the prompt path, decode path, memory use, storage reads, and multi-GPU execution. The changes below are in the fork's merged history; each link includes its own test method, hardware details, and limitations. Kernel timing improvements do not necessarily produce the same percentage gain in full-model throughput.
+
+### Qwen4 upstream 0.2.29 ports on V100 (9 December 2026)
+
+A selective port of upstream [`a389331b9`](https://github.com/Niko1221/Strata/commit/a389331b9)
+brings the fused 256 x 8 router, one-warp resident expert plan, 2048-wide BF16 reads and
+no-drafter one-token windows to the q4_lite Volta build; Blackwell / HIP / SYCL / Metal work was
+reviewed but not ported. `STRATA_Q4_OPT=0` restores the old host-side paths and
+`STRATA_Q4_NO_DRAFT_T1=0` restores four-token empty-draft windows. The fast router rounds weights
+differently, so greedy output is not guaranteed to be byte-identical.
+
+The before/after A/B used the now-removed slow `qwen4-win.json` profile (one cold request per size):
+2K prompt 42.0 -> 23.2 s, 8K 81.8 -> 62.0 s, 32K 285.5 -> 223.5 s. Decode was mixed (43.4 -> 40.4,
+50.8 -> 54.4, 52.9 -> 50.0 tokens/s); the 2K/8K gains disappear with the window change disabled.
+Those single runs are a diagnostic, not current speed — see the x16 table above for the batched
+profile, and the [V100 guide](docs/NVIDIA_V100.md#selected-upstream-029-qwen4-ports-2026-12-09)
+for method and raw rows.
 
 ### Prompt processing
 

@@ -72,16 +72,17 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
+    const bool need_probe = t_full > 1 && (cost_n_[t_full] < kProbes || stale(t_full));
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // a wider size that is unmeasured or whose cost has gone stale is measured, so a guessed prior or one slow stretch cannot price it out for good
+        if (best_t < t_full && q >= 0.85 && need_probe) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    if (t_full > p.t && (cost_n_[t_full] < kProbes || stale(t_full)) && q >= 0.85) {
+    if (t_full > p.t && need_probe && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
     }
@@ -129,13 +130,14 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
         if (r > best) { best = r; best_k = k; }
     }
     const int t_full = t_mtp + kmax;
+    const bool need_probe = cost_n_[t_full] < kProbes || stale(t_full);
     if (best_k > 0 && best > base * (1.0 + margin_)) {
-        // As choose(): a profitable shorter chain must not keep a stale full size from being measured again.
-        if (best_k < kmax && p_mtp * c >= 0.6 && stale(t_full)) return kmax;
+        // As choose(): a profitable shorter chain must not keep an unmeasured or stale full size from being measured.
+        if (best_k < kmax && p_mtp * c >= 0.6 && need_probe) return kmax;
         return best_k;
     }
     // as choose(): a size whose cost is only guessed is tried a few times when the continuation looks likely
-    if ((cost_n_[t_full] < kProbes || stale(t_full)) && p_mtp * c >= 0.6) return kmax;
+    if (need_probe && p_mtp * c >= 0.6) return kmax;
     return 0;
 }
 

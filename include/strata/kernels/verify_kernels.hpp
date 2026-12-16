@@ -108,6 +108,15 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+#ifdef STRATA_Q4_OPT
+/// Upstream a389331b9: 256 x 8 top-k on the logits fused with the all-resident expert plan in one launch
+/// (n_tok in 1..8). CUDA sm_70+ only; unsupported devices keep the two-launch path.
+bool route_and_plan_256x8_supported();
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err = nullptr);
+#endif
 /// STRATA_VERIFY_ECAP (relaxed MTP, opt-in): cap the verify window's expert set in place - token 0 keeps all k
 /// picks, the speculative tail (tokens 1..n-1) keeps the top (cap - k) entries by routing weight; a dropped entry
 /// joins a kept expert's group round-robin with weight 0, so the plan reads no expert the capped set does not name

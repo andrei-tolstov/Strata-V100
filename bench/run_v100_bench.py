@@ -154,6 +154,7 @@ def main() -> int:
     ap.add_argument("--repeats", type=positive_int, help="run the selected rows this many times, each repeat "
                                                          "with its own fresh prompt (default: 1)")
     ap.add_argument("--base", help=f"server base URL (default: {BASE})")
+    ap.add_argument("--api-key", help="API key to send (default: STRATA_API_KEY from .strata-service.env)")
     ap.add_argument("--model", help=f"model name to request (default: {MODEL})")
     ap.add_argument("--max-tokens", type=positive_int,
                     help=f"generated-token budget per row request (default: {MAX_TOKENS}); probe requests stay tiny")
@@ -163,7 +164,7 @@ def main() -> int:
 
     tok = Tokenizer.from_gguf(args.model_gguf)
     session = requests.Session()
-    session.headers.update({"Authorization": f"Bearer {api_key()}", "Content-Type": "application/json"})
+    session.headers.update({"Authorization": f"Bearer {args.api_key or api_key()}", "Content-Type": "application/json"})
     base_url = args.base or BASE
     model = args.model or MODEL
     max_tokens = args.max_tokens or MAX_TOKENS

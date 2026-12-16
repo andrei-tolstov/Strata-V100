@@ -106,6 +106,7 @@ struct StartupVramInput {
     bool sized_slots_wanted = false;    ///< native pack + profile + not --expert-cache-per-layer
     const std::vector<int64_t>* pair_slot_bytes = nullptr;  ///< raw blob bytes per ranked pair
     int64_t profile_pairs = -1;         ///< cap on the auto slot count (-1: none)
+    int64_t model_experts = -1;         ///< upper bound n_layers * n_expert on auto slots (-1: none)
 
     bool prefill_borrow = false;
     bool prefill_auto = false;

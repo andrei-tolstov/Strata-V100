@@ -1,0 +1,164 @@
+{
+  "2048": {
+    "repeats": 3,
+    "prompt_tokens": 2048,
+    "prompt_ms_all": [
+      1328.6,
+      1304.5,
+      1305.0
+    ],
+    "prompt_ms_median": 1305.0,
+    "prompt_tps_all": [
+      1541.47,
+      1569.95,
+      1569.35
+    ],
+    "prompt_tps_median": 1569.35,
+    "output_first_ids": [
+      [
+        927
+      ],
+      [
+        5284
+      ],
+      [
+        18
+      ]
+    ]
+  },
+  "4096": {
+    "repeats": 3,
+    "prompt_tokens": 4096,
+    "prompt_ms_all": [
+      1753.6,
+      1750.9,
+      1792.8
+    ],
+    "prompt_ms_median": 1753.6,
+    "prompt_tps_all": [
+      2335.77,
+      2339.37,
+      2284.69
+    ],
+    "prompt_tps_median": 2335.77,
+    "output_first_ids": [
+      [
+        15
+      ],
+      [
+        23
+      ],
+      [
+        22
+      ]
+    ]
+  },
+  "8192": {
+    "repeats": 3,
+    "prompt_tokens": 8192,
+    "prompt_ms_all": [
+      2782.2,
+      2781.9,
+      2793.4
+    ],
+    "prompt_ms_median": 2782.2,
+    "prompt_tps_all": [
+      2944.43,
+      2944.75,
+      2932.63
+    ],
+    "prompt_tps_median": 2944.43,
+    "output_first_ids": [
+      [
+        4206
+      ],
+      [
+        727
+      ],
+      [
+        15
+      ]
+    ]
+  },
+  "16384": {
+    "repeats": 3,
+    "prompt_tokens": 16384,
+    "prompt_ms_all": [
+      5375.2,
+      5466.0,
+      5395.4
+    ],
+    "prompt_ms_median": 5395.4,
+    "prompt_tps_all": [
+      3048.07,
+      2997.44,
+      3036.66
+    ],
+    "prompt_tps_median": 3036.66,
+    "output_first_ids": [
+      [
+        24469
+      ],
+      [
+        20
+      ],
+      [
+        20
+      ]
+    ]
+  },
+  "32768": {
+    "repeats": 3,
+    "prompt_tokens": 32768,
+    "prompt_ms_all": [
+      10784.5,
+      10829.4,
+      10812.5
+    ],
+    "prompt_ms_median": 10812.5,
+    "prompt_tps_all": [
+      3038.43,
+      3025.84,
+      3030.57
+    ],
+    "prompt_tps_median": 3030.57,
+    "output_first_ids": [
+      [
+        7189
+      ],
+      [
+        25
+      ],
+      [
+        318
+      ]
+    ]
+  },
+  "65536": {
+    "repeats": 3,
+    "prompt_tokens": 65536,
+    "prompt_ms_all": [
+      22713.5,
+      22685.4,
+      23061.8
+    ],
+    "prompt_ms_median": 22713.5,
+    "prompt_tps_all": [
+      2885.33,
+      2888.91,
+      2841.76
+    ],
+    "prompt_tps_median": 2885.33,
+    "output_first_ids": [
+      [
+        21
+      ],
+      [
+        321
+      ],
+      [
+        28
+      ]
+    ]
+  }
+}
