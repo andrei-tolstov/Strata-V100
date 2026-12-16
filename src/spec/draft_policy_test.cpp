@@ -133,7 +133,7 @@ int main() {
         // unmeasured wider chain (k=3, T=7) whose pessimistic prior loses to k=1 must still be probed.
         DraftPolicy p(8);
         for (int i = 0; i < 20; ++i) p.observe(false, 4, 2, 0, 18.0);
-        for (int i = 0; i < 12; ++i) p.observe_chain(4, 1, 3, 40, 18.5);
+        for (int i = 0; i < 12; ++i) p.observe_chain(4, 1, 4, 40, 18.5);
         check(p.chain(4, 0.9, 3, 40) == 3,
               "chain probe: unmeasured wider chain is probed even when a shorter chain beats MTP");
         for (int i = 0; i < 3; ++i) p.observe_chain(4, 3, 6, 40, 20.0);
