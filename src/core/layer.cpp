@@ -2,6 +2,7 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/env_flag.hpp"
 #include "strata/core/rope_table_skip.hpp"
 #include "strata/kernels/cpu/numa.hpp"
 #include "strata/core/native_dense.hpp"
@@ -847,10 +848,8 @@ int qsa_kv_numa_node() {
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 static bool qsa_rope_table_needed() {
-    const char* skip_v = std::getenv("STRATA_ROPE_TABLE_SKIP");
-    const bool skip_opt_in = skip_v != nullptr && skip_v[0] == '1' && skip_v[1] == '\0';
-    const char* tbl_v = std::getenv("STRATA_ROPE_TABLE");
-    const bool rope_table_opt_in = tbl_v != nullptr && tbl_v[0] == '1' && tbl_v[1] == '\0';
+    const bool skip_opt_in = strata::core::env_flag_is_exact_1(std::getenv("STRATA_ROPE_TABLE_SKIP"));
+    const bool rope_table_opt_in = strata::core::env_flag_is_1(std::getenv("STRATA_ROPE_TABLE"));
     return strata::core::qsa_rope_table_needed(
         skip_opt_in,
         strata::kernels::native_rope_enabled(),

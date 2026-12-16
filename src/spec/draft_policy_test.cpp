@@ -128,6 +128,18 @@ int main() {
         check(p.choose(4, 7, 40).lookup && p.choose(4, 7, 40).t == 8,
               "probe: after probing, measured fast wider size is selected on merit");
     }
+    {
+        // Regression for chain(): when a shorter chain (k=1, T=5) already beats the MTP baseline, an
+        // unmeasured wider chain (k=3, T=7) whose pessimistic prior loses to k=1 must still be probed.
+        DraftPolicy p(8);
+        for (int i = 0; i < 20; ++i) p.observe(false, 4, 2, 0, 18.0);
+        for (int i = 0; i < 12; ++i) p.observe_chain(4, 1, 3, 40, 18.5);
+        check(p.chain(4, 0.9, 3, 40) == 3,
+              "chain probe: unmeasured wider chain is probed even when a shorter chain beats MTP");
+        for (int i = 0; i < 3; ++i) p.observe_chain(4, 3, 6, 40, 20.0);
+        check(p.chain(4, 0.9, 3, 40) == 3,
+              "chain probe: after probing, measured fast wider chain is selected on merit");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

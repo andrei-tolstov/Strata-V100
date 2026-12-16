@@ -75,6 +75,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <immintrin.h>
 
 #if defined(STRATA_GPU_METAL)
@@ -1340,7 +1341,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // DFlash2 taps: the read above folded layer l-1's pending write into R, so R now holds layer l-1's completed
         // residual - the value this layer's mixer is about to read - and `mixed_` holds this layer's block input
         // (the Qwen4 / RadixArk tap).  Copy the requested one out before anything else writes it.
-        if (l > 0 && !tap_copy(l - 1, grp, n, cs, err)) return false;
+        if (l > 0 && pass == 0 && !tap_copy(l - 1, grp, n, cs, err)) return false;
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -1554,7 +1555,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, sx);
                     else rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, sx);
                     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, sx);
-                    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, sx);
+                    else {
+                        if (st.cos_tab == nullptr || st.sin_tab == nullptr)
+                            throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path");
+                        rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, sx);
+                    }
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
@@ -1826,7 +1831,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         pr.p[t - tb] = qsa_attn_pools(sx);
                     }
                     // QsaScoreRows holds at most 8 rows per launch (qsa_select.hpp), whereas rows_ok
-                    // allows up to kAttnRowsMax (16) for qsa_decode_attn_batch_rows; chunk scores by 8.
+                    // allows up to kAttnRowsMax for qsa_decode_attn_batch_rows; chunk scores by 8.
                     for (int t0 = tb; t0 < te; t0 += 8) {
                         const int m = std::min(te - t0, 8);
                         strata::kernels::QsaScoreRows sr;
@@ -2335,7 +2340,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // DFlash2 taps: the last layer has no successor to fold its write in, so its completed residual is here.
         // (Every other layer's tap is taken by its successor's read; a control vector's layer is complete there too.)
-        if (!tap_block_ && l == g.n_layers - 1 && !tap_copy(l, grp, n, cs, err)) return false;
+        if (!tap_block_ && l == g.n_layers - 1 && pass == 0 && !tap_copy(l, grp, n, cs, err)) return false;
         return true;
     };
 

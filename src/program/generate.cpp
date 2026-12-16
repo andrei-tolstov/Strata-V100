@@ -4380,9 +4380,10 @@ int main(int argc, char** argv) {
     // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
     if (const char* stk_env = std::getenv("STRATA_CUDA_STACK_BYTES"); stk_env != nullptr && stk_env[0] != '\0') {
         char* endp = nullptr;
-        const unsigned long long req = std::strtoull(stk_env, &endp, 10);
-        if (endp == stk_env || *endp != '\0') {
-            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not an integer; ignored\n", stk_env);
+        const bool starts_digit = stk_env[0] >= '0' && stk_env[0] <= '9';
+        const unsigned long long req = starts_digit ? std::strtoull(stk_env, &endp, 10) : 0;
+        if (!starts_digit || endp == stk_env || *endp != '\0') {
+            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not a non-negative integer; ignored\n", stk_env);
         } else if (req > 0) {
             constexpr unsigned long long kMinStack = 64;
             constexpr unsigned long long kMaxStack = 65536;
@@ -19690,7 +19691,9 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        if (o.spec_long_ctx > 0 && use_mtp && !d2.on && (int64_t) o.tokens.size() >= o.spec_long_ctx && S_mtp > 2)
+            S_mtp = 2;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)

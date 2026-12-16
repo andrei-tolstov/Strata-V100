@@ -130,13 +130,14 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
         if (r > best) { best = r; best_k = k; }
     }
     const int t_full = t_mtp + kmax;
+    const bool need_probe = cost_n_[t_full] < kProbes || stale(t_full);
     if (best_k > 0 && best > base * (1.0 + margin_)) {
-        // As choose(): a profitable shorter chain must not keep a stale full size from being measured again.
-        if (best_k < kmax && p_mtp * c >= 0.6 && stale(t_full)) return kmax;
+        // As choose(): a profitable shorter chain must not keep an unmeasured or stale full size from being measured.
+        if (best_k < kmax && p_mtp * c >= 0.6 && need_probe) return kmax;
         return best_k;
     }
     // as choose(): a size whose cost is only guessed is tried a few times when the continuation looks likely
-    if ((cost_n_[t_full] < kProbes || stale(t_full)) && p_mtp * c >= 0.6) return kmax;
+    if (need_probe && p_mtp * c >= 0.6) return kmax;
     return 0;
 }
 

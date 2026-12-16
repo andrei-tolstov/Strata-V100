@@ -3778,7 +3778,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
                 // Qwen4 / RadixArk block-input tap: layer l's mixed input (requested tap layer l - 1) is final here.
-                if (tap_block_ && half == 0 && l > 0 && !tap_copy(l - 1, T, m.mixed, m.cs, err)) return false;
+                if (tap_block_ && half == 0 && l > 0 && pass == 0 && !tap_copy(l - 1, T, m.mixed, m.cs, err)) return false;
 
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
@@ -4060,7 +4060,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? QSA_Q + QSA_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
-                    if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
+                    if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : QSA_Q), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -5833,7 +5833,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 // --dflash2: with half 1 done, the write above leaves layer l's COMPLETED residual in R - what the
                 // drafter's encoder consumes.  This stage captures only the taps whose layers it runs.
-                if (!tap_block_ && half == 1 && !tap_copy(l, T, m.R, m.cs, err)) return false;
+                if (!tap_block_ && half == 1 && pass == 0 && !tap_copy(l, T, m.R, m.cs, err)) return false;
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts

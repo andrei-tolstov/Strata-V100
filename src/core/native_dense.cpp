@@ -304,7 +304,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                             p_hc_seen.insert(tensor.name).second) {
                             auto found = table.table_.find(tensor.name);
                             if (found != table.table_.end() && found->second.hc_q8 == nullptr &&
-                                found->second.ne0 % 32 == 0 &&
+                                found->second.ne0 > 0 && found->second.ne1 > 0 && found->second.ne0 % 32 == 0 &&
                                 tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1) {
                                 const uint64_t hb = (uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1;
                                 if (!arena.plan_add(hb)) { err = "native dense arena overflow"; return false; }
@@ -320,7 +320,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         !(name.ends_with("_down.weight") || name.ends_with("_up.weight")))
                         continue;
                     if (ref.data == nullptr && ref.resident) continue;
-                    if (ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1) {
+                    if (ref.ne0 > 0 && ref.ne1 > 0 && ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1) {
                         const uint64_t hb = (uint64_t) ref.elements / 32 * 34;
                         if (!arena.plan_add(hb)) { err = "native dense arena overflow"; return false; }
                     }
