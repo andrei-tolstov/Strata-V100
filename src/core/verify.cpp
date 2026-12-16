@@ -1169,6 +1169,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // window captures nothing: no drafter drafts in one.
     auto tap_copy = [&](int64_t l, int grp, int64_t n, cudaStream_t cs, std::string& err) -> bool {
         if (tap_out_ == nullptr || batch_rec_ || tap_n_ <= 0) return true;
+        if (tap_block_ && mixed_ == nullptr) {
+            err = "verify: block-input DFlash2 tap requires mixed_ buffer";
+            return false;
+        }
         const int tb = tb_[grp];
         const size_t row = tap_block_ ? (size_t) N : (size_t) (HC * N);
         const float* src = tap_block_ ? mixed_ + (size_t) tb * (size_t) N : R_ + (size_t) tb * row;
