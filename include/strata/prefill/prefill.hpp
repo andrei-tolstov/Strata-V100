@@ -23,6 +23,7 @@
 #include "strata/core/weights.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <future>
 #include <memory>
@@ -216,6 +217,27 @@ public:
     /// Set after `set_stage` (the slot count is the stage's, which the caller's buffer must match).
     void set_dflash2_taps(const int32_t* layers, int n_layers, float* out, int64_t cap, int64_t row_floats,
                           bool block_input = false) {
+        if (out == nullptr) {
+            tap_layers_ = nullptr;
+            tap_n_ = 0;
+            tap_out_ = nullptr;
+            tap_cap_ = 0;
+            tap_row_ = 0;
+            tap_block_ = false;
+            return;
+        }
+        if (layers == nullptr || n_layers <= 0 || cap <= 0 || row_floats <= 0 || stage_count() <= 0) {
+            std::fprintf(stderr, "strata prefill: WARNING: set_dflash2_taps ignored invalid parameters "
+                                 "(n_layers=%d cap=%lld row_floats=%lld stage_count=%d)\n",
+                         n_layers, (long long) cap, (long long) row_floats, stage_count());
+            tap_layers_ = nullptr;
+            tap_n_ = 0;
+            tap_out_ = nullptr;
+            tap_cap_ = 0;
+            tap_row_ = 0;
+            tap_block_ = false;
+            return;
+        }
         tap_layers_ = layers;
         tap_n_ = n_layers;
         tap_out_ = out;

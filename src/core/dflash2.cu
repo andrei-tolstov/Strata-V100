@@ -1600,7 +1600,7 @@ bool DFlash2Backend::Impl::propose(int32_t anchor_id, int64_t start_pos, const f
             blk_k, hd_, qkv_dim, start_pos, inv_freq);
 
         const int n_keys = (int) ctx_len + bb;
-        const size_t shmem = ((size_t) n_keys + 32 + (size_t) (kThreads / hd_) * hd_) * sizeof(float);
+        const size_t shmem = ((size_t) n_keys + 32 + (size_t) kThreads) * sizeof(float);
         attn_kernel<<<dim3((unsigned) bb, (unsigned) nq), kThreads, shmem, stream>>>(
             q, ring_k[(size_t) li], ring_v[(size_t) li], blk_k, blk_v, attn_out, bb, nq, nkv, hd_, qkv_dim,
             qkv_dim, ring_start, cap, (int) ctx_len, next_pos - ctx_len, start_pos, window, scale, causal);

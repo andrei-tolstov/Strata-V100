@@ -315,6 +315,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(terminal_draft_kv_test PRIVATE include)
   add_test(NAME terminal_draft_kv_test COMMAND terminal_draft_kv_test)
 
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
+
+  add_executable(mtp_head_rule_test tests/core/mtp_head_rule_test.cpp)
+  target_include_directories(mtp_head_rule_test PRIVATE include)
+  add_test(NAME mtp_head_rule_test COMMAND mtp_head_rule_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)

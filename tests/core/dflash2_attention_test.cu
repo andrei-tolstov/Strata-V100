@@ -229,7 +229,7 @@ bool run_case(const Case& c, std::string& err) {
     strata::core::attn_kernel<<<dim3((unsigned) c.block, (unsigned) c.q_heads), threads, shmem>>>(
         query.p, ring_k.p, ring_v.p, block_k.p, block_v.p, out.p + kGuard, c.block, c.q_heads, c.kv_heads,
         c.head_dim, q_pitch(c), kv_pitch(c), c.ring_start, kRingCap, c.ctx, c.ctx_pos0, c.q_pos0, kWindow,
-        scale);
+        scale, false);
     if (!check_cuda(cudaGetLastError(), "attn_kernel launch", err) ||
         !check_cuda(cudaDeviceSynchronize(), "attn_kernel", err))
         return false;

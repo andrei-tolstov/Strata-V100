@@ -5049,6 +5049,11 @@ int main(int argc, char** argv) {
                          (int) strata::kernels::kVerifyMaxT);
             return 2;
         }
+        if (o.dflash2_block > 0 && o.spec < o.dflash2_block) {
+            std::fprintf(stderr, "strata generate: WARNING: --spec %d is smaller than --dflash2-block %d; "
+                                 "only %d of %d draft proposals will be verified per window (recommend --spec %d)\n",
+                         o.spec, o.dflash2_block, o.spec - 1, o.dflash2_block - 1, o.dflash2_block);
+        }
     }
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
     // --pipeline-windows (opt-in): one conversation's windows with the two stages of a layer split overlapped.  Decided

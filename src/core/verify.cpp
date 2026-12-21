@@ -1163,6 +1163,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // window captures nothing: no drafter drafts in one.
     auto tap_copy = [&](int64_t l, int grp, int64_t n, cudaStream_t cs, std::string& err) -> bool {
         if (tap_out_ == nullptr || batch_rec_ || tap_n_ <= 0) return true;
+        if (tap_block_ && mixed_ == nullptr) {
+            err = "verify: block-input DFlash2 tap requires mixed_ buffer";
+            return false;
+        }
         const int tb = tb_[grp];
         const size_t row = tap_block_ ? (size_t) N : (size_t) (HC * N);
         const float* src = tap_block_ ? mixed_ + (size_t) tb * (size_t) N : R_ + (size_t) tb * row;
@@ -1304,14 +1308,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;   // fused_gr_read_multi always writes a.mixed (with or without q8_mixed)
                 if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
-            if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
+            if (!(tap_block_ && tap_out_ != nullptr && tap_n_ > 0) && strata::kernels::fused_gr_read_persist(fa, n, cs))
+                return false;   // STRATA_HC_PERSIST=1; skipped when block-input taps read mixed_
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
@@ -1768,17 +1773,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
-                    strata::kernels::QsaScoreRows sr;
                     strata::kernels::QsaAttnPoolsRows pr;
-                    sr.n = pr.n = n_rows;
+                    pr.n = n_rows;
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
-                        sr.pooled[t - tb] = sx.idx_pooled;
-                        sr.dead[t - tb] = sx.idx_dead;
                         pr.p[t - tb] = qsa_attn_pools(sx);
                     }
-                    qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                          scores_ + (size_t) tb * max_blocks_, cs);
+                    // QsaScoreRows holds at most kScoreRowsChunk rows per launch (qsa_select.hpp), whereas rows_ok
+                    // allows up to kAttnRowsMax for qsa_decode_attn_batch_rows; chunk scores by capacity.
+                    constexpr int kScoreRowsChunk =
+                        (int) (sizeof(strata::kernels::QsaScoreRows::pooled) / sizeof(strata::kernels::QsaScoreRows::pooled[0]));
+                    for (int t0 = tb; t0 < te; t0 += kScoreRowsChunk) {
+                        const int m = std::min(te - t0, kScoreRowsChunk);
+                        strata::kernels::QsaScoreRows sr;
+                        sr.n = m;
+                        for (int i = 0; i < m; ++i) {
+                            const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                            sr.pooled[i] = sx.idx_pooled;
+                            sr.dead[i] = sx.idx_dead;
+                        }
+                        qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                              scores_ + (size_t) t0 * max_blocks_, cs);
+                    }
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
@@ -2071,12 +2087,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // DFlash2 taps: STRATA_FUSE_HEAD_GR folds the last layer's write into the head's read, which runs after post() -
     // the layer's completed residual is never materialized in R then, so a tap on it cannot be captured.  Refuse
     // rather than hand the drafter a stale row.
-    if (fuse_head_gr && tap_out_ != nullptr) {
-        for (int k = 0; k < tap_n_; ++k)
+    if (tap_out_ != nullptr && tap_n_ > 0) {
+        for (int k = 0; k < tap_n_; ++k) {
             if (tap_layers_[k] >= g.n_layers - 1) {
-                err = "verify: a DFlash2 tap on the last layer needs STRATA_FUSE_HEAD_GR=0";
-                return false;
+                if (tap_block_) {
+                    err = "verify: block-input DFlash2 tap cannot target the last layer (no successor layer)";
+                    return false;
+                }
+                if (fuse_head_gr) {
+                    err = "verify: a DFlash2 tap on the last layer needs STRATA_FUSE_HEAD_GR=0";
+                    return false;
+                }
             }
+        }
     }
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;

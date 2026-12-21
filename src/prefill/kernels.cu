@@ -36,6 +36,7 @@ constexpr int QSA_NH = strata::core::kCompiledGeometry.n_head,
               QSA_QF = 2 * QSA_Q;
 
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed experts a token keeps (10 or 8)
+constexpr int FF = strata::core::kCompiledGeometry.n_ff, FF2 = 2 * FF;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -2029,24 +2030,25 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
 template <bool HALF>
 __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
                                     uint16_t* __restrict__ d16) {
-    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
+    constexpr size_t GU_B = N / 4, D_B = FF / 4, GU_G = N / 64, D_G = FF / 64;
+    constexpr size_t O_D_CODES = (size_t) FF2 * GU_B, O_GU_SC = O_D_CODES + (size_t) N * D_B,
+                     O_D_SC = O_GU_SC + (size_t) FF2 * GU_G * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
-    const int64_t n_gu = 1280LL * 640, n_d = 2560LL * 160;
+    const int64_t n_gu = (int64_t) FF2 * GU_B, n_d = (int64_t) N * D_B;
     if (i < n_gu) {
-        const int64_t row = i / 640, byte = i % 640;
-        const uint8_t c = blob[row * 640 + byte];
-        const uint8_t* sp = blob + O_GU_SC + (size_t) (row * 40 + (byte * 4) / 64) * 2;
+        const int64_t row = i / GU_B, byte = i % GU_B;
+        const uint8_t c = blob[row * GU_B + byte];
+        const uint8_t* sp = blob + O_GU_SC + (size_t) (row * GU_G + (byte * 4) / 64) * 2;
         const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = gu16 + row * 2560 + byte * 4;
+        uint16_t* o = gu16 + row * N + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 160, byte = j % 160;
-        const uint8_t c = blob[O_D_CODES + row * 160 + byte];
-        const uint8_t* sp = blob + O_D_SC + (size_t) (row * 10 + (byte * 4) / 64) * 2;
+        const int64_t j = i - n_gu, row = j / D_B, byte = j % D_B;
+        const uint8_t c = blob[O_D_CODES + row * D_B + byte];
+        const uint8_t* sp = blob + O_D_SC + (size_t) (row * D_G + (byte * 4) / 64) * 2;
         const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = d16 + row * 640 + byte * 4;
+        uint16_t* o = d16 + row * FF + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
     }
@@ -2793,11 +2795,11 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
-    blob_dequant_kernel<false><<<blocks_for(1280LL * 640 + 2560LL * 160), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
+    blob_dequant_kernel<false><<<blocks_for((int64_t) FF2 * (N / 4) + (int64_t) N * (FF / 4)), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
     check("blob_dequant");
 }
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
-    blob_dequant_kernel<true><<<blocks_for(1280LL * 640 + 2560LL * 160), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
+    blob_dequant_kernel<true><<<blocks_for((int64_t) FF2 * (N / 4) + (int64_t) N * (FF / 4)), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
     check("blob_dequant_f16");
 }
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, int64_t n_ff, void* stream) {
