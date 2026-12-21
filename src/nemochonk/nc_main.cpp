@@ -128,7 +128,11 @@ void print_usage() {
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
-        "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
+        "  --cpu-threads N        CPU cold-expert threads (default: auto)\n"
+        "  --numa-policy MODE     NUMA placement for CPU experts: auto | mirror | interleave | local | off (or STRATA_NUMA_POLICY)\n"
+        "  --conversation-cache-mib N       Host-RAM conversation KV/state cache budget in MiB (0 = off, or STRATA_CONV_CACHE_MIB)\n"
+        "  --conversation-cache-slots N     Max parked conversations in host-RAM cache (default: 12)\n"
+        "  --conversation-cache-min-tokens N Min tokens before parking a conversation in host RAM (default: 1024)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
         "  --top-p F              Top-p nucleus sampling (default: 1.0)\n"
         "  --min-p F              Min-p threshold (default: 0.005)\n"
@@ -798,6 +802,9 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--numa-policy") opts.numa_policy = nx();
         else if (a == "--numa-node") opts.numa_node = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-slots") opts.conv_cache_slots = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);

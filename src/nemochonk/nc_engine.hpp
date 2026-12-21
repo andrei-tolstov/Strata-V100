@@ -51,6 +51,9 @@ struct NcEngineOpts {
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string numa_policy;            // --numa-policy auto|isolate|sharded|mirror (default: NCX_NUMA_POLICY / STRATA_NUMA_POLICY)
     int numa_node = -1;                 // --numa-node N: primary NUMA node override (-1 = auto from GPU 0 PCI)
+    int conv_cache_mib = 0;             // --conversation-cache-mib N: host-RAM conversation parking budget (0 = off)
+    int conv_cache_slots = 12;          // --conversation-cache-slots N: max parked conversations in RAM
+    int conv_cache_min_tokens = 1024;   // --conversation-cache-min-tokens N: min live tokens required to park
     bool quiet = false;
 };
 
@@ -287,6 +290,8 @@ public:
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
+    size_t conv_cache_parked_count() const;
+    size_t conv_cache_parked_bytes() const;
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.

@@ -16,6 +16,7 @@ Both binaries are built automatically when `STRATA_BUILD_NEMOCHONK=ON` (default 
    - Built-in OpenAI-compatible HTTP+SSE server (`--port 8080`) and `--serve` protocol.
    - CPU cold-expert SIMD: runtime-dispatched AVX2+FMA+F16C, **AVX1** (`src/nemochonk/nc_cpu_mxfp4_avx1.cpp`), ARM64 NEON, scalar.
    - Multi-socket Linux NUMA placement & **NUMA Mirror** (`--numa-policy mirror`, `STRATA_NUMA_POLICY=mirror`, `NCX_NUMA_POLICY=mirror`, `--numa-node N`): mirrors all MoE `host_arena` expert buffers (MXFP4, K-quants, `S4_K`/`S3_K`/`S2_K`) onto every remote NUMA socket and pins `CpuMxfp4Pool` workers per socket.
+   - Host-RAM conversation cache (`--conversation-cache-mib N`, `--conversation-cache-slots N`, `--conversation-cache-min-tokens N`, or `STRATA_CONV_CACHE_MIB=N` / `NC_CONV_CACHE_MIB=N`): parks full DSA KV + GDP recurrent checkpoints + MTP KV in host RAM when switching chats and restores over PCIe on return.
 
 ## Build (Linux V100 / CUDA 12.x)
 
