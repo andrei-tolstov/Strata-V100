@@ -4094,6 +4094,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+
     // Multi-socket Linux NUMA placement (Isolate / Sharded / Mirror) for GGUF / Safetensors host_arena experts.
     if (total_ram_bytes > 0 && impl_->cpu_pool) {
         namespace cpu = strata::kernels::cpu;
@@ -4142,6 +4144,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             };
             for (auto& bw : impl_->blocks) {
                 place_moe(&bw.moe);
+            }
+            if (cfg_.has_mtp) {
+                place_moe(&impl_->mtp.moe);
             }
             if (mirrored_layers > 0) {
                 std::vector<int> wcpus, wnodes;
@@ -4220,7 +4225,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
-    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
