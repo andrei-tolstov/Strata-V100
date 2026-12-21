@@ -98,7 +98,7 @@ class ChatTemplate:
                 tools = nemochonk_dialect.canonical_tools(tools)
                 settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
                 if settings is not None:
-                    kwargs["nemochonk_settings"] = settings
+                    kwargs["model_settings"] = settings
             text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
             return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
@@ -1253,6 +1253,17 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                elif stripped.startswith("<arguments>"):
+                    end = stripped.find("</arguments>", len("<arguments>"))
+                    if end < 0:
+                        return out
+                    raw_obj = stripped[len("<arguments>"):end].strip()
+                    if raw_obj.startswith("{") and raw_obj.endswith("}"):
+                        inner = raw_obj[1:-1].strip()
+                        if inner:
+                            args(("" if self.sfirst else ",") + inner)
+                            self.sfirst = False
+                    self.sp += end + len("</arguments>")
                 elif stripped.startswith("</function>"):
                     args("}")
                     self.sp += len("</function>")

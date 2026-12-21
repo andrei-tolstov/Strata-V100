@@ -62,7 +62,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, NemochonkOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            strip_reasoning, tool_choice_of, unmark_think_literals)
+                            strip_reasoning, tool_choice_of, unmark_think_literals, use_family)
 from serve import nemochonk_dialect, nemochonk_images, nemochonk_kind  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -73,7 +73,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+from serve.structured import StructuredOutputError, format_schema, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -1583,7 +1583,7 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, nemochonk: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, nemochonk: bool = False, **_ignored) -> str:
         if nemochonk:
             keys = ""
             t = sampling.get("temperature")
@@ -1596,14 +1596,15 @@ class StrataEngine:
             if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
                 keys += f" top_k={tk}"
             mp = sampling.get("min_p")
-            if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
             if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
             pred = sampling.get("strata_predict")
-            if isinstance(pred, (list, tuple)) and pred:
-                keys += " predict=" + ",".join(str(int(x)) for x in pred)
+            if isinstance(pred, (list, tuple)) and pred and not (isinstance(t, (int, float)) and float(t) > 0.0):
+                if all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in pred):
+                    keys += " predict=" + ",".join(str(x) for x in pred)
             for p in (sampling.get("image_paths") or ()):
                 keys += " image=" + nemochonk_kind.encode_path(p)
             return keys
@@ -1739,6 +1740,9 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("STAT "):
+                if getattr(self, "nemochonk_engine", False):
+                    self.stat = nemochonk_kind.parse_stat(line)
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
@@ -2435,8 +2439,9 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        _nemo = getattr(self, "nemochonk_engine", False)
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, nemochonk=_nemo)} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, nemochonk=_nemo)}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -2507,6 +2512,9 @@ class StrataEngine:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith("STAT "):
+                    if getattr(self, "nemochonk_engine", False):
+                        self.stat = nemochonk_kind.parse_stat(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -2553,8 +2561,9 @@ class StrataEngine:
         shared queue clean for the next request."""
         if not self.prefill_only or len(ids) < 2 or not self.alive():
             return None
-        head = f"GENI 0{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN 0{self.sampling_keys(sampling or {})}"
+        _nemo = getattr(self, "nemochonk_engine", False)
+        head = f"GENI 0{self.sampling_keys(sampling or {}, nemochonk=_nemo)} {embeddings}" if embeddings else \
+            f"GEN 0{self.sampling_keys(sampling or {}, nemochonk=_nemo)}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -3235,7 +3244,99 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+
+
+def mtp_retry_args(cfg: dict, exe: str | None = None, extra: list[str] | None = None) -> list[str] | None:
+    """Fallback engine args when Auto DFlash2 fails to start; None for NemoChonk and other custom shape engines."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return None
+    return None
+
+
+def nodraft_retry_args(cfg: dict, exe: str | None = None, extra: list[str] | None = None) -> list[str] | None:
+    """Fallback engine args when Auto drafting fails to start; None for NemoChonk and other custom shape engines."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return None
+    return None
+
+
+def _autocorrect_shape_config(cfg: dict) -> dict:
+    """Fix arch/exe on a run config whose model path clearly names a NemoChonk model."""
+    if not isinstance(cfg, dict):
+        return cfg
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    model_val = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    if model_val and nemochonk_kind.is_nemochonk_model_path(model_val):
+        if cfg.get("arch") != nemochonk_kind.ARCH:
+            cfg["arch"] = nemochonk_kind.ARCH
+        if cfg.get("exe") in (None, "", "component:strata-engine"):
+            cfg["exe"] = nemochonk_kind.REFERENCE
+    return cfg
+
+
+def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
+    """Auto-generate missing vocab.json locally for NemoChonk (.strata / tokenizer.json / tekken.json)."""
+    if (tpath / "vocab.json").exists():
+        return True
+    if not isinstance(cfg, dict):
+        return False
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    is_nemo = nemochonk_kind.is_nemochonk(cfg) or (bool(model_raw) and nemochonk_kind.is_nemochonk_model_path(model_raw))
+    if not is_nemo:
+        return False
+    cwd = Path(str(cfg.get("cwd") or "."))
+    model_path = None
+    if model_raw:
+        p = Path(model_raw)
+        model_path = p if p.is_absolute() else (cwd / p)
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import nemochonk_tokenizer as tok_mod
+    except Exception:  # noqa: BLE001
+        return False
+    search_dirs: list[Path] = []
+    if model_path is not None:
+        home = model_path if model_path.is_dir() else model_path.parent
+        if home.name.lower() != "tokenizer":
+            search_dirs.append(home / "tokenizer")
+        search_dirs.append(home)
+    for d in (tpath, tpath.parent, tpath.parent / "tokenizer"):
+        if d not in search_dirs:
+            search_dirs.append(d)
+    bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"
+    for base in search_dirs:
+        if not base.is_dir():
+            continue
+        for tok_name in ("tokenizer.json", "tokenizer.hf.json"):
+            tj = base / tok_name
+            ct = base / "chat_template.jinja"
+            if not ct.is_file() and bundled.is_file():
+                ct = bundled
+            if tj.is_file() and ct.is_file():
+                try:
+                    tok_mod.convert_files(tj, ct, tpath)
+                    if (tpath / "vocab.json").exists():
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+    for base in search_dirs:
+        tk = base / "tekken.json"
+        if not tk.is_file():
+            continue
+        try:
+            ct = base / "chat_template.jinja"
+            tok_mod.convert_tekken(tk, tpath, ct.read_text(encoding="utf-8") if ct.is_file() else None)
+            if (tpath / "vocab.json").exists():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def engine_args(cfg: dict, exe: str | None = None) -> list[str]:
@@ -3893,6 +3994,9 @@ class Service:
             self.stop_ids = {special[m] for m in ("<|content_model_end_sampling|>", "<|endoftext|>") if m in special}
         elif getattr(tokenizer, "pre", None) == "hy_v4":
             self.stop_ids = {tokenizer.special_ids["eos"]}
+        elif getattr(template, "nemochonk", False) or getattr(tokenizer, "pre", None) == "nemochonk":
+            special = getattr(tokenizer, "special_tokens", {})
+            self.stop_ids = {special[m] for m in ("</s>",) if m in special} or {2}
         else:
             self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
                                 tokenizer.encode("<|endoftext|>", parse_special=True))
@@ -4936,6 +5040,31 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+            if getattr(self.engine, "nemochonk_engine", False):
+                _ninfo = getattr(self.engine, "info", {}) or {}
+                if not (_ninfo.get("images") or _ninfo.get("vision")):
+                    raise ValueError("this server was started without the vision encoder (--vision), so it cannot read images")
+                staged: list[str] = []
+                for src in images:
+                    if src.startswith("data:"):
+                        import base64
+                        hdr, _, b64 = src.partition(",")
+                        ext = ".jpg" if "jpeg" in hdr or "jpg" in hdr else ".png"
+                        raw = base64.b64decode(b64)
+                        tf = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+                        tf.write(raw)
+                        tf.close()
+                        staged.append(tf.name)
+                    elif src.startswith(("http://", "https://")):
+                        staged.append(Vision.download(src))
+                    else:
+                        staged.append(src)
+                if nemochonk_images.expands_in_serve(getattr(self.engine, "info", {}) or {}):
+                    ids = nemochonk_images.expand(ids, staged)
+                if isinstance(req, dict):
+                    req["image_paths"] = staged
+                images = []
+        if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
@@ -7515,13 +7644,25 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            if getattr(svc.engine, "nemochonk_engine", False):
+                nemochonk_kind.refuse(svc.engine, req)
+                pred_txt = nemochonk_kind.prediction_text(req)
+                if pred_txt:
+                    req["strata_predict"] = svc.tok.encode(pred_txt, parse_special=False)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages)
+            if force and getattr(svc.template, "nemochonk", False):
+                force = nemochonk_dialect.force_text(force)
+            native_schema = getattr(svc.template, "native_json_schema", False)
+            messages, validator = prepare_format(req.get("response_format"), messages, inject_prompt=not native_schema)
+            if native_schema and req.get("response_format"):
+                js = format_schema(req.get("response_format"))
+                if js is not None:
+                    kw["json_schema"] = js
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
@@ -7708,7 +7849,13 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                _rf = responses_api.text_format(req)
+                _native_schema = getattr(svc.template, "native_json_schema", False)
+                messages, validator = prepare_format(_rf, messages, with_tools=bool(tools), inject_prompt=not _native_schema)
+                if _native_schema and _rf:
+                    _js = format_schema(_rf)
+                    if _js is not None:
+                        kw["json_schema"] = _js
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -8667,6 +8814,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
+        _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -8803,6 +8952,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if not tpl.exists() and nemochonk_kind.is_nemochonk(cfg):
         tpl = ROOT / "data/nemochonk-chat_template.jinja"
     if nemochonk_kind.is_nemochonk(cfg):
+        use_family("nemochonk")
         nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
