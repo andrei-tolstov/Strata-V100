@@ -98,10 +98,26 @@ public:
                    float* out_accum, int n_tokens,
                    int latent_dim, int inter_dim, float clamp_scale);
 
+    // NUMA Mirror support: register a read-only local DRAM mirror of [base, base + bytes) on `node_id`
+    // and pin worker threads (indices 1..num_threads_-1; caller/async is 0) to per-socket CPUs/nodes.
+    void add_numa_mirror(const uint8_t* base, size_t bytes, int node_id, const uint8_t* mirror);
+    void set_numa_worker_layout(const std::vector<int>& worker_cpus, const std::vector<int>& worker_nodes);
+    bool has_numa_mirrors() const { return !numa_mirrors_.empty(); }
+
 private:
     void worker_loop(int tid);
     void async_loop();
     void run_single_range(int tid);
+    const uint8_t* resolve_numa_ptr(const uint8_t* ptr, int node_id) const noexcept;
+
+    struct NumaMirrorSlice {
+        const uint8_t* base = nullptr;
+        size_t bytes = 0;
+        int node_id = -1;
+        const uint8_t* mirror = nullptr;
+    };
+    std::vector<NumaMirrorSlice> numa_mirrors_;
+    std::vector<int> worker_nodes_;
 
     int num_threads_ = 1;
     bool use_avx2_ = false;

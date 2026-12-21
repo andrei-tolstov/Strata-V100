@@ -6,6 +6,7 @@
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/kernels/cpu/numa.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -991,9 +992,12 @@ struct NcEngine::Impl {
     std::vector<std::vector<std::pair<int, float>>> peer_buckets;
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
 
+    std::vector<std::unique_ptr<strata::kernels::cpu::NumaArenaPlacement>> numa_placements;
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
     ~Impl() {
+        cpu_pool.reset();
+        numa_placements.clear();
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
@@ -4089,6 +4093,77 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
+
+    // Multi-socket Linux NUMA placement (Isolate / Sharded / Mirror) for GGUF / Safetensors host_arena experts.
+    if (total_ram_bytes > 0 && impl_->cpu_pool) {
+        namespace cpu = strata::kernels::cpu;
+        const cpu::NumaTopology topo = cpu::host_numa_topology();
+        if (topo.multi_node()) {
+            int gpu_node = cpu::kNoNumaNode;
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+            char bus_id[64] = {};
+            if (!impl_->gpus.empty() && cudaDeviceGetPCIBusId(bus_id, (int)sizeof(bus_id), impl_->gpus[0].dev_id) == cudaSuccess) {
+                gpu_node = cpu::gpu_numa_node_for_bus(std::string(bus_id));
+            } else {
+                (void)cudaGetLastError();
+            }
+#endif
+            int explicit_node = opts.numa_node >= 0 ? opts.numa_node : cpu::parse_numa_node("NCX_NUMA_NODE");
+            int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
+                            : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
+                            : topo.nodes.front().node_id;
+            const char* pol_str = !opts.numa_policy.empty() ? opts.numa_policy.c_str() : std::getenv("NCX_NUMA_POLICY");
+            const cpu::NumaPolicy pol = cpu::parse_numa_policy(pol_str);  // falls back to STRATA_NUMA_POLICY
+            const cpu::HostNumaPlan plan = cpu::plan_host_numa(
+                topo, target_node, (uint64_t)total_ram_bytes, (uint32_t)std::max(1, impl_->cpu_pool->num_threads()), pol);
+            const bool want_mirrors = (plan.mode == cpu::HostNumaMode::Mirror);
+
+            size_t mirrored_layers = 0;
+            size_t total_mirrors = 0;
+            size_t mirrored_bytes = 0;
+            bool any_mbind_ok = false;
+            auto place_moe = [&](MoeLayerWeights* mp) {
+                if (!mp || !mp->host_arena || mp->host_arena_bytes == 0) return;
+                cpu::HostNumaPlan lp = plan;
+                lp.pinned_shards.clear();
+                lp.pinned_shards.push_back(cpu::HostNumaShard{0, mp->host_arena_bytes, lp.primary_node});
+                auto pl = cpu::place_expert_arena_numa(mp->host_arena.get(), mp->host_arena_bytes, lp, want_mirrors, false);
+                if (!pl) return;
+                if (pl->mbind_ok) any_mbind_ok = true;
+                if (pl->plan.mode == cpu::HostNumaMode::Mirror && !pl->mirrors.empty()) {
+                    mirrored_layers++;
+                    mirrored_bytes += mp->host_arena_bytes;
+                    total_mirrors = std::max(total_mirrors, pl->mirrors.size());
+                    for (const auto& m : pl->mirrors) {
+                        impl_->cpu_pool->add_numa_mirror(pl->base, pl->bytes, m.node_id, m.ptr);
+                    }
+                }
+                impl_->numa_placements.push_back(std::move(pl));
+            };
+            for (auto& bw : impl_->blocks) {
+                place_moe(&bw.moe);
+            }
+            if (mirrored_layers > 0) {
+                std::vector<int> wcpus, wnodes;
+                for (const auto& np : plan.node_plans) {
+                    for (int cpu_id : np.worker_cpus) {
+                        wcpus.push_back(cpu_id);
+                        wnodes.push_back(np.node_id);
+                    }
+                }
+                if (!wcpus.empty()) impl_->cpu_pool->set_numa_worker_layout(wcpus, wnodes);
+                if (!opts.quiet) {
+                    std::fprintf(stderr, "[nc] NUMA experts: mode=mirror primary=node%d mirrors=%zu (%.2f GiB/node across %zu MoE layers, mbind=%s)\n",
+                                 plan.primary_node, total_mirrors, mirrored_bytes / 1073741824.0, mirrored_layers,
+                                 any_mbind_ok ? "ok" : "fallback");
+                }
+            } else if (!opts.quiet) {
+                std::fprintf(stderr, "[nc] NUMA experts: mode=%s primary=node%d (%.2f GiB, mbind=%s)\n",
+                             cpu::numa_mode_name(plan.mode), plan.primary_node,
+                             total_ram_bytes / 1073741824.0, any_mbind_ok ? "ok" : "fallback");
+            }
+        }
+    }
 
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.

@@ -796,6 +796,8 @@ int main(int argc, char** argv) {
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--numa-policy") opts.numa_policy = nx();
+        else if (a == "--numa-node") opts.numa_node = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
