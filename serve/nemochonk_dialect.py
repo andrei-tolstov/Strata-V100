@@ -366,7 +366,7 @@ def force_text(force):
     if not isinstance(force, str):
         return force
     import re
-    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    m = re.fullmatch(r"<tool_call>\n(?:<function=(?:([^>\n]+)>\n)?)?", force)
     if not m:
         return force
     return CALLS + ((m.group(1) + ARGS) if m.group(1) else "")

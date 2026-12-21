@@ -61,7 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, NemochonkOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages,
                             strip_reasoning, tool_choice_of, unmark_think_literals, use_family)
 from serve import nemochonk_dialect, nemochonk_images, nemochonk_kind  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -4788,6 +4788,11 @@ class Service:
             live["replicas"] = self.engine.replica_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {})}
+        if getattr(self.engine, "nemochonk_engine", False) is True:
+            _nargs = getattr(self.engine, "spawn", (None, []))[1]
+            engine["nemochonk"] = nemochonk_kind.stats_view(
+                getattr(self.engine, "info", None), getattr(self.engine, "last", None),
+                getattr(self.engine, "stat", None), totals, _nargs)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         disk = getattr(self.engine, "disk", None)
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -4872,9 +4877,11 @@ class Service:
             "last_timings": last_t,
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
-            **({"nemochonk": nemochonk_kind.status_block(getattr(self.engine, "info", {}) or {},
-                                                         getattr(self.engine, "stat", {}) or {})}
-               if getattr(self.engine, "nemochonk_engine", False) is True and hasattr(nemochonk_kind, "status_block") else {}),
+            **({"nemochonk": nemochonk_kind.stats_view(
+                    getattr(self.engine, "info", None), getattr(self.engine, "last", None),
+                    getattr(self.engine, "stat", None), totals,
+                    getattr(self.engine, "spawn", (None, []))[1])}
+               if getattr(self.engine, "nemochonk_engine", False) is True else {}),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
@@ -4888,7 +4895,7 @@ class Service:
         for it back (`preserve_thinking` true - the Responses API, which replays what it was given).  The caller's own
         messages are never changed (a copy only of the assistant turns that carried thinking)."""
         kwargs = dict(kwargs)
-        if kwargs.get("preserve_thinking") is not True:
+        if kwargs.get("preserve_thinking") is not True and not getattr(self.template, "nemochonk", False):
             kwargs["preserve_thinking"] = False
             messages = strip_reasoning(messages)
         return messages, kwargs
@@ -4929,6 +4936,15 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if getattr(self.template, "nemochonk", False):
+            if marked_tools is not None:
+                marked_tools, tc = mark_json_literals(marked_tools, self.literals)
+                changed = changed or tc
+            if isinstance(kwargs, dict) and kwargs.get("json_schema") is not None:
+                ms, sc = mark_json_literals(kwargs["json_schema"], self.literals)
+                if sc:
+                    kwargs = {**kwargs, "json_schema": ms}
+                    changed = True
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         return self._encode_rendered(prompt, changed, store)
 
@@ -5031,7 +5047,8 @@ class Service:
         self.req_ctx.pending = None
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        _nemo_no_think = getattr(self.template, "nemochonk", False) and kwargs.get("reasoning_effort") in ("none", "off", "no_think")
+        if force and (kwargs.get("enable_thinking", True) is False or _nemo_no_think):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -5139,7 +5156,7 @@ class Service:
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         thinking = kwargs.get("enable_thinking", True) is not False
-        if self.template.hy4 and kwargs.get("reasoning_effort") in ("none", "off", "no_think"):
+        if (self.template.hy4 or getattr(self.template, "nemochonk", False)) and kwargs.get("reasoning_effort") in ("none", "off", "no_think"):
             thinking = False
         return ids, thinking, max_new
 
@@ -5682,8 +5699,9 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
-                                        opens = True    # #537: the held </think> was the end: the call opens there
+                                    if force and ((parser.state == "reasoning" and parser.buf == THINK_END)
+                                                  or (getattr(self.template, "nemochonk", False) and not getattr(parser, "reasoning_now", False))):
+                                        opens = True    # #537: the held </think> / [/THINK] was the end: the call opens there
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -5738,6 +5756,10 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
+                                    elif getattr(self.template, "nemochonk", False):
+                                        if not getattr(parser, "reasoning_now", False) and getattr(parser, "clean", False) and not detok.pending() and any(ev.kind == "content" for ev in evs):
+                                            opens = True
+                                            break
                                     elif parser.state == "content" and not parser.buf and not detok.pending():
                                         opens = True
                                         break
@@ -5873,6 +5895,8 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             text = REASONING_WRAP_UP + (force or "")
+                        elif getattr(self.template, "nemochonk", False):
+                            text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -5938,6 +5962,11 @@ class Service:
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                **({"nemochonk": nemochonk_kind.stats_view(
+                                        getattr(self.engine, "info", None), last,
+                                        getattr(self.engine, "stat", None), None,
+                                        getattr(self.engine, "spawn", (None, []))[1])}
+                                   if getattr(self.engine, "nemochonk_engine", False) is True else {}),
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
@@ -6044,9 +6073,11 @@ class Service:
                   f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
+        _last_done = getattr(self.engine, "last", None) or {}
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
-                "reasoning_recoveries": recovery_count}
+                "reasoning_recoveries": recovery_count,
+                "pred_drafted": _last_done.get("pred_drafted"), "pred_accepted": _last_done.get("pred_accepted")}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
@@ -6395,10 +6426,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+            _ctd = {"reasoning_tokens": x.get("reasoning_tokens") or 0}
+            _pd, _pa = x.get("pred_drafted"), x.get("pred_accepted")
+            if isinstance(_pd, int) and _pd > 0 and isinstance(_pa, int):
+                _ctd["accepted_prediction_tokens"] = _pa
+                _ctd["rejected_prediction_tokens"] = max(0, _pd - _pa)
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
+                             "service_tier": "standard",
                              # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                             "completion_tokens_details": _ctd}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
@@ -6540,7 +6578,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": stop,
                                                                        "stop_sequence": x.get("stop_sequence")},
                                     "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
-                                              "output_tokens": x["completion_tokens"]}}
+                                              "output_tokens": x["completion_tokens"], "service_tier": "standard"}}
             yield "message_stop", {"type": "message_stop"}
 
 
@@ -7644,6 +7682,10 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            if "service_tier" in req and req["service_tier"] not in (None, "auto", "default", "standard", "standard_only", "priority", "flex"):
+                raise ValueError(f"unsupported service_tier {req['service_tier']!r}")
+            if "prompt_cache_key" in req and req["prompt_cache_key"] is not None and not isinstance(req["prompt_cache_key"], str):
+                raise ValueError("prompt_cache_key must be a string")
             if getattr(svc.engine, "nemochonk_engine", False):
                 nemochonk_kind.refuse(svc.engine, req)
                 pred_txt = nemochonk_kind.prediction_text(req)
@@ -7663,7 +7705,7 @@ def make_handler(svc: Service):
                 js = format_schema(req.get("response_format"))
                 if js is not None:
                     kw["json_schema"] = js
-            if validator is not None and (tools or req.get("strata_mcp")):
+            if validator is not None and (tools or req.get("strata_mcp")) and not native_schema:
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -8281,8 +8323,10 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
+            if value in ("xhigh", "max"):
+                value = "max"
+            elif value not in ("none", "low", "medium", "high"):
+                raise ValueError("reasoning_effort: none, low, medium, high or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
