@@ -114,6 +114,32 @@ int main() {
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
     }
+    {
+        // Regression: when a shorter lookup size (e.g. T=5) already beats the MTP baseline, an
+        // unmeasured wider size (e.g. T=8) whose pessimistic prior loses to T=5 must still be probed
+        // instead of returning best_t=5 forever.
+        DraftPolicy p(8);
+        for (int i = 0; i < 40; ++i) p.observe(false, 4, 1, 0, 18.0);            // MTP T=4: ~2 tok / 18 ms
+        for (int i = 0; i < 16; ++i) p.observe(true, 5, (i % 3 == 0) ? 2 : 4, 40, 18.0);
+        const DraftPolicy::Pick pick = p.choose(4, 7, 40);
+        check(pick.lookup && pick.t == 8,
+              "probe: unmeasured wider lookup size is probed even when a shorter lookup size beats MTP");
+        for (int i = 0; i < 3; ++i) p.observe(true, 8, 7, 40, 22.0);
+        check(p.choose(4, 7, 40).lookup && p.choose(4, 7, 40).t == 8,
+              "probe: after probing, measured fast wider size is selected on merit");
+    }
+    {
+        // Regression for chain(): when a shorter chain (k=1, T=5) already beats the MTP baseline, an
+        // unmeasured wider chain (k=3, T=7) whose pessimistic prior loses to k=1 must still be probed.
+        DraftPolicy p(8);
+        for (int i = 0; i < 20; ++i) p.observe(false, 4, 2, 0, 18.0);
+        for (int i = 0; i < 12; ++i) p.observe_chain(4, 1, 4, 40, 18.5);
+        check(p.chain(4, 0.9, 3, 40) == 3,
+              "chain probe: unmeasured wider chain is probed even when a shorter chain beats MTP");
+        for (int i = 0; i < 3; ++i) p.observe_chain(4, 3, 6, 40, 20.0);
+        check(p.chain(4, 0.9, 3, 40) == 3,
+              "chain probe: after probing, measured fast wider chain is selected on merit");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

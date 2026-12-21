@@ -129,6 +129,7 @@ The multi-token prediction (MTP) draft layer proposes the tokens of a verify win
 | `--mtp-hnorm` | `pooled\|stream` | `pooled` | one RMS over all four streams, or one per stream (llama.cpp's graph) |
 | `--mtp-q4` | `all\|proj\|head` | none (off) | 4-bit copies of the draft projections and/or the draft head |
 | `--mtp-draft-vocab` | `PATH` | `<mtp>/draft_vocab.bin` | the draft head's token subset file |
+| `--spec-long-ctx` | `N` | `0` (off) | cap MTP drafting to one token (window of 2) when a request's prompt has `N` tokens or more (not with `--batch` or `--dflash2`) |
 | `--lookup-chain` | `K` | `0` (off) | append up to K prompt-lookup drafts after the MTP's drafts; the window grows to at most 8 |
 | `--lookup-chain-min` | `M` | `3` | the shortest context match that `--lookup-chain` extends on |
 | `--coupled-draft` | no value | off | the draft layer samples with the target's chain instead of proposing the argmax; `STRATA_SPEC_COUPLED=1` also turns it on |
