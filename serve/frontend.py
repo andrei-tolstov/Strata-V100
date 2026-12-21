@@ -65,7 +65,15 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self.inkling = "<|content_model_end_sampling|>" in self.source
         self.hy4 = bool(re.search(r"set HYTK\s*=", self.source) and "reasoning_mode_token" in self.source)
-        self.template = env.from_string(self.source)
+        self.nemochonk = "[TOOL_CALLS]" in self.source and "[ARGS]" in self.source
+        self.native_json_schema = False
+        if self.nemochonk:
+            from serve import nemochonk_dialect as _nd
+            patched = _nd.pinned_template(self.source)
+            self.native_json_schema = patched is not None
+            self.template = env.from_string(patched or self.source)
+        else:
+            self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -75,11 +83,25 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not (self.nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]
         if self.hy4:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False or effort in ("none", "off", "no_think")
             kwargs["reasoning_effort"] = "no_think" if off else "high"
+        if self.nemochonk:
+            from serve import nemochonk_dialect
+            schema = kwargs.get("json_schema")
+            kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
+            if self.native_json_schema:
+                messages = nemochonk_dialect.prepare_messages(messages)
+                tools = nemochonk_dialect.canonical_tools(tools)
+                settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
+                if settings is not None:
+                    kwargs["nemochonk_settings"] = settings
+            text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
+            return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -117,6 +139,13 @@ class ChatTemplate:
                     return False
                 return parsed == [{"name": call["name"], "args": call["arguments"]} for call in calls] \
                     and all(reply in prompt for reply in replies)
+            if self.nemochonk:
+                bodies = re.findall(r"\[TOOL_CALLS\]([^\[\]\s]+)\[ARGS\](\{.*?\})(?=\[TOOL_CALLS\]|</s>|$)", prompt, re.S)
+                try:
+                    parsed = [{"name": n, "arguments": json.loads(a)} for n, a in bodies]
+                except ValueError:
+                    return False
+                return parsed == calls and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -130,7 +159,9 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        tool_marks = ("tool_declare", "<|content_xml|>") if self.inkling else ("<tool_call>", "<function=")
+        tool_marks = (("tool_declare", "<|content_xml|>") if self.inkling
+                      else ("[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]") if self.nemochonk
+                      else ("<tool_call>", "<function="))
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", *tool_marks)),
                 "supports_tool_calls": calls_supported(1),
@@ -172,7 +203,36 @@ def effort_kwargs(value) -> dict:
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
+    if _FAMILY == "nemochonk" and level is None:
+        return {"reasoning_effort": "none"}
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
+
+_FAMILY: str | None = None
+_DEFAULT_EFFORT = dict(EFFORT)
+
+
+def use_family(family: str | None) -> None:
+    """Set the reasoning-effort words for the active model family (e.g., 'nemochonk')."""
+    global _FAMILY
+    _FAMILY = family
+    EFFORT.clear()
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        EFFORT.update({k: v for k, v in nemochonk_family.REASONING_ALIASES.items() if k not in ("on", "true", "no")})
+        return
+    EFFORT.update(_DEFAULT_EFFORT)
+
+
+def thinking_enabled(kwargs: dict | None) -> bool:
+    """Whether thinking is enabled for this request's kwargs."""
+    if _FAMILY == "nemochonk":
+        from serve import nemochonk_dialect
+        return nemochonk_dialect.wants_thinking(kwargs)
+    kw = kwargs or {}
+    if kw.get("enable_thinking") is False:
+        return False
+    return kw.get("reasoning_effort") not in ("none", "off", "no_think")
 
 
 def budget_effort(tokens) -> dict:
@@ -181,6 +241,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
+    if _FAMILY == "nemochonk":
+        return {"reasoning_effort": "low" if n < 2048 else "high"}
     return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
 
 
@@ -387,6 +449,33 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """(value, changed): mark literal control tags in JSON string values and dict keys."""
+    def has(v):
+        if isinstance(v, str):
+            return any(tag in v for tag in tags)
+        if isinstance(v, dict):
+            return any(has(k) or has(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+
+    def mark(v):
+        if isinstance(v, str):
+            for tag, sentinel in tags.items():
+                v = v.replace(tag, sentinel)
+            return v
+        if isinstance(v, dict):
+            return {mark(k): mark(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [mark(x) for x in v]
+        return v
+
+    if not has(value):
+        return value, False
+    return mark(value), True
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
@@ -894,6 +983,17 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: " + body[:80])
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
+    if "<arguments>" in rest and "</arguments>" in rest:
+        a0 = rest.index("<arguments>") + len("<arguments>")
+        a1 = rest.index("</arguments>", a0)
+        raw_args = rest[a0:a1].strip()
+        try:
+            parsed = json.loads(raw_args)
+        except ValueError as exc:
+            raise ValueError("malformed tool call arguments JSON: " + raw_args[:80]) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("tool call arguments must be a JSON object")
+        return ToolCall(name=name, arguments=parsed)
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
     while "<parameter=" in rest:
@@ -1565,3 +1665,60 @@ class InklingOutputParser(OutputParser):
             body, self.buf = self.buf, ""
             return [Event("content", body)] if body else []
         return []
+
+
+class NemochonkOutputParser(OutputParser):
+    """The parser for NemoChonk-Nano-95B-A7B: `[THINK]..[/THINK]` reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` calls."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self.wrap_up = nemochonk_dialect.WRAP_UP
+        self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        return not self.buf and not self._dialect.buf and self._dialect.state in ("text", "think")
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
+def parser_for_template(template) -> type[OutputParser]:
+    """Return the OutputParser subclass matching the given ChatTemplate or template source."""
+    if isinstance(template, str):
+        from serve import toolformat
+        kind = toolformat.tool_format(template)
+        if kind == "nemochonk":
+            return NemochonkOutputParser
+        if kind == "inkling":
+            return InklingOutputParser
+        return OutputParser
+    if getattr(template, "nemochonk", False):
+        return NemochonkOutputParser
+    if getattr(template, "inkling", False):
+        return InklingOutputParser
+    return OutputParser

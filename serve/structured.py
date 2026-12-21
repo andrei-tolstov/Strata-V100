@@ -216,3 +216,17 @@ def validated_json(text, validator, finish):
         path = "/" + "/".join(str(part) for part in error.absolute_path)
         raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
     return canonical
+
+
+def format_schema(response_format):
+    """Schema passed natively to models that accept JSON schema in [MODEL_SETTINGS] (NemoChonk Tekken v15)."""
+    if not isinstance(response_format, dict):
+        return None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        return schema if isinstance(schema, dict) else None
+    return None

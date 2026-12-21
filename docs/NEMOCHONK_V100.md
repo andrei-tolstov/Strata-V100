@@ -1,0 +1,54 @@
+# Mistral 5 Nano 95B (NemoChonk-Nano-95B-A7B) on Tesla V100 (`sm_70`)
+
+Ported from upstream `Niko1221/Strata` (`v0.2.36.1`, `69332f62e`) into `Strata-V100` with Volta `sm_70`, AVX1, and dual-socket NUMA support.
+
+## Executables
+
+Both binaries are built automatically when `STRATA_BUILD_NEMOCHONK=ON` (default on CUDA builds):
+
+1. **`ncx`** — Native `.strata` v3.1 pack runtime (`NemoChonk-Nano-95B-A7B-Ultra.strata` 47.22 GiB / `Compact.strata` 35.53 GiB + `DMTP5.strata` + `Vision.strata`).
+   - Full Volta `sm_70` profile (`ArchClass::VOLTA` in `src/nemochonk/ncx/ncx_arch.hpp`): FP16 WMMA Tensor Core trunk & grouped experts (`ncx_oldtc.cuh`, `ncx_oldtc_experts.cuh`), `trunk_dp` (`__dp4a`), `expert_i8=2`, Fast Partial-MTP (`DMTP-5`), borrowed PP 4096, `cpu_off_pool_frac=0.35`.
+   - CPU cold-expert SIMD: runtime-dispatched **AVX1** (`ncx_cpu_expert_avx1.inc`), AVX2, AVX-512, AVX-512 VNNI, scalar.
+   - Multi-socket Linux NUMA placement (`src/nemochonk/ncx/ncx_numa.hpp`): auto-binds pinned & pageable RAM expert tiers to GPU 0's PCI NUMA node, or overrides via `--numa-node N`, `NCX_NUMA_NODE=N`, or `STRATA_NUMA_EXPERTS=n0,n1`.
+   - Supports `--serve` (for `serve/server.py`) and `--peer-pool` (multi-GPU).
+
+2. **`strata-nemochonk`** (`src/nemochonk/nc_main.cpp`) — Standalone zero-GGML runtime for **GGUF** (19 quant formats) and **HF Safetensors** (`params.json` + `tekken.json` + `consolidated-*.safetensors`).
+   - Built-in OpenAI-compatible HTTP+SSE server (`--port 8080`) and `--serve` protocol.
+   - CPU cold-expert SIMD: runtime-dispatched AVX2+FMA+F16C, **AVX1** (`src/nemochonk/nc_cpu_mxfp4_avx1.cpp`), ARM64 NEON, scalar.
+
+## Build (Linux V100 / CUDA 12.x)
+
+CUDA 12.x is required for `sm_70` (CUDA 13 dropped Volta).
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DSTRATA_BUILD_NEMOCHONK=ON
+cmake --build build --target ncx strata-nemochonk nc_unit_test ncx_cpu_expert_test ncx_vision_test -j
+ctest --test-dir build -R "nc_unit_test|ncx_image_cap" --output-on-failure
+./build/src/nemochonk/ncx_cpu_expert_test
+```
+
+## Usage
+
+### 1. `.strata` pack via `serve/server.py` (OpenAI / Anthropic / Responses API)
+
+Run `serve/server.py` with a config pointing to `build/src/nemochonk/ncx` (`"arch": "nemochonk"`), `NemoChonk-Nano-95B-A7B-Compact.strata` (or `Ultra`), and optional `DMTP5.strata` / `Vision.strata`.
+
+NUMA tuning on dual-socket V100 servers:
+```bash
+# Auto-bind RAM expert tiers to GPU 0's NUMA node (default on multi-node Linux)
+./build/src/nemochonk/ncx serve --model /path/to/NemoChonk-Nano-95B-A7B-Compact.strata --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata
+
+# Explicit node or uneven expert-count sharding across sockets (GPU node first)
+STRATA_NUMA_EXPERTS=3000,11336 ./build/src/nemochonk/ncx serve --model ...
+```
+
+### 2. GGUF / Safetensors with built-in HTTP server
+
+```bash
+./build/src/nemochonk/strata-nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-Q4_K_M.gguf \
+  --port 8080 --host 0.0.0.0
+```

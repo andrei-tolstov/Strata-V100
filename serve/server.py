@@ -60,9 +60,10 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, NemochonkOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             strip_reasoning, tool_choice_of, unmark_think_literals)
+from serve import nemochonk_dialect, nemochonk_images, nemochonk_kind  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -1010,7 +1011,7 @@ def done_fields(line) -> dict:
     uses this and keeps it as the engine's `last`)."""
     f = line.split()
     out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-           "decode_ms": float(f[4]), "finish": f[5]}
+           "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}
     if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
         out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
     if len(f) >= 11:                                  # decode hit rate fields
@@ -1166,9 +1167,11 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)
+        self.stat = {}
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
-        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or (self.nemochonk_engine and k == "--model")}
+        self.model_path = paths.get("--native") or paths.get("--pack") or paths.get("--model", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
@@ -1527,7 +1530,12 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
-        self.last = done_fields(line)
+        f = line.split()
+        out = done_fields(line)
+        if getattr(self, "nemochonk_engine", False) and len(f) >= 13:
+            out.update(reused=int(f[8]), hits=int(f[9]), lookups=int(f[10]),
+                       pred_drafted=int(f[11]), pred_accepted=int(f[12]))
+        self.last = out
 
     def vram(self, reserve_mib: int | list | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
@@ -1575,7 +1583,30 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, *, nemochonk: bool = False) -> str:
+        if nemochonk:
+            keys = ""
+            t = sampling.get("temperature")
+            if isinstance(t, (int, float)) and float(t) > 0.0:
+                keys += f" temperature={float(t)!r}"
+            tp = sampling.get("top_p")
+            if isinstance(tp, (int, float)) and float(tp) < 1.0:
+                keys += f" top_p={float(tp)!r}"
+            tk = sampling.get("top_k")
+            if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
+                keys += f" top_k={tk}"
+            mp = sampling.get("min_p")
+            if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+                keys += f" min_p={float(mp)!r}"
+            seed = sampling.get("seed")
+            if isinstance(seed, int) and seed > 0:
+                keys += f" seed={seed}"
+            pred = sampling.get("strata_predict")
+            if isinstance(pred, (list, tuple)) and pred:
+                keys += " predict=" + ",".join(str(int(x)) for x in pred)
+            for p in (sampling.get("image_paths") or ()):
+                keys += " image=" + nemochonk_kind.encode_path(p)
+            return keys
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1969,7 +2000,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}, nemochonk=getattr(self, "nemochonk_engine", False))
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -3207,10 +3238,12 @@ def layer_split_of(cfg: dict) -> bool:
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
-def engine_args(cfg: dict) -> list[str]:
+def engine_args(cfg: dict, exe: str | None = None) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return nemochonk_kind.engine_args(cfg, exe or str(cfg.get("exe") or ""))
     args = list(cfg["args"])
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
@@ -4735,6 +4768,9 @@ class Service:
             "last_timings": last_t,
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
+            **({"nemochonk": nemochonk_kind.status_block(getattr(self.engine, "info", {}) or {},
+                                                         getattr(self.engine, "stat", {}) or {})}
+               if getattr(self.engine, "nemochonk_engine", False) is True and hasattr(nemochonk_kind, "status_block") else {}),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
@@ -5329,6 +5365,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = (InklingOutputParser(tools=tools)
                   if getattr(self.template, "inkling", False)
+                  else NemochonkOutputParser(tools=tools)
+                  if getattr(self.template, "nemochonk", False)
                   else OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
@@ -8383,7 +8421,11 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {
+    "qwen4exp": "qwen3.8-flash-next",
+    "qwen35moe": "qwen3.6-35b-a3b",
+    "nemochonk": "nemochonk-nano-95b-a7b",
+}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -8396,6 +8438,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Mistral 5 Nano NemoChonk-Nano-95B-A7B: temperature 1.0, top_p 1.0, min_p 0.005 (no repetition penalty)
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
 }
 
 
@@ -8497,6 +8542,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
+    ap.add_argument("--no-api-key", action="store_true",
+                    help="allow non-loopback bind without an API key")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
@@ -8751,8 +8798,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
+    # the model's own chat template (exported with its tokenizer), else the family/default template
     tpl = tpath / "chat_template.jinja"
+    if not tpl.exists() and nemochonk_kind.is_nemochonk(cfg):
+        tpl = ROOT / "data/nemochonk-chat_template.jinja"
+    if nemochonk_kind.is_nemochonk(cfg):
+        nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,

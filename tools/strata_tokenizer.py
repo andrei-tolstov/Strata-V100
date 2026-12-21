@@ -67,6 +67,41 @@ QWEN35_PATTERN = (
 
 # Inkling's GGUFs use different names for the same o200k tokenizer.
 INKLING_PRE_TYPES = ("gpt-4o", "inkling", "inkling2")
+
+# NemoChonk-Nano-95B-A7B's pre-tokenizer (Tekken v15 config.pattern, byte-level BPE, ids 0..999 control tokens)
+NEMOCHONK_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+NEMOCHONK_PRES = ("nemochonk",)
+
+
+class UnknownPreTokenizer(ValueError):
+    """The model names a pre-tokenizer type this file has no splitting rule for."""
+
+
+def pre_tokenizer_kind(pre) -> str | None:
+    """Map tokenizer pre name to splitting rule kind (or None if unknown)."""
+    p = "qwen35" if pre is None or pre == "" else str(pre)
+    if p in ("qwen35", "qwen4"):
+        return "qwen35"
+    if p == "qwen2":
+        return "qwen2"
+    if p == "ling32":
+        return "ling32"
+    if p in NEMOCHONK_PRES:
+        return "nemochonk"
+    if p == "hy_v4":
+        return "hy_v4"
+    if p in INKLING_PRE_TYPES or p == "o200k":
+        return "o200k"
+    return None
 O200K_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -106,7 +141,10 @@ class _Hy4Splits:
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None,
-                 aliases: dict[int, str] | None = None):
+                 aliases: dict[int, str] | None = None, normalizer: str | None = None):
+        if normalizer not in (None, "", "nfc"):
+            raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
+        self.nfc = normalizer == "nfc"
         self.tokens = tokens
         self.pre = pre
         self.token_types = token_types
@@ -130,8 +168,12 @@ class Tokenizer:
         # Qwen4's `qwen4` pre-tokenizer is qwen35's split rule with ignore_merges on (llama.cpp maps both to
         # LLAMA_VOCAB_PRE_TYPE_QWEN35 and sets ignore_merges from the name), so it takes QWEN35_PATTERN.
         self._ignore_merges = pre in INKLING_PRE_TYPES or pre == "qwen4"
+        if pre_tokenizer_kind(pre) is None:
+            raise UnknownPreTokenizer(f"Unknown pre-tokenizer: {pre!r}")
         if pre == "hy_v4":
             self._re = _Hy4Splits()
+        elif pre_tokenizer_kind(pre) == "nemochonk":
+            self._re = regex.compile(NEMOCHONK_PATTERN)
         else:
             self._re = regex.compile(O200K_PATTERN if pre in INKLING_PRE_TYPES else QWEN35_PATTERN)
 
