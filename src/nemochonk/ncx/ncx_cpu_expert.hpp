@@ -8,8 +8,10 @@
 // Codecs: 7 = S2_E8P, 3 = S3_K, 9 = MXFP4 (others: 4 = S4_K, 6 = S6_K, 8 = S8_K via the scalar path).
 // Activations stay float (no int8 quantisation). Plain C++20, no CUDA, no pack headers.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ncx {
 
@@ -52,6 +54,13 @@ public:
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
     // Not used in int8 mode.
     void set_grouping(bool on);
+
+    // NUMA Mirror support: register a read-only DRAM mirror of [base, base + bytes) resident on `node_id`.
+    // Worker threads pinned to `node_id` automatically translate primary slab pointers to their local mirror.
+    void add_numa_mirror(const uint8_t* base, size_t bytes, int node_id, const uint8_t* mirror);
+    // Pin worker threads (indices 1..nthreads-1; caller is index 0) to specific Linux CPUs and NUMA nodes.
+    void set_numa_worker_layout(const std::vector<int>& worker_cpus, const std::vector<int>& worker_nodes);
+    bool has_numa_mirrors() const;
 
     struct Impl;
 private:

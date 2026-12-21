@@ -14,6 +14,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #define NCX_CPU_PAUSE() _mm_pause()
@@ -194,6 +201,33 @@ struct NcxCpuExpertPool::Impl {
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
     std::vector<std::thread> workers;
 
+    struct SlabMirror {
+        const uint8_t* base = nullptr;
+        size_t bytes = 0;
+        int node_id = -1;
+        const uint8_t* mirror = nullptr;
+    };
+    std::vector<SlabMirror> mirrors;
+    std::vector<int> worker_nodes;  // index 0 = caller, 1..nthreads-1 = workers
+
+    static int current_numa_node() noexcept {
+#if defined(__linux__) && defined(SYS_getcpu)
+        unsigned cpu = 0, node = 0;
+        if (syscall(SYS_getcpu, &cpu, &node, nullptr) == 0) return (int)node;
+#endif
+        return -1;
+    }
+
+    inline const uint8_t* resolve_slab(const uint8_t* slab, int node_id) const noexcept {
+        if (mirrors.empty() || node_id < 0 || !slab) return slab;
+        for (const auto& m : mirrors) {
+            if (m.node_id == node_id && slab >= m.base && slab < m.base + m.bytes) {
+                return m.mirror + (slab - m.base);
+            }
+        }
+        return slab;
+    }
+
     // unclaimed items of the open batch; CLOSED (negative) between batches (see work())
     static constexpr int64_t CLOSED = -((int64_t)1 << 40);
     alignas(64) std::atomic<int64_t> ctr{CLOSED};
@@ -245,10 +279,11 @@ struct NcxCpuExpertPool::Impl {
     int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
-    void w1_blocks(int u, int b, int nb) {
+    void w1_blocks(int u, int b, int nb, int worker_node) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const uint8_t* slab = resolve_slab(j0.slab, worker_node);
         // W1 inputs; a null x1 (whole-unit layout) means: H z is computed here, in the worker
         alignas(64) float zl[UMAX][W1_COLS];
         const float* xs[UMAX];
@@ -265,12 +300,12 @@ struct NcxCpuExpertPool::Impl {
             alignas(64) float h[UMAX][P1_BLK];
             if (M == 1) {
                 const int j = mj[0];
-                if (use_q) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
-                else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
+                if (use_q) qdot(T, j0.c1, slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                else dot(T, j0.c1, slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
                 for (int m = 0; m < M; ++m) outs[m] = h[m];
-                dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+                dotm(T, j0.c1, slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
             }
             for (int m = 0; m < M; ++m) {
                 float* hm = h[m];
@@ -281,57 +316,61 @@ struct NcxCpuExpertPool::Impl {
             }
         }
     }
-    void w2_rows(int u, int r0, int nr) {
+    void w2_rows(int u, int r0, int nr, int worker_node) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const uint8_t* slab = resolve_slab(j0.slab, worker_node);
         if (M == 1) {
             const int j = mj[0];
             if (use_q)
-                qdot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
+                qdot(T, j0.c2, slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
             else
-                dot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
+                dot(T, j0.c2, slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
         }
         const float* xs[UMAX];
         float* outs[UMAX];
         for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
-        dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        dotm(T, j0.c2, slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
     }
 
-    void do_item(int it) {
+    void do_item(int it, int worker_node) {
         if (whole) {
-            w1_blocks(it, 0, P1_ITEMS);
-            w2_rows(it, 0, W2_ROWS);
+            w1_blocks(it, 0, P1_ITEMS, worker_node);
+            w2_rows(it, 0, W2_ROWS, worker_node);
             return;
         }
         const int n1 = nu * i1;
         if (it < n1) {
             const int u = it / i1, b = it % i1;
-            w1_blocks(u, b * m1, m1);
+            w1_blocks(u, b * m1, m1, worker_node);
             p1_left[u].fetch_sub(1, std::memory_order_release);
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
             for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
-            w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
+            w2_rows(u, b * P2_BLK * m2, P2_BLK * m2, worker_node);
         }
     }
 
     // Claim and run items until none are left. The counter holds the number of unclaimed items of the open batch; it
     // is set (release) only after the batch fields are written and is CLOSED (negative) between batches. A worker
     // reads the batch fields only while it holds a claimed, unfinished item, so the caller cannot be rewriting them.
-    void work() {
+    void work(int tidx) {
+        int node = (tidx >= 0 && (size_t)tidx < worker_nodes.size() && worker_nodes[(size_t)tidx] >= 0)
+                       ? worker_nodes[(size_t)tidx]
+                       : (mirrors.empty() ? -1 : current_numa_node());
         for (;;) {
             const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
             if (v <= 0) return;
-            do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
+            do_item(total_items - (int)v, node);  // claim order = item order (phase-1 items first)
             done.fetch_add(1, std::memory_order_release);
         }
     }
 
-    void worker_main() {
+    void worker_main(int tidx) {
         uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
             // spin, then sleep on wake_gen
@@ -353,13 +392,13 @@ struct NcxCpuExpertPool::Impl {
                 NCX_CPU_PAUSE();
             }
             seen = g;
-            work();
+            work(tidx);
         }
     }
 
     bool pending = false;  // a submitted batch not yet waited for
     void finish() {
-        work();
+        work(0);
         for (unsigned w = 0; done.load(std::memory_order_acquire) != total_items;) wait_backoff(w);
         ctr.store(CLOSED, std::memory_order_relaxed);
         pending = false;
@@ -370,6 +409,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     Impl& I = *p_;
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
+    I.worker_nodes.assign((size_t)I.nthreads, -1);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
@@ -378,7 +418,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { I.worker_main(i); });
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
@@ -429,6 +469,35 @@ bool NcxCpuExpertPool::set_int8(bool on) {
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
+
+void NcxCpuExpertPool::add_numa_mirror(const uint8_t* base, size_t bytes, int node_id, const uint8_t* mirror) {
+    Impl& I = *p_;
+    if (I.pending) I.finish();
+    if (!base || !mirror || bytes == 0 || node_id < 0) return;
+    I.mirrors.push_back(Impl::SlabMirror{base, bytes, node_id, mirror});
+}
+
+void NcxCpuExpertPool::set_numa_worker_layout(const std::vector<int>& worker_cpus, const std::vector<int>& worker_nodes) {
+    Impl& I = *p_;
+    if (I.pending) I.finish();
+    const size_t n = std::min<size_t>((size_t)I.nthreads, worker_nodes.size());
+    for (size_t i = 0; i < n; ++i) I.worker_nodes[i] = worker_nodes[i];
+#if defined(__linux__)
+    const size_t nw = std::min<size_t>(I.workers.size(), worker_cpus.size() > 1 ? worker_cpus.size() - 1 : 0);
+    for (size_t i = 0; i < nw; ++i) {
+        const int cpu = worker_cpus[i + 1];
+        if (cpu < 0 || cpu >= CPU_SETSIZE) continue;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        (void)pthread_setaffinity_np(I.workers[i].native_handle(), sizeof(set), &set);
+    }
+#else
+    (void)worker_cpus;
+#endif
+}
+
+bool NcxCpuExpertPool::has_numa_mirrors() const { return !p_->mirrors.empty(); }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;

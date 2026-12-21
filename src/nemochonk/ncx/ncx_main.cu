@@ -57,6 +57,7 @@
 #include "ncx_numa.hpp"
 
 static int g_numa_node_arg = -1;
+static std::string g_numa_policy_arg;
 
 using namespace strata::nemochonk;
 using bf16 = __nv_bfloat16;
@@ -680,6 +681,7 @@ struct Engine {
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
     struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
+    ncx::NumaConfig numa_cfg;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
     int peer_dev = -1;
@@ -2326,7 +2328,9 @@ void Engine::setup_experts() {
             bool pin_mapped = false;
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
-            const ncx::NumaConfig numa_cfg = ncx::resolve_numa_config(0, g_numa_node_arg);
+            if (!numa_cfg.enabled) {
+                numa_cfg = ncx::resolve_numa_config(0, g_numa_node_arg, g_numa_policy_arg.empty() ? nullptr : g_numa_policy_arg.c_str());
+            }
             uint64_t off = 0;
             for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
                 offsets.assign(total_experts, -1);
@@ -2356,11 +2360,11 @@ void Engine::setup_experts() {
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
+                std::vector<uint64_t> pin_slab_sizes;
                 if (numa_cfg.enabled) {
-                    std::vector<uint64_t> pin_slab_sizes;
                     pin_slab_sizes.reserve(pinned.size());
                     for (int g : pinned) pin_slab_sizes.push_back(pack.experts[(size_t)g].bytes);
-                    ncx::bind_ram_tier(pin, (size_t)off, pin_slab_sizes, numa_cfg, "pinned RAM tier");
+                    ncx::prebind_ram_tier(pin, (size_t)off, pin_slab_sizes, numa_cfg, "pinned RAM tier");
                 }
                 std::atomic<bool> read_ok{true};
                 const int nth = 16;
@@ -2394,6 +2398,10 @@ void Engine::setup_experts() {
                         } else {
                             (void)cudaGetLastError();
                         }
+                    }
+                    if (numa_cfg.enabled) {
+                        ncx::finalize_ram_tier(tier.h_pin, (size_t)tier.pin_bytes, pin_slab_sizes, numa_cfg,
+                                               cpool ? cpool->threads() : 1, "pinned RAM tier", cpool.get());
                     }
                 }
             }
@@ -2441,18 +2449,20 @@ void Engine::setup_experts() {
                         pageable.push_back(g);
                     }
                     if (off > 0) {
-                        const ncx::NumaConfig pg_numa_cfg = ncx::resolve_numa_config(0, g_numa_node_arg);
+                        if (!numa_cfg.enabled) {
+                            numa_cfg = ncx::resolve_numa_config(0, g_numa_node_arg, g_numa_policy_arg.empty() ? nullptr : g_numa_policy_arg.c_str());
+                        }
                         std::vector<uint8_t> data;
                         {
-                            const int policy_node = (pg_numa_cfg.enabled && pg_numa_cfg.expert_counts.empty()) ? pg_numa_cfg.target_node : -1;
+                            const int policy_node = (numa_cfg.enabled && numa_cfg.expert_counts.empty()) ? numa_cfg.target_node : -1;
                             strata::kernels::cpu::ScopedThreadMemPolicy numa_pg_scope(policy_node);
                             data.resize((size_t)off);
                         }
-                        if (pg_numa_cfg.enabled) {
-                            std::vector<uint64_t> pg_slab_sizes;
+                        std::vector<uint64_t> pg_slab_sizes;
+                        if (numa_cfg.enabled) {
                             pg_slab_sizes.reserve(pageable.size());
                             for (int g : pageable) pg_slab_sizes.push_back(pack.experts[(size_t)g].bytes);
-                            ncx::bind_ram_tier(data.data(), (size_t)off, pg_slab_sizes, pg_numa_cfg, "pageable RAM tier");
+                            ncx::prebind_ram_tier(data.data(), (size_t)off, pg_slab_sizes, numa_cfg, "pageable RAM tier");
                         }
                         std::atomic<bool> read_ok{true};
                         const int nth = (int)std::min<size_t>(16, pageable.size());
@@ -2477,6 +2487,10 @@ void Engine::setup_experts() {
                             tier.pageable_off.swap(offsets);
                             tier.h_pageable.swap(data);
                             tier.pageable_bytes = off;
+                            if (numa_cfg.enabled) {
+                                ncx::finalize_ram_tier(tier.h_pageable.data(), (size_t)tier.pageable_bytes, pg_slab_sizes, numa_cfg,
+                                                       cpool ? cpool->threads() : 1, "pageable RAM tier", cpool.get());
+                            }
                         }
                     }
                     break;
@@ -4676,6 +4690,7 @@ int main(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
         else if (a == "--numa-node") g_numa_node_arg = std::atoi(nx().c_str());
+        else if (a == "--numa-policy") g_numa_policy_arg = nx();
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;

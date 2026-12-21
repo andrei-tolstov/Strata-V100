@@ -9,7 +9,7 @@ Both binaries are built automatically when `STRATA_BUILD_NEMOCHONK=ON` (default 
 1. **`ncx`** — Native `.strata` v3.1 pack runtime (`NemoChonk-Nano-95B-A7B-Ultra.strata` 47.22 GiB / `Compact.strata` 35.53 GiB + `DMTP5.strata` + `Vision.strata`).
    - Full Volta `sm_70` profile (`ArchClass::VOLTA` in `src/nemochonk/ncx/ncx_arch.hpp`): FP16 WMMA Tensor Core trunk & grouped experts (`ncx_oldtc.cuh`, `ncx_oldtc_experts.cuh`), `trunk_dp` (`__dp4a`), `expert_i8=2`, Fast Partial-MTP (`DMTP-5`), borrowed PP 4096, `cpu_off_pool_frac=0.35`.
    - CPU cold-expert SIMD: runtime-dispatched **AVX1** (`ncx_cpu_expert_avx1.inc`), AVX2, AVX-512, AVX-512 VNNI, scalar.
-   - Multi-socket Linux NUMA placement (`src/nemochonk/ncx/ncx_numa.hpp`): auto-binds pinned & pageable RAM expert tiers to GPU 0's PCI NUMA node, or overrides via `--numa-node N`, `NCX_NUMA_NODE=N`, or `STRATA_NUMA_EXPERTS=n0,n1`.
+   - Multi-socket Linux NUMA placement (`src/nemochonk/ncx/ncx_numa.hpp`): supports `auto`, `isolate`, `sharded`, and **`mirror`** (`--numa-policy mirror`, `NCX_NUMA_POLICY=mirror`, or `STRATA_NUMA_POLICY=mirror`) — keeping primary pinned/pageable slabs on GPU 0's NUMA node while creating read-only local DRAM mirrors on remote sockets and pinning `NcxCpuExpertPool` workers per socket (zero cross-socket QPI/UPI traffic); also supports `--numa-node N`, `NCX_NUMA_NODE=N`, and `STRATA_NUMA_EXPERTS=n0,n1`.
    - Supports `--serve` (for `serve/server.py`) and `--peer-pool` (multi-GPU).
 
 2. **`strata-nemochonk`** (`src/nemochonk/nc_main.cpp`) — Standalone zero-GGML runtime for **GGUF** (19 quant formats) and **HF Safetensors** (`params.json` + `tekken.json` + `consolidated-*.safetensors`).
