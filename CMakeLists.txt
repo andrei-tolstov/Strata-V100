@@ -1708,6 +1708,11 @@ if(STRATA_INKLING2)
   endif()
 endif()
 
+option(STRATA_BUILD_NEMOCHONK "Build Mistral 5 NemoChonk-Nano-95B engines (strata-nemochonk, ncx)" ON)
+if(STRATA_BUILD_NEMOCHONK AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  add_subdirectory(src/nemochonk)
+endif()
+
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
