@@ -968,7 +968,13 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             for (int t = 0; t < T; ++t) {
                 float* kc = kcur_ + t * NKV * HD;
                 if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
-                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
+                else {
+                    if (st_.cos_tab == nullptr || st_.sin_tab == nullptr) {
+                        err = "mtp: RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path";
+                        return false;
+                    }
+                    rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
+                }
             }
         }
         if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
@@ -1003,12 +1009,21 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     return true;
 }
 
-void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
+bool MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs,
+                           std::string& err) {
     using namespace strata::kernels;
     const QsaShapes s = shapes_of(*g_);
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
-    if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
-    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    if (native_rope_enabled()) {
+        native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
+        return true;
+    }
+    if (st_.cos_tab == nullptr || st_.sin_tab == nullptr) {
+        err = "mtp: RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native rope path";
+        return false;
+    }
+    rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    return true;
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -1039,7 +1054,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 err = "mtp: q split failed";
                 return false;
             }
-            norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
+            if (!norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs, err)) return false;
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         g_mp.stamp(5, cs);

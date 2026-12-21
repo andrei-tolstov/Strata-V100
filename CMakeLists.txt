@@ -315,6 +315,18 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(terminal_draft_kv_test PRIVATE include)
   add_test(NAME terminal_draft_kv_test COMMAND terminal_draft_kv_test)
 
+  add_executable(auto_cache_test tests/core/auto_cache_test.cpp)
+  target_include_directories(auto_cache_test PRIVATE include)
+  add_test(NAME auto_cache_test COMMAND auto_cache_test)
+
+  add_executable(dense_arena_test tests/core/dense_arena_test.cpp)
+  target_include_directories(dense_arena_test PRIVATE include)
+  add_test(NAME dense_arena_test COMMAND dense_arena_test)
+
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
