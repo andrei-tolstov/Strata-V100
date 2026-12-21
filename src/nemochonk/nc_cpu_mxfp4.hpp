@@ -165,19 +165,6 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
-#endif
-
-// Internal AVX1+SSSE3+SSE4.1 hooks (compiled in nc_cpu_mxfp4_avx1.cpp, called only when nc_cpu_has_avx1())
-#if defined(NC_HAVE_AVX1_TU)
-float nc_mxfp4_dot_f32_avx1_impl(const uint8_t* packed_row, const uint8_t* scale_row,
-                                 const float* x, int K) noexcept;
-void nc_mxfp4_gemv_4rows_avx1_impl(const uint8_t* packed_base, size_t packed_stride,
-                                   const uint8_t* scale_base,  size_t scale_stride,
-                                   const float* x, int K, float out4[4]) noexcept;
-void nc_mxfp4_row_multi_tok_avx1_impl(const uint8_t* packed_row, const uint8_t* scale_row,
-                                      const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
-#endif
-
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
@@ -190,6 +177,17 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
+#endif
+
+// Internal AVX1+SSSE3+SSE4.1 hooks (compiled in nc_cpu_mxfp4_avx1.cpp, called only when nc_cpu_has_avx1())
+#if defined(NC_HAVE_AVX1_TU)
+float nc_mxfp4_dot_f32_avx1_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                 const float* x, int K) noexcept;
+void nc_mxfp4_gemv_4rows_avx1_impl(const uint8_t* packed_base, size_t packed_stride,
+                                   const uint8_t* scale_base,  size_t scale_stride,
+                                   const float* x, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_avx1_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                      const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
