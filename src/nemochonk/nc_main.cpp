@@ -217,12 +217,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
+    const int conv_mib = std::max(0, eng.conv_cache_mib());
+    const int conv_slots = (conv_mib > 0) ? std::max(1, eng.conv_cache_slots()) : 0;
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d vram_elastic=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d vram_elastic=%d "
+                "conversation_cache_mib=%d conversation_cache_slots=%d mtp=%d images=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)opts.elastic, (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)opts.elastic, conv_mib, conv_slots, (int)pl.mtp_loaded, (int)eng.has_mmproj());
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 

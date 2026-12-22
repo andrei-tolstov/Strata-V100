@@ -1692,8 +1692,8 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
-    if (!nc_device_has_bf16_tc(0)) {
-        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+    if (nc_device_sm_version(0) < 70) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_70)\n", nc_device_sm_version(0));
         return true;
     }
     const int T = 32, L = 768, I = 768;
@@ -1866,8 +1866,8 @@ static bool test_mmproj_gguf() {
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
-    if (cc_major < 8) {
-        std::printf("[PASS/CHECK] DSA Indexer WMMA TC: skipped on sm_%d (< sm_80)\n", cc_major * 10);
+    if (cc_major < 7) {
+        std::printf("[PASS/CHECK] DSA Indexer WMMA TC: skipped on sm_%d (< sm_70)\n", cc_major * 10);
         return true;
     }
     const int T = 256, kv_len = 32768, H = 4, D = 128, K = 2048;
@@ -1928,8 +1928,10 @@ static bool test_dsa_indexer_tc_parity() {
 }
 
 static bool test_dense_bf16_prefill_cache() {
-    if (!nc_device_has_bf16_tc(0)) {
-        std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+    const int sm = nc_device_sm_version(0);
+    const bool use_bf16 = nc_device_has_bf16_tc(0);
+    if (sm < 70) {
+        std::printf("[PASS/CHECK] Dense BF16/FP16 Prefill Cache: skipped on sm_%d (< sm_70)\n", sm);
         return true;
     }
     const int M = 256, N = 3072, K = 3072;
@@ -1945,14 +1947,17 @@ static bool test_dense_bf16_prefill_cache() {
     std::vector<uint16_t> h_a((size_t)M * K);
     for (auto& v : h_a) v = f32_to_bf16(dist(rng));
 
+    const size_t scr_elems = use_bf16 ? ((size_t)N * K) : ((size_t)N * K + (size_t)M * K + (size_t)M * N);
     uint8_t* d_raw = nullptr;
     __nv_bfloat16 *d_a = nullptr, *d_c_deq = nullptr, *d_c_cache = nullptr, *d_scr = nullptr, *d_bf16 = nullptr;
+    __half* d_f16 = nullptr;
     cudaMalloc(&d_raw, h_raw.size());
     cudaMalloc(&d_a, h_a.size() * 2);
     cudaMalloc(&d_c_deq, (size_t)M * N * 2);
     cudaMalloc(&d_c_cache, (size_t)M * N * 2);
-    cudaMalloc(&d_scr, (size_t)N * K * 2);
-    cudaMalloc(&d_bf16, (size_t)N * K * 2);
+    cudaMalloc(&d_scr, scr_elems * 2);
+    if (use_bf16) cudaMalloc(&d_bf16, (size_t)N * K * 2);
+    else          cudaMalloc(&d_f16,  (size_t)N * K * 2);
     cudaMemcpy(d_raw, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
 
@@ -1963,10 +1968,15 @@ static bool test_dense_bf16_prefill_cache() {
     w.raw = d_raw;
     w.N = N; w.K = K;
 
-    nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
-    nc_cache_linear_bf16(w, d_bf16, nullptr);
-    w.bf16 = d_bf16;
-    nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+    nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, scr_elems);
+    if (use_bf16) {
+        nc_cache_linear_bf16(w, d_bf16, nullptr);
+        w.bf16 = d_bf16;
+    } else {
+        nc_cache_linear_f16(w, d_f16, nullptr);
+        w.f16_cache = d_f16;
+    }
+    nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, scr_elems);
     cudaDeviceSynchronize();
 
     std::vector<uint16_t> h_deq((size_t)M * N), h_cache((size_t)M * N);
@@ -1977,14 +1987,14 @@ static bool test_dense_bf16_prefill_cache() {
 
     cudaEvent_t e0, e1, e2;
     cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
-    w.bf16 = nullptr;
+    w.bf16 = nullptr; w.f16_cache = nullptr;
     cudaEventRecord(e0);
     for (int it = 0; it < 20; ++it)
-        nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+        nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, scr_elems);
     cudaEventRecord(e1);
-    w.bf16 = d_bf16;
+    if (use_bf16) w.bf16 = d_bf16; else w.f16_cache = d_f16;
     for (int it = 0; it < 20; ++it)
-        nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+        nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, scr_elems);
     cudaEventRecord(e2);
     cudaEventSynchronize(e2);
     float ms_deq = 0, ms_cache = 0;
@@ -1992,11 +2002,14 @@ static bool test_dense_bf16_prefill_cache() {
     cudaEventElapsedTime(&ms_cache, e1, e2);
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     cublasDestroy(cublas);
-    cudaFree(d_raw); cudaFree(d_a); cudaFree(d_c_deq); cudaFree(d_c_cache); cudaFree(d_scr); cudaFree(d_bf16);
+    cudaFree(d_raw); cudaFree(d_a); cudaFree(d_c_deq); cudaFree(d_c_cache); cudaFree(d_scr);
+    if (d_bf16) cudaFree(d_bf16);
+    if (d_f16)  cudaFree(d_f16);
 
     bool pass = (diff == 0);
-    std::printf("[%s] Dense BF16 Prefill Cache (Q4_K M=%d N=%d K=%d): diff=%d | deq=%.3fms cached=%.3fms (%.2fx)\n",
-                pass ? "PASS/CHECK" : "FAIL", M, N, K, diff, ms_deq / 20.0f, ms_cache / 20.0f, ms_deq / (ms_cache + 1e-6f));
+    std::printf("[%s] Dense %s Prefill Cache (Q4_K M=%d N=%d K=%d): diff=%d | deq=%.3fms cached=%.3fms (%.2fx)\n",
+                pass ? "PASS/CHECK" : "FAIL", use_bf16 ? "BF16" : "FP16",
+                M, N, K, diff, ms_deq / 20.0f, ms_cache / 20.0f, ms_deq / (ms_cache + 1e-6f));
     return pass;
 }
 
@@ -2678,8 +2691,8 @@ static bool test_gdp_wy_prefill_parity() {
 static bool test_mqa_tiled_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
-    if (cc_major < 8) {
-        std::printf("[PASS/CHECK] MQA Tiled MMA TC Prefill: skipped on sm_%d (< sm_80)\n", cc_major * 10);
+    if (cc_major < 7) {
+        std::printf("[PASS/CHECK] MQA Tiled MMA TC Prefill: skipped on sm_%d (< sm_70)\n", cc_major * 10);
         return true;
     }
 

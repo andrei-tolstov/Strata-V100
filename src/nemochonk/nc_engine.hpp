@@ -292,6 +292,8 @@ public:
     bool save_prefix_checkpoint();
     size_t conv_cache_parked_count() const;
     size_t conv_cache_parked_bytes() const;
+    int conv_cache_mib() const { return opts_.conv_cache_mib; }
+    int conv_cache_slots() const { return opts_.conv_cache_slots; }
     int current_vram_experts() const;
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1

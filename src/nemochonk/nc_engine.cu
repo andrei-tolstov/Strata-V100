@@ -4802,10 +4802,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
             const double xfer_gib = (double)(dsa_total + mtp_total) / 1073741824.0;
             const double gib_s = (ms > 1e-6) ? (xfer_gib * 1000.0 / ms) : 0.0;
-            std::fprintf(stderr, "[nc] conv-cache: parked %d tokens (%.1f MiB D2H in %.1f ms, %.2f GiB/s; %zu/%d slots, %.1f/%d MiB, evict=%llu)\n",
+            std::fprintf(stderr, "[nc] conversation cache: parked %d tokens (%.1f MiB D2H in %.1f ms, %.2f GiB/s); parked=%zu bytes=%zu evictions=%llu slots=%zu/%d used=%.1f/%d MiB\n",
                          cur_pos_, (dsa_total + mtp_total) / 1048576.0, ms, gib_s,
+                         impl_->parked_convs.size(), impl_->parked_bytes, (unsigned long long)impl_->parked_evictions,
                          impl_->parked_convs.size(), opts_.conv_cache_slots,
-                         impl_->parked_bytes / 1048576.0, opts_.conv_cache_mib, (unsigned long long)impl_->parked_evictions);
+                         impl_->parked_bytes / 1048576.0, opts_.conv_cache_mib);
         }
     };
 
@@ -4971,8 +4972,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             if (!opts_.quiet) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tu0).count();
                 const double gib_s = (ms > 1e-6) ? ((total_h2d_bytes / 1073741824.0) * 1000.0 / ms) : 0.0;
-                std::fprintf(stderr, "[nc] conv-cache: unparked %d/%d tokens (%.1f MiB H2D in %.1f ms, %.2f GiB/s)\n",
-                             cur_pos_, pc.saved_len, total_h2d_bytes / 1048576.0, ms, gib_s);
+                std::fprintf(stderr, "[nc] conversation cache: restored %d tokens (of %d, %.1f MiB H2D in %.1f ms, %.2f GiB/s); parked=%zu bytes=%zu\n",
+                             cur_pos_, pc.saved_len, total_h2d_bytes / 1048576.0, ms, gib_s,
+                             impl_->parked_convs.size(), impl_->parked_bytes);
             }
             return cur_pos_;
         }

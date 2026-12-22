@@ -346,17 +346,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
-                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
-    std::printf("READY %d stop\n", e.max_ctx);
-    std::fflush(stdout);
-
-    std::vector<NcxCkpt> cks;
-    std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
-    std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
-    uint64_t clock = 0;
     const bool conv_on = prefix_cache && conv_cache_mib > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
@@ -364,6 +353,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                "expert_cache_mib=%d conversation_cache_mib=%d conversation_cache_slots=%d mtp=%d images=%d prefix_cache=%d\n",
+                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                (int)e.pack.experts.size(), 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
+                e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+    std::printf("READY %d stop\n", e.max_ctx);
+    std::fflush(stdout);
+
+    std::vector<NcxCkpt> cks;
+    std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+    std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
+    uint64_t clock = 0;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
@@ -434,9 +435,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const size_t n_ck = p->ckpts.size();
         parked_bytes += pb;
         parked.push_back(std::move(p));
-        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
-                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
-                     parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
+        std::fprintf(stderr, "[ncx] conversation cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; parked=%zu bytes=%zu evictions=%llu slots=%zu/%d used=%.1f/%d MiB\n",
+                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0,
+                     parked.size(), parked_bytes, (unsigned long long)park_evictions,
+                     parked.size(), conv_cache_slots, parked_bytes / 1048576.0, conv_cache_mib);
     };
     auto add_ckpt = [&]() {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
@@ -633,8 +635,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
                 cks.erase(cks.begin() + (long)v);
             }
-            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
-                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
+            std::fprintf(stderr, "[ncx] conversation cache: restored %d tokens (%.1f MiB H2D) in %.1f ms; parked=%zu bytes=%zu\n",
+                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0, parked.size(), parked_bytes);
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
