@@ -118,6 +118,9 @@ private:
     };
     std::vector<NumaMirrorSlice> numa_mirrors_;
     std::vector<int> worker_nodes_;
+    int primary_node_threads_ = 0;
+    int cur_active_threads_ = 1;
+    uint64_t epoch_seq_ = 0;
 
     int num_threads_ = 1;
     bool use_avx2_ = false;

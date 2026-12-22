@@ -668,7 +668,7 @@ CpuMxfp4Pool::~CpuMxfp4Pool() {
     stop_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(worker_mu_);
-        epoch_.fetch_add(1, std::memory_order_release);
+        epoch_.store((++epoch_seq_ << 16) | static_cast<uint64_t>(num_threads_ & 0xFFFF), std::memory_order_release);
     }
     worker_cv_.notify_all();
     {
@@ -797,8 +797,11 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
-        run_single_range(tid);
-        done_count_.fetch_add(1, std::memory_order_release);
+        const int active_t = static_cast<int>(cur & 0xFFFFu);
+        if (tid < active_t) {
+            run_single_range(tid);
+            done_count_.fetch_add(1, std::memory_order_release);
+        }
     }
 }
 
@@ -820,6 +823,15 @@ void CpuMxfp4Pool::set_numa_worker_layout(const std::vector<int>& worker_cpus, c
     wait_groups_async();
     const size_t n = std::min<size_t>(static_cast<size_t>(num_threads_), worker_nodes.size());
     for (size_t i = 0; i < n; ++i) worker_nodes_[i] = worker_nodes[i];
+    primary_node_threads_ = 0;
+    if (!worker_nodes_.empty() && worker_nodes_[0] >= 0) {
+        const int n0 = worker_nodes_[0];
+        while (primary_node_threads_ < num_threads_ &&
+               static_cast<size_t>(primary_node_threads_) < worker_nodes_.size() &&
+               worker_nodes_[static_cast<size_t>(primary_node_threads_)] == n0) {
+            ++primary_node_threads_;
+        }
+    }
 #if defined(__linux__)
     const size_t nw = std::min<size_t>(workers_.size(), worker_cpus.size() > 1 ? worker_cpus.size() - 1 : 0);
     for (size_t i = 0; i < nw; ++i) {
@@ -982,12 +994,13 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         }
     } else if (p == 3) {
         const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
-        const size_t span = (out_elems + static_cast<size_t>(num_threads_) - 1) / static_cast<size_t>(num_threads_);
+        const int act = std::max(1, cur_active_threads_);
+        const size_t span = (out_elems + static_cast<size_t>(act) - 1) / static_cast<size_t>(act);
         const size_t i0 = std::min(static_cast<size_t>(tid) * span, out_elems);
         const size_t i1 = std::min(i0 + span, out_elems);
         for (size_t b = i0; b < i1; b += 256) {
             const size_t e = std::min(b + 256, i1);
-            for (int t = 0; t < num_threads_; ++t) {
+            for (int t = 0; t < act; ++t) {
                 const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
                 for (size_t i = b; i < e; ++i) cur_out_[i] += src[i];
             }
@@ -1159,26 +1172,38 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
+    // Dynamic active thread count: for 1-2 cold experts in decode (tiny tile count), stay on
+    // primary NUMA node 0 to avoid cross-socket barrier/atomic contention; use all threads on >=3 experts.
+    int act_threads = num_threads_;
+    if (n_groups <= 2 && total_toks <= 2 && num_threads_ > 1) {
+        if (primary_node_threads_ >= 4 && primary_node_threads_ < num_threads_) {
+            act_threads = primary_node_threads_;
+        }
+        act_threads = std::min(act_threads, std::max(1, n_groups * 8));
+    }
+    cur_active_threads_ = act_threads;
+
     auto run_phase = [&](int ph) {
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
-        if (num_threads_ > 1) {
-            epoch_.fetch_add(1, std::memory_order_seq_cst);
+        if (act_threads > 1) {
+            const uint64_t next_pack = ((++epoch_seq_) << 16) | static_cast<uint64_t>(act_threads & 0xFFFF);
+            epoch_.store(next_pack, std::memory_order_seq_cst);
             if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lk(worker_mu_);
                 worker_cv_.notify_all();
             }
         }
         run_single_range(0);
-        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
+        while (done_count_.load(std::memory_order_acquire) < act_threads - 1) {
             cpu_relax();
         }
     };
 
     run_phase(0);
     if (has_kq_groups_) {
-        if (total_toks >= 4 && num_threads_ > 1) {
+        if (total_toks >= 4 && act_threads > 1) {
             run_phase(2);
         } else {
             const size_t kq_per_I = static_cast<size_t>(inter_dim >> 5);
@@ -1191,10 +1216,10 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     run_phase(1);
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    if (out_elems >= 4096 && num_threads_ > 1) {
+    if (out_elems >= 4096 && act_threads > 1) {
         run_phase(3);
     } else {
-        for (int t = 0; t < num_threads_; ++t) {
+        for (int t = 0; t < act_threads; ++t) {
             const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
             for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
         }

@@ -1582,12 +1582,20 @@ class OutputParser:
         out = []
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
-        if self.state == "call" and self.bare and function_end(self.buf) >= 0:
-            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+        if self.state == "call" and (self.bare or (self.recover and reason in (None, "stop"))) and function_end(self.buf) >= 0:
+            i = function_end(self.buf)          # recover: a bare call (or unclosed <tool_call> at natural stop) is whole at its </function>
             body, rest = self.buf[:i], self.buf[i:].strip()
             self.buf = ""
             out += self._finish_call(body)
             if rest and not CALL_END.startswith(rest):
+                out.append(Event("content", self._track(rest)))
+            return out
+        if self.state == "call" and self.recover and reason in (None, "stop") and "</arguments>" in self.buf:
+            idx = self.buf.find("</arguments>") + len("</arguments>")
+            body, rest = self.buf[:idx] + "</function>", self.buf[idx:].strip()
+            self.buf = ""
+            out += self._finish_call(body)
+            if rest and not CALL_END.startswith(rest) and not FUNC_END.startswith(rest):
                 out.append(Event("content", self._track(rest)))
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:

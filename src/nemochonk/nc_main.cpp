@@ -218,11 +218,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d vram_elastic=%d mtp=%d images=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)opts.elastic, (int)pl.mtp_loaded, (int)eng.has_mmproj());
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -294,6 +294,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         const std::string& line = cmd.line;
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
+        if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
+            const int live_slots = eng.current_vram_experts();
+            const int reserve_mib = (int)std::llround(opts.vram_reserve_gib * 1024.0);
+            const int live_mib = (total_gpu_experts > 0)
+                ? (int)std::llround((double)expert_cache_mib * (double)live_slots / (double)total_gpu_experts) : 0;
+            std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d expert_cache_mib=%d expert_cache_full_mib=%d\n",
+                        reserve_mib, live_slots, total_gpu_experts, live_mib, expert_cache_mib);
+            std::fflush(stdout);
+            continue;
+        }
 
         if (line.rfind("GEN ", 0) == 0) {
             const uint64_t my_seq = cmd.seq;
