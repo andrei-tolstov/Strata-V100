@@ -715,17 +715,23 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
-    // ascending order, so the sums are the plain loop's, bit for bit.
+    // One cell's G weights into the G accumulators (float4 broadcast loads when G % 4 == 0);
+    // the cells are folded in ascending order, so the sums are the plain loop's, bit for bit.
     const auto fold = [&](int c, float v) {
-        const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
-        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        acc[0] = fmaf(w0.x, v, acc[0]);  acc[1] = fmaf(w0.y, v, acc[1]);
-        acc[2] = fmaf(w0.z, v, acc[2]);  acc[3] = fmaf(w0.w, v, acc[3]);
-        acc[4] = fmaf(w1.x, v, acc[4]);  acc[5] = fmaf(w1.y, v, acc[5]);
-        acc[6] = fmaf(w1.z, v, acc[6]);  acc[7] = fmaf(w1.w, v, acc[7]);
-        acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
-        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+        if constexpr (G % 4 == 0) {
+            const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
+#pragma unroll
+            for (int q4 = 0; q4 < G / 4; ++q4) {
+                const float4 w = w4[q4];
+                acc[q4 * 4 + 0] = fmaf(w.x, v, acc[q4 * 4 + 0]);
+                acc[q4 * 4 + 1] = fmaf(w.y, v, acc[q4 * 4 + 1]);
+                acc[q4 * 4 + 2] = fmaf(w.z, v, acc[q4 * 4 + 2]);
+                acc[q4 * 4 + 3] = fmaf(w.w, v, acc[q4 * 4 + 3]);
+            }
+        } else {
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] = fmaf(spt[c][h], v, acc[h]);
+        }
     };
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
