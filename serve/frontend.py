@@ -983,10 +983,11 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: " + body[:80])
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
-    if "<arguments>" in rest and "</arguments>" in rest:
-        a0 = rest.index("<arguments>") + len("<arguments>")
-        a1 = rest.index("</arguments>", a0)
-        raw_args = rest[a0:a1].strip()
+    rest_s = rest.lstrip()
+    if rest_s.startswith("<arguments>") and "</arguments>" in rest_s:
+        a0 = len("<arguments>")
+        a1 = rest_s.index("</arguments>", a0)
+        raw_args = rest_s[a0:a1].strip()
         try:
             parsed = json.loads(raw_args)
         except ValueError as exc:
@@ -1591,13 +1592,15 @@ class OutputParser:
                 out.append(Event("content", self._track(rest)))
             return out
         if self.state == "call" and self.recover and reason in (None, "stop") and "</arguments>" in self.buf:
-            idx = self.buf.find("</arguments>") + len("</arguments>")
-            body, rest = self.buf[:idx] + "</function>", self.buf[idx:].strip()
-            self.buf = ""
-            out += self._finish_call(body)
-            if rest and not CALL_END.startswith(rest) and not FUNC_END.startswith(rest):
-                out.append(Event("content", self._track(rest)))
-            return out
+            gt = self.buf.find(">")
+            if gt >= 0 and self.buf[gt + 1:].lstrip().startswith("<arguments>"):
+                idx = self.buf.find("</arguments>", gt + 1) + len("</arguments>")
+                body, rest = self.buf[:idx] + "</function>", self.buf[idx:].strip()
+                self.buf = ""
+                out += self._finish_call(body)
+                if rest and not CALL_END.startswith(rest) and not FUNC_END.startswith(rest):
+                    out.append(Event("content", self._track(rest)))
+                return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
