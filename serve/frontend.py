@@ -1591,16 +1591,18 @@ class OutputParser:
             if rest and not CALL_END.startswith(rest):
                 out.append(Event("content", self._track(rest)))
             return out
-        if self.state == "call" and self.recover and reason in (None, "stop") and "</arguments>" in self.buf:
+        if self.state == "call" and self.recover and reason in (None, "stop") and self.buf.count("</arguments>") == 1:
             gt = self.buf.find(">")
             if gt >= 0 and self.buf[gt + 1:].lstrip().startswith("<arguments>"):
                 idx = self.buf.find("</arguments>", gt + 1) + len("</arguments>")
                 body, rest = self.buf[:idx] + "</function>", self.buf[idx:].strip()
-                self.buf = ""
-                out += self._finish_call(body)
-                if rest and not CALL_END.startswith(rest) and not FUNC_END.startswith(rest):
-                    out.append(Event("content", self._track(rest)))
-                return out
+                res = self._finish_call(body)
+                if any(e.kind == "tool_call" for e in res):
+                    self.buf = ""
+                    out += res
+                    if rest and not CALL_END.startswith(rest) and not FUNC_END.startswith(rest):
+                        out.append(Event("content", self._track(rest)))
+                    return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole

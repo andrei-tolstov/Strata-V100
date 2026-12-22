@@ -129,7 +129,7 @@ void print_usage() {
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        CPU cold-expert threads (default: auto)\n"
-        "  --numa-policy MODE     NUMA placement for CPU experts: auto | mirror | interleave | local | off (or STRATA_NUMA_POLICY)\n"
+        "  --numa-policy MODE     NUMA placement for CPU experts: auto | isolate | sharded | mirror (or STRATA_NUMA_POLICY)\n"
         "  --conversation-cache-mib N       Host-RAM conversation KV/state cache budget in MiB (0 = off, or STRATA_CONV_CACHE_MIB)\n"
         "  --conversation-cache-slots N     Max parked conversations in host-RAM cache (default: 12)\n"
         "  --conversation-cache-min-tokens N Min tokens before parking a conversation in host RAM (default: 1024)\n"

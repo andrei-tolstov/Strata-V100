@@ -23,16 +23,8 @@
 
 namespace strata::nemochonk {
 
-// BF16 Tensor-core / cp.async kernels exist for NVIDIA sm_80+; FP16 WMMA Tensor-core kernels exist for sm_70+.
+// FP16 WMMA Tensor-core kernels exist for NVIDIA sm_70+.
 // HIP reports gfx906 as "sm_90" (major 9), so always false on HIP.
-[[maybe_unused]] static inline bool nc_tc_ok(int sm) {
-#if defined(STRATA_USE_HIP)
-    (void)sm; return false;
-#else
-    return sm >= 80;
-#endif
-}
-
 static inline bool nc_fp16_tc_ok(int sm) {
 #if defined(STRATA_USE_HIP)
     (void)sm; return false;
@@ -4704,6 +4696,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         pc.saved_len = cur_pos_;
         pc.tokens = active_tokens_;
         pc.mtp_pos = (impl_->mtp.loaded && impl_->mtp.pos > 0 &&
+                      impl_->mtp.pos <= cur_pos_ &&
                       impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size())
             ? impl_->mtp.pos : 0;
         if (pc.mtp_pos > 0) {
@@ -5633,6 +5626,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 }
             } else {
                 m.pos = saved_mtp_pos + accepted + 1;
+                if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > m.pos) {
+                    impl_->prefix_kv.mtp_kv_tokens.resize((size_t)m.pos);
+                }
             }
         }
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
@@ -5651,6 +5647,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         } else {
             m.pos = saved_mtp_pos + accepted;
+            if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > m.pos) {
+                impl_->prefix_kv.mtp_kv_tokens.resize((size_t)m.pos);
+            }
             if (m.pos < opts_.max_ctx && accepted > 0) {
                 impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
                                     gl.d_mtp_x, false, 0, stats_);
