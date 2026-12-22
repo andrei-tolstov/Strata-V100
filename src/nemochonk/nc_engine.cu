@@ -2795,6 +2795,29 @@ struct NcEngine::Impl {
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_fp16_tc_ok(g.sm_version) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+            static const int pcie_cold_cpu_pct = []() {
+                const char* v = std::getenv("STRATA_PCIE_COLD_CPU_PCT");
+                return v ? std::clamp(std::atoi(v), 0, 100) : 20;
+            }();
+            auto push_cpu_bucket = [&](int e, const std::vector<std::pair<int, float>>& cb) {
+                for (size_t i = 0; i < cb.size(); i += 8) {
+                    int c = (int)std::min<size_t>(8, cb.size() - i);
+                    CpuExpertGroup cg;
+                    cg.fmt       = m.slices[(size_t)e].fmt;
+                    cg.w1_qtype  = m.w1_qtype;
+                    cg.w2_qtype  = m.w2_qtype;
+                    cg.w1_packed = m.host_w1_p(e);
+                    cg.w1_scale  = m.host_w1_s(e);
+                    cg.w2_packed = m.host_w2_p(e);
+                    cg.w2_scale  = m.host_w2_s(e);
+                    cg.count     = c;
+                    for (int j = 0; j < c; ++j) {
+                        cg.token_idx[j] = cb[i + j].first;
+                        cg.weight[j]    = cb[i + j].second;
+                    }
+                    plan.cpu_groups.push_back(cg);
+                }
+            };
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -2840,27 +2863,28 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    if (use_pcie_cold && pcie_cold_cpu_pct < 100 &&
+                        (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
-                        for (size_t i = 0; i < cb.size(); i += 8) {
-                            int c = (int)std::min<size_t>(8, cb.size() - i);
-                            CpuExpertGroup cg;
-                            cg.fmt       = m.slices[(size_t)e].fmt;
-                            cg.w1_qtype  = m.w1_qtype;
-                            cg.w2_qtype  = m.w2_qtype;
-                            cg.w1_packed = m.host_w1_p(e);
-                            cg.w1_scale  = m.host_w1_s(e);
-                            cg.w2_packed = m.host_w2_p(e);
-                            cg.w2_scale  = m.host_w2_s(e);
-                            cg.count     = c;
-                            for (int j = 0; j < c; ++j) {
-                                cg.token_idx[j] = cb[i + j].first;
-                                cg.weight[j]    = cb[i + j].second;
-                            }
-                            plan.cpu_groups.push_back(cg);
-                        }
+                        push_cpu_bucket(e, cb);
                     }
+                }
+            }
+            // Hybrid PCIe + CPU cold-expert prefill split: offload the smallest-bucket cold experts
+            // (lowest compute-to-PCIe ratio) to the CPU pool in parallel with GPU PCIe streaming.
+            if (overlap_cpu && pcie_cold_cpu_pct > 0 && pcie_cold_cpu_pct < 100 && plan.cold_pcie.size() >= 4) {
+                const size_t n_cpu = (plan.cold_pcie.size() * (size_t)pcie_cold_cpu_pct) / 100u;
+                if (n_cpu > 0) {
+                    std::nth_element(
+                        plan.cold_pcie.begin(),
+                        plan.cold_pcie.begin() + (ptrdiff_t)n_cpu,
+                        plan.cold_pcie.end(),
+                        [](const auto& a, const auto& b) { return a.second.size() < b.second.size(); });
+                    for (size_t i = 0; i < n_cpu; ++i) {
+                        push_cpu_bucket(plan.cold_pcie[i].first, plan.cold_pcie[i].second);
+                    }
+                    plan.cold_pcie.erase(plan.cold_pcie.begin(), plan.cold_pcie.begin() + (ptrdiff_t)n_cpu);
                 }
             }
             plan.n_gpu_tasks = tok_off;
@@ -4109,9 +4133,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
+                    const char* cpu_pct_env = std::getenv("STRATA_PCIE_COLD_CPU_PCT");
+                    const int cpu_pct = cpu_pct_env ? std::clamp(std::atoi(cpu_pct_env), 0, 100) : 20;
+                    std::string cold_mode = "OFF (CPU)";
+                    if (enable_cold_stage) {
+                        if (cpu_pct >= 100) {
+                            cold_mode = "OFF (CPU, STRATA_PCIE_COLD_CPU_PCT=100)";
+                        } else if (cpu_pct > 0) {
+                            cold_mode = "ON (hybrid CPU=" + std::to_string(cpu_pct) + "%)";
+                        } else {
+                            cold_mode = "ON (GPU PCIe 100%)";
+                        }
+                    }
                     std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr, %s) -> cold-expert GPU prefill %s\n",
                                  g.dev_id, gbps, eff_cpu_thr, active_mxfp4_cpu_isa(),
-                                 enable_cold_stage ? "ON" : "OFF (CPU)");
+                                 cold_mode.c_str());
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);
