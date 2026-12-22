@@ -1320,6 +1320,22 @@ void nc_linear(cublasHandle_t handle,
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
     }
+    if (M > 6 && W.f16_cache != nullptr && scratch != nullptr) {
+        const size_t na = (size_t)M * (size_t)W.K;
+        const size_t nc = (size_t)M * (size_t)W.N;
+        if (scratch_elems == 0 || scratch_elems >= na + nc) {
+            __half* a_f16 = reinterpret_cast<__half*>(scratch);
+            __half* c_f16 = a_f16 + na;
+            k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, (int64_t)na);
+            cublasSetStream(handle, stream);
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+                         W.f16_cache, CUDA_R_16F, W.K, a_f16, CUDA_R_16F, W.K, &beta,
+                         c_f16, CUDA_R_16F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, (int64_t)nc);
+            return;
+        }
+    }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
         return;
@@ -1408,6 +1424,16 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
     }
 }
 
+void nc_cache_linear_f16(const NcLinearWeight& W, __half* dst_f16, cudaStream_t stream) {
+    if (!dst_f16 || !nc_can_cache_linear_bf16(W)) return;
+    const int64_t total = (int64_t)W.N * W.K;
+    if (W.qtype == NcQuantType::FP8_B32 || W.is_fp8) {
+        k_fp8_block32_dequant_f16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, dst_f16, W.N, W.K);
+    } else {
+        nc_dequant_to_f16(W.qtype, W.raw, dst_f16, total, stream);
+    }
+}
+
 void nc_linear_f32(cublasHandle_t handle,
                    const __nv_bfloat16* A, const NcLinearWeight& W,
                    float* C, int M,
@@ -1417,6 +1443,19 @@ void nc_linear_f32(cublasHandle_t handle,
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
+    }
+    if (M > 6 && W.f16_cache != nullptr && scratch != nullptr) {
+        const size_t na = (size_t)M * (size_t)W.K;
+        if (scratch_elems == 0 || scratch_elems >= na) {
+            __half* a_f16 = reinterpret_cast<__half*>(scratch);
+            k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, (int64_t)na);
+            cublasSetStream(handle, stream);
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+                         W.f16_cache, CUDA_R_16F, W.K, a_f16, CUDA_R_16F, W.K, &beta,
+                         C, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return;
+        }
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
@@ -2738,7 +2777,12 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
                         const __nv_bfloat16* __restrict__ idx_k_cache,
                         float* __restrict__ scores,
                         int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if __CUDA_ARCH__ >= 800
+    using TcElem = __nv_bfloat16;
+#else
+    using TcElem = __half;
+#endif
     const int j0  = blockIdx.x * 32;
     const int t0  = blockIdx.y * 32;
     const int tid = threadIdx.x;       // 0..63
@@ -2747,8 +2791,8 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
     if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
     const int jc  = min(32, (pos_start + t0 + tc) - j0);
 
-    __shared__ __nv_bfloat16 s_Q[32][128];
-    __shared__ __nv_bfloat16 s_K[32][128];
+    __shared__ TcElem s_Q[32][128];
+    __shared__ TcElem s_K[32][128];
     __shared__ float s_W[32][8];
     __shared__ float s_dot[32][32];
     __shared__ float s_tot[32][32];
@@ -2768,9 +2812,24 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
     for (int idx = tid; idx < 512; idx += 64) {
         const int jr = idx >> 4;       // 0..31
         const int kc = (idx & 15) << 3;
+#if __CUDA_ARCH__ >= 800
         *reinterpret_cast<uint4*>(&s_K[jr][kc]) = (jr < jc)
             ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)(j0 + jr) * 128 + kc))
             : make_uint4(0u, 0u, 0u, 0u);
+#else
+        if (jr < jc) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)(j0 + jr) * 128 + kc));
+            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+                s_K[jr][kc + 2 * u + 0] = __float2half_rn(f2.x);
+                s_K[jr][kc + 2 * u + 1] = __float2half_rn(f2.y);
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&s_K[jr][kc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+#endif
     }
     __syncthreads();
 
@@ -2778,10 +2837,26 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
         for (int idx = tid; idx < 512; idx += 64) {
             const int qr = idx >> 4;
             const int kc = (idx & 15) << 3;
+#if __CUDA_ARCH__ >= 800
             *reinterpret_cast<uint4*>(&s_Q[qr][kc]) = (qr < tc)
                 ? __ldg(reinterpret_cast<const uint4*>(
                       q_idx + ((int64_t)(t0 + qr) * idx_heads + h) * 128 + kc))
                 : make_uint4(0u, 0u, 0u, 0u);
+#else
+            if (qr < tc) {
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                    q_idx + ((int64_t)(t0 + qr) * idx_heads + h) * 128 + kc));
+                const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+                    s_Q[qr][kc + 2 * u + 0] = __float2half_rn(f2.x);
+                    s_Q[qr][kc + 2 * u + 1] = __float2half_rn(f2.y);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_Q[qr][kc]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+#endif
         }
         __syncthreads();
 
@@ -2790,8 +2865,8 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
         nvcuda::wmma::fill_fragment(c1, 0.0f);
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, TcElem, nvcuda::wmma::row_major> a;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, TcElem, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a,  &s_Q[wid * 16][k0], 128);
             nvcuda::wmma::load_matrix_sync(b0, &s_K[0][k0],  128);
             nvcuda::wmma::load_matrix_sync(b1, &s_K[16][k0], 128);
@@ -3503,6 +3578,193 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
 #endif
 }
 
+#if !defined(STRATA_USE_HIP)
+// Volta/Turing (sm_70..sm_75) FP16 WMMA MQA Prefill kernel (supports both BF16 and Q8_0 KV cache).
+// One 128-thread (4-warp) block per (token, 16-head group): 100% FP16 Tensor Cores for Q*K^T and P*V,
+// full FP32 online softmax & output accumulation.
+template <NcKvType KV, bool Sparse>
+__global__ void __launch_bounds__(128, 2)
+k_mqa_attn_wmma_f16(const __nv_bfloat16* __restrict__ q,
+                    const void* __restrict__ k_cache,
+                    const void* __restrict__ v_cache,
+                    const int32_t* __restrict__ sparse_idx,
+                    int topk,
+                    __nv_bfloat16* __restrict__ out,
+                    int pos_start, int H, int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    const int hg_per_tok = H >> 4;
+    const int t   = blockIdx.x / hg_per_tok;
+    const int hg  = blockIdx.x % hg_per_tok;
+    const int h0  = hg << 4;
+    const int tid = threadIdx.x;   // 0..127
+    const int wid = tid >> 5;      // 0..3
+    if (t >= T) return;
+
+    const int n = Sparse ? topk : (pos_start + t + 1);
+
+    __shared__ __half s_Q[16][256];      // 8 KiB
+    __shared__ __half s_KV[16][256];     // 8 KiB (reused for K, then V)
+    __shared__ float  s_O[16][256];      // 16 KiB
+    __shared__ float  s_S[4][16][16];    // 4 KiB (per-warp QK^T partial, then PV scratch)
+    __shared__ __half s_P[16][16];       // 0.5 KiB
+    __shared__ float  s_m[16];
+    __shared__ float  s_l[16];
+    __shared__ float  s_rescale[16];
+
+    // Load Q[t, h0..h0+15, 0..255] into s_Q and zero s_O
+    for (int idx = tid; idx < 16 * 32; idx += 128) {
+        const int hr = idx >> 5;
+        const int d8 = (idx & 31) << 3;
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+            q + ((int64_t)t * H + h0 + hr) * 256 + d8));
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+            s_Q[hr][d8 + 2 * u + 0] = __float2half_rn(f2.x);
+            s_Q[hr][d8 + 2 * u + 1] = __float2half_rn(f2.y);
+        }
+    }
+    for (int idx = tid; idx < 16 * 256; idx += 128) {
+        s_O[idx >> 8][idx & 255] = 0.0f;
+    }
+    if (tid < 16) {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    auto load_kv_tile = [&](const void* cache, int tile) {
+        if constexpr (KV == NcKvType::BF16) {
+            const __nv_bfloat16* c = static_cast<const __nv_bfloat16*>(cache);
+            for (int idx = tid; idx < 16 * 32; idx += 128) {
+                const int kr = idx >> 5;
+                const int d8 = (idx & 31) << 3;
+                const int i = tile + kr;
+                const int p = (i < n) ? (Sparse ? sparse_idx[(int64_t)t * topk + i] : i) : -1;
+                if (p >= 0) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(c + (int64_t)p * 256 + d8));
+                    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+                        s_KV[kr][d8 + 2 * u + 0] = __float2half_rn(f2.x);
+                        s_KV[kr][d8 + 2 * u + 1] = __float2half_rn(f2.y);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_KV[kr][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else if constexpr (KV == NcKvType::Q8_0) {
+            const uint8_t* c = static_cast<const uint8_t*>(cache);
+            // 16 rows x 8 Q8_0 blocks (32 elems each) = 128 blocks -> 1 block per thread!
+            const int kr  = tid >> 3;      // 0..15
+            const int blk = tid & 7;       // 0..7
+            const int i   = tile + kr;
+            const int p   = (i < n) ? (Sparse ? sparse_idx[(int64_t)t * topk + i] : i) : -1;
+            if (p >= 0) {
+                const uint8_t* bp = c + (int64_t)p * 272 + blk * 34;
+                const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+                const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    s_KV[kr][blk * 32 + j] = __float2half_rn(d * static_cast<float>(qs[j]));
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    *reinterpret_cast<uint4*>(&s_KV[kr][blk * 32 + j * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+    };
+
+    for (int tile = 0; tile < n; tile += 16) {
+        // 1. Stage K[tile..tile+15] into s_KV and compute Q * K^T across 4 warps (each warp handles 64 D-dims)
+        load_kv_tile(k_cache, tile);
+        __syncthreads();
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> qk;
+        nvcuda::wmma::fill_fragment(qk, 0.0f);
+        const int d_base = wid << 6;  // 0, 64, 128, 192
+        #pragma unroll
+        for (int dk = 0; dk < 64; dk += 16) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> qa;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> kb;
+            nvcuda::wmma::load_matrix_sync(qa, &s_Q[0][d_base + dk], 256);
+            nvcuda::wmma::load_matrix_sync(kb, &s_KV[0][d_base + dk], 256);
+            nvcuda::wmma::mma_sync(qk, qa, kb, qk);
+        }
+        nvcuda::wmma::store_matrix_sync(&s_S[wid][0][0], qk, 16, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        // 2. Online softmax in FP32 (threads 0..15 own heads 0..15)
+        if (tid < 16) {
+            float sc[16];
+            float mx = s_m[tid];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int i = tile + j;
+                const bool ok = (i < n) && (!Sparse || sparse_idx[(int64_t)t * topk + i] >= 0);
+                float v = ok ? ((s_S[0][tid][j] + s_S[1][tid][j] + s_S[2][tid][j] + s_S[3][tid][j]) * 0.0625f) : -FLT_MAX;
+                sc[j] = v;
+                mx = fmaxf(mx, v);
+            }
+            const float rs = (s_m[tid] == -FLT_MAX) ? 0.0f : __expf(s_m[tid] - mx);
+            s_rescale[tid] = rs;
+            s_m[tid] = mx;
+            float den = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float e = (sc[j] == -FLT_MAX) ? 0.0f : __expf(sc[j] - mx);
+                s_P[tid][j] = __float2half_rn(e);
+                den += e;
+            }
+            s_l[tid] = s_l[tid] * rs + den;
+        }
+        __syncthreads();
+
+        // 3. Stage V[tile..tile+15] into s_KV and compute P * V via WMMA (4 warps split D=256 into 4x64)
+        load_kv_tile(v_cache, tile);
+        __syncthreads();
+
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> pa;
+        nvcuda::wmma::load_matrix_sync(pa, &s_P[0][0], 16);
+        #pragma unroll
+        for (int dk = 0; dk < 64; dk += 16) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> vb;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> pv;
+            nvcuda::wmma::fill_fragment(pv, 0.0f);
+            nvcuda::wmma::load_matrix_sync(vb, &s_KV[0][d_base + dk], 256);
+            nvcuda::wmma::mma_sync(pv, pa, vb, pv);
+            nvcuda::wmma::store_matrix_sync(&s_S[wid][0][0], pv, 16, nvcuda::wmma::mem_row_major);
+            __syncwarp();
+            const int lane = tid & 31;
+            #pragma unroll
+            for (int u = lane; u < 256; u += 32) {
+                const int hr = u >> 4;
+                const int dc = u & 15;
+                s_O[hr][d_base + dk + dc] = s_O[hr][d_base + dk + dc] * s_rescale[hr] + s_S[wid][hr][dc];
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // 4. Normalize and store BF16 output
+    for (int idx = tid; idx < 16 * 256; idx += 128) {
+        const int hr = idx >> 8;
+        const int d  = idx & 255;
+        const float inv_l = (s_l[hr] > 0.0f) ? (1.0f / s_l[hr]) : 0.0f;
+        out[((int64_t)t * H + h0 + hr) * 256 + d] = nc_f32_to_bf16_dev(s_O[hr][d] * inv_l);
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk;
+    (void)out; (void)pos_start; (void)H; (void)T;
+#endif
+}
+#endif
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -3516,7 +3778,31 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
-    if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
+    const int sm = use_tc ? current_device_sm() : 0;
+    if (use_tc && sm >= 70 && sm < 80 && (kv_type == NcKvType::BF16 || kv_type == NcKvType::Q8_0) &&
+        head_dim == 256 && (n_heads & 15) == 0 && T > 8 && out_act_q8 == nullptr) {
+        const int n_blocks = T * (n_heads >> 4);
+        if (sparse_idx != nullptr) {
+            if (kv_type == NcKvType::BF16) {
+                k_mqa_attn_wmma_f16<NcKvType::BF16, true><<<n_blocks, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+            } else {
+                k_mqa_attn_wmma_f16<NcKvType::Q8_0, true><<<n_blocks, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+            }
+            return;
+        } else if (T * n_heads >= 512) {
+            if (kv_type == NcKvType::BF16) {
+                k_mqa_attn_wmma_f16<NcKvType::BF16, false><<<n_blocks, 128, 0, stream>>>(
+                    q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+            } else {
+                k_mqa_attn_wmma_f16<NcKvType::Q8_0, false><<<n_blocks, 128, 0, stream>>>(
+                    q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+            }
+            return;
+        }
+    }
+    if (use_tc && sm >= 80 && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
         T > 8 && out_act_q8 == nullptr) {
         if (sparse_idx != nullptr) {
             if (n_heads == 16) {
@@ -4311,7 +4597,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if __CUDA_ARCH__ >= 800
+    using TcElem = __nv_bfloat16;
+#else
+    using TcElem = __half;
+#endif
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -4323,8 +4614,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
+    __shared__ TcElem s_A[16][32];
+    __shared__ TcElem s_W[32][32];
     __shared__ float s_C[16][32];
 
     const int n_blocks = latent_dim >> 5;
@@ -4334,14 +4625,24 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
         nvcuda::wmma::fill_fragment(c_frag, 0.0f);
 
         for (int blk = 0; blk < n_blocks; ++blk) {
-            // 1. Load s_A[16][32] (64 threads -> 8 uint4s/warp = 16x32 BF16)
+            // 1. Load s_A[16][32] (64 threads -> 8 elems/thread)
             {
                 const int r = tid >> 2;          // 0..15 (token)
                 const int c = (tid & 3) << 3;    // 0,8,16,24
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
+#if __CUDA_ARCH__ >= 800
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+#else
+                    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+                        s_A[r][c + 2 * u + 0] = __float2half_rn(f2.x);
+                        s_A[r][c + 2 * u + 1] = __float2half_rn(f2.y);
+                    }
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4361,7 +4662,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            const float wf = d_e2m1_2x_reg(p >> (b * 4)) * sc_half;
+#if __CUDA_ARCH__ >= 800
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(wf);
+#else
+                            s_W[rr][half * 16 + u * 8 + b] = __float2half_rn(wf);
+#endif
                         }
                     }
                 } else {
@@ -4371,8 +4677,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, TcElem, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, TcElem, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
@@ -4527,7 +4833,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if __CUDA_ARCH__ >= 800
+    using TcElem = __nv_bfloat16;
+#else
+    using TcElem = __half;
+#endif
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -4543,8 +4854,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
+    __shared__ TcElem s_A[16][32];
+    __shared__ TcElem s_W[32][32];
     __shared__ float s_C[16][32];
 
     const int n_blocks = inter_dim >> 5;
@@ -4560,7 +4871,17 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
+#if __CUDA_ARCH__ >= 800
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+#else
+                    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
+                        s_A[r][c + 2 * u + 0] = __float2half_rn(f2.x);
+                        s_A[r][c + 2 * u + 1] = __float2half_rn(f2.y);
+                    }
+#endif
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4579,7 +4900,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            const float wf = d_e2m1_2x_reg(p >> (b * 4)) * sc_half;
+#if __CUDA_ARCH__ >= 800
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(wf);
+#else
+                            s_W[rr][half * 16 + u * 8 + b] = __float2half_rn(wf);
+#endif
                         }
                     }
                 } else {
@@ -4589,8 +4915,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, TcElem, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, TcElem, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);

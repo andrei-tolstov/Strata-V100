@@ -23,13 +23,21 @@
 
 namespace strata::nemochonk {
 
-// Tensor-core (nvcuda::wmma) kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
-// sm_version >= 80 check would select kernels that are compiled out (empty bodies) on HIP: always false there.
-static inline bool nc_tc_ok(int sm) {
+// BF16 Tensor-core / cp.async kernels exist for NVIDIA sm_80+; FP16 WMMA Tensor-core kernels exist for sm_70+.
+// HIP reports gfx906 as "sm_90" (major 9), so always false on HIP.
+[[maybe_unused]] static inline bool nc_tc_ok(int sm) {
 #if defined(STRATA_USE_HIP)
     (void)sm; return false;
 #else
     return sm >= 80;
+#endif
+}
+
+static inline bool nc_fp16_tc_ok(int sm) {
+#if defined(STRATA_USE_HIP)
+    (void)sm; return false;
+#else
+    return sm >= 70;
 #endif
 }
 
@@ -2334,7 +2342,7 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                                    g.stream, g.d_idx_topk_scratch, nc_fp16_tc_ok(g.sm_version));
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -2345,7 +2353,7 @@ struct NcEngine::Impl {
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         nc_tc_ok(g.sm_version));
+                         nc_fp16_tc_ok(g.sm_version));
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2763,8 +2771,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_fp16_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && nc_fp16_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2792,7 +2800,7 @@ struct NcEngine::Impl {
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
-                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_fp16_tc_ok(g.sm_version) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
@@ -2977,7 +2985,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && nc_fp16_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -3058,7 +3066,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_fp16_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
@@ -4060,13 +4068,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        if (Tmax >= 32 && nc_fp16_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
                 // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
-                // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
+                // on AVX1-only CPUs (no AVX2/FMA), PCIe Gen3 x16 (>=8 GB/s) already beats CPU on T>=512 prefill chunks.
                 constexpr size_t PROBE_B = 16ULL << 20;
                 void *h_pr = nullptr, *d_pr = nullptr;
                 if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
@@ -4098,15 +4106,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
+                    const bool avx1_only = !nc_cpu_has_avx2();
                     if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
+                    } else if (avx1_only && gbps >= 8.0 && Tmax >= 512) {
+                        enable_cold_stage = true;
+                        cold_min_t = 512;
                     } else if (gbps >= 22.0 && Tmax >= 512 && eff_cpu_thr <= 12) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
-                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s\n",
-                                 g.dev_id, gbps, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr, %s) -> cold-expert GPU prefill %s\n",
+                                 g.dev_id, gbps, eff_cpu_thr, active_mxfp4_cpu_isa(),
+                                 enable_cold_stage ? "ON" : "OFF (CPU)");
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);
@@ -4404,11 +4417,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
-    // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
+    // Opportunistic BF16 (sm_80+) or opt-in FP16 (sm_70..75 via STRATA_NC_FP16_DENSE_CACHE=1) dense prefill cache
+    // in leftover VRAM (strictly preserves vram_reserve_gib and never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
+    const char* f16_dense_env = std::getenv("STRATA_NC_FP16_DENSE_CACHE");
+    const bool want_f16_dense_cache = (f16_dense_env && std::atoi(f16_dense_env) != 0);
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
-        if (!g.has_bf16_tc) continue;
+        const bool use_bf16_cache = g.has_bf16_tc;
+        const bool use_f16_cache  = !g.has_bf16_tc && nc_fp16_tc_ok(g.sm_version) && want_f16_dense_cache;
+        if (!use_bf16_cache && !use_f16_cache) continue;
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -4419,13 +4437,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t cached_bytes = 0;
         auto try_cache = [&](NcLinearWeight& w) {
             if (!nc_can_cache_linear_bf16(w)) return;
-            const size_t bytes = (size_t)w.N * (size_t)w.K * sizeof(__nv_bfloat16);
+            const size_t bytes = (size_t)w.N * (size_t)w.K * 2u;
             if (bytes > budget_b) return;
             std::string cerr;
-            __nv_bfloat16* p = g.dev_alloc<__nv_bfloat16>((size_t)w.N * (size_t)w.K, cerr);
-            if (!p) { budget_b = 0; return; }
-            nc_cache_linear_bf16(w, p, g.stream);
-            w.bf16 = p;
+            if (use_bf16_cache) {
+                __nv_bfloat16* p = g.dev_alloc<__nv_bfloat16>((size_t)w.N * (size_t)w.K, cerr);
+                if (!p) { budget_b = 0; return; }
+                nc_cache_linear_bf16(w, p, g.stream);
+                w.bf16 = p;
+            } else {
+                __half* p = g.dev_alloc<__half>((size_t)w.N * (size_t)w.K, cerr);
+                if (!p) { budget_b = 0; return; }
+                nc_cache_linear_f16(w, p, g.stream);
+                w.f16_cache = p;
+            }
             budget_b -= bytes;
             cached_bytes += bytes;
             cached_cnt++;
@@ -4453,8 +4478,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
             placement_.dense_gib[(size_t)gi] += (double)cached_bytes / (1024.0 * 1024.0 * 1024.0);
             if (!opts.quiet) {
-                std::fprintf(stderr, "[nc]   GPU %d: dense BF16 prefill cache = %d weights (%.2f GiB)\n",
-                             g.dev_id, cached_cnt, (double)cached_bytes / (1024.0 * 1024.0 * 1024.0));
+                std::fprintf(stderr, "[nc]   GPU %d: dense %s prefill cache = %d weights (%.2f GiB)\n",
+                             g.dev_id, use_bf16_cache ? "BF16" : "FP16", cached_cnt,
+                             (double)cached_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
     }

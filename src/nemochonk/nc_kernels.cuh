@@ -122,7 +122,8 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;
-    __nv_bfloat16* bf16   = nullptr;      // [N, K] BF16 when qtype == BF16
+    __nv_bfloat16* bf16   = nullptr;      // [N, K] BF16 when qtype == BF16 (or BF16 dense prefill cache)
+    __half*        f16_cache = nullptr;   // [N, K] optional FP16 dense prefill cache (sm_70/sm_75)
     union {
         uint8_t*   raw    = nullptr;      // [N, row_bytes] for FP8_B32 / F16 / F32 / Q*_K / Q8_0
         uint8_t*   fp8;                   // alias for FP8_B32 callers
@@ -150,6 +151,7 @@ void nc_linear_f32(cublasHandle_t handle,
 
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
 void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
+void nc_cache_linear_f16(const NcLinearWeight& W, __half* dst_f16, cudaStream_t stream);
 
 // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
