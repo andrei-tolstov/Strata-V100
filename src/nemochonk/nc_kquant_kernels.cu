@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <type_traits>
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+#include <mma.h>
+#endif
 
 namespace strata::nemochonk {
 
@@ -1373,6 +1376,266 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
+// ============================================================================
+// Tensor Core FP16/BF16 WMMA Grouped Q8_0 MoE Prefill Kernels (sm_70..sm_90+)
+// One Q8_0 block (34 bytes = fp16 d + 32 int8) maps 1-to-1 to the K=32 WMMA tile.
+// ============================================================================
+__global__ void __launch_bounds__(64, 8)
+k_q8_0_moe_w1_tc_grouped(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    int n_groups,
+    __nv_bfloat16* __restrict__ inter_out,
+    int latent_dim, int inter_dim, float clamp_scale) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    const int gidx = blockIdx.y;
+    const int row0 = blockIdx.x * 32;
+    if (gidx >= n_groups || row0 >= inter_dim) return;
+    const GpuExpertGroup grp = groups[gidx];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+
+#if __CUDA_ARCH__ >= 800
+    using TcElem = __nv_bfloat16;
+#else
+    using TcElem = __half;
+#endif
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const size_t rb = (size_t)(latent_dim >> 5) * 34u;
+    const uint8_t* w1_base = grp.w1_packed;
+
+    __shared__ int32_t s_toks[16];
+    __shared__ TcElem s_A[16][32];
+    __shared__ TcElem s_W[32][32];
+    __shared__ float  s_C[16][32];
+
+    const int n_blks = latent_dim >> 5;
+    const int a_r = tid >> 2;
+    const int a_c = (tid & 3) << 3;
+    const int w_r = tid >> 1;
+    const int w_hf = tid & 1;
+
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        if (tid < tc) s_toks[tid] = group_tok_ids[grp.tok_offset + t0 + tid];
+        __syncthreads();
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
+        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+        for (int blk = 0; blk < n_blks; ++blk) {
+            if (a_r < tc) {
+                const uint4 raw_a = *reinterpret_cast<const uint4*>(
+                    latent_in + (int64_t)s_toks[a_r] * latent_dim + blk * 32 + a_c);
+#if __CUDA_ARCH__ >= 800
+                *reinterpret_cast<uint4*>(&s_A[a_r][a_c]) = raw_a;
+#else
+                const uint32_t p[4] = { raw_a.x, raw_a.y, raw_a.z, raw_a.w };
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float f0 = __uint_as_float((p[u] & 0xFFFFu) << 16);
+                    const float f1 = __uint_as_float(p[u] & 0xFFFF0000u);
+                    s_A[a_r][a_c + 2 * u + 0] = __float2half_rn(f0);
+                    s_A[a_r][a_c + 2 * u + 1] = __float2half_rn(f1);
+                }
+#endif
+            } else {
+                *reinterpret_cast<uint4*>(&s_A[a_r][a_c]) = make_uint4(0, 0, 0, 0);
+            }
+
+            const int gr = row0 + w_r;
+            if (gr < inter_dim) {
+                const uint8_t* p = w1_base + (size_t)gr * rb + (size_t)blk * 34u;
+                const float d = ld_f16_f32(p);
+                const uint8_t* qptr = p + 2 + w_hf * 16;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint32_t q4 = ld_u32_a2(qptr + u * 4);
+                    const float f0 = d * (float)(int8_t)(q4 & 0xFFu);
+                    const float f1 = d * (float)(int8_t)((q4 >> 8) & 0xFFu);
+                    const float f2 = d * (float)(int8_t)((q4 >> 16) & 0xFFu);
+                    const float f3 = d * (float)(int8_t)((q4 >> 24) & 0xFFu);
+#if __CUDA_ARCH__ >= 800
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_bf16(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_bf16(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
+#else
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = __float2half_rn(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = __float2half_rn(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = __float2half_rn(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = __float2half_rn(f3);
+#endif
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 0]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 8]) = make_uint4(0, 0, 0, 0);
+            }
+            __syncthreads();
+
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, TcElem, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, TcElem, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0],  32);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
+            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0],  32);
+            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
+            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
+            __syncthreads();
+        }
+
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        const int total_out = tc * 32;
+        for (int idx = tid; idx < total_out; idx += 64) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (row0 + c < inter_dim) {
+                inter_out[(int64_t)(grp.tok_offset + t0 + r) * inter_dim + row0 + c] =
+                    kq_f32_to_bf16(kq_clamped_relu2(s_C[r][c], clamp_scale));
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)latent_in; (void)groups; (void)group_tok_ids; (void)n_groups;
+    (void)inter_out; (void)latent_dim; (void)inter_dim; (void)clamp_scale;
+#endif
+}
+
+__global__ void __launch_bounds__(64, 8)
+k_q8_0_moe_w2_tc_grouped(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    int n_groups,
+    float* __restrict__ latent_accum,
+    int latent_dim, int inter_dim) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    const int gidx = blockIdx.y;
+    const int row0 = blockIdx.x * 32;
+    if (gidx >= n_groups || row0 >= latent_dim) return;
+    const GpuExpertGroup grp = groups[gidx];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+
+#if __CUDA_ARCH__ >= 800
+    using TcElem = __nv_bfloat16;
+#else
+    using TcElem = __half;
+#endif
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const size_t rb = (size_t)(inter_dim >> 5) * 34u;
+    const uint8_t* w2_base = grp.w2_packed;
+
+    __shared__ int32_t s_toks[16];
+    __shared__ float   s_wts[16];
+    __shared__ TcElem  s_A[16][32];
+    __shared__ TcElem  s_W[32][32];
+    __shared__ float   s_C[16][32];
+
+    const int n_blks = inter_dim >> 5;
+    const int a_r = tid >> 2;
+    const int a_c = (tid & 3) << 3;
+    const int w_r = tid >> 1;
+    const int w_hf = tid & 1;
+
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        if (tid < tc) {
+            s_toks[tid] = group_tok_ids[grp.tok_offset + t0 + tid];
+            s_wts[tid]  = group_weights[grp.tok_offset + t0 + tid];
+        }
+        __syncthreads();
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
+        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+        for (int blk = 0; blk < n_blks; ++blk) {
+            if (a_r < tc) {
+                const uint4 raw_a = *reinterpret_cast<const uint4*>(
+                    inter_in + (int64_t)(grp.tok_offset + t0 + a_r) * inter_dim + blk * 32 + a_c);
+#if __CUDA_ARCH__ >= 800
+                *reinterpret_cast<uint4*>(&s_A[a_r][a_c]) = raw_a;
+#else
+                const uint32_t p[4] = { raw_a.x, raw_a.y, raw_a.z, raw_a.w };
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float f0 = __uint_as_float((p[u] & 0xFFFFu) << 16);
+                    const float f1 = __uint_as_float(p[u] & 0xFFFF0000u);
+                    s_A[a_r][a_c + 2 * u + 0] = __float2half_rn(f0);
+                    s_A[a_r][a_c + 2 * u + 1] = __float2half_rn(f1);
+                }
+#endif
+            } else {
+                *reinterpret_cast<uint4*>(&s_A[a_r][a_c]) = make_uint4(0, 0, 0, 0);
+            }
+
+            const int gr = row0 + w_r;
+            if (gr < latent_dim) {
+                const uint8_t* p = w2_base + (size_t)gr * rb + (size_t)blk * 34u;
+                const float d = ld_f16_f32(p);
+                const uint8_t* qptr = p + 2 + w_hf * 16;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint32_t q4 = ld_u32_a2(qptr + u * 4);
+                    const float f0 = d * (float)(int8_t)(q4 & 0xFFu);
+                    const float f1 = d * (float)(int8_t)((q4 >> 8) & 0xFFu);
+                    const float f2 = d * (float)(int8_t)((q4 >> 16) & 0xFFu);
+                    const float f3 = d * (float)(int8_t)((q4 >> 24) & 0xFFu);
+#if __CUDA_ARCH__ >= 800
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_bf16(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_bf16(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
+#else
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = __float2half_rn(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = __float2half_rn(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = __float2half_rn(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = __float2half_rn(f3);
+#endif
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 0]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 8]) = make_uint4(0, 0, 0, 0);
+            }
+            __syncthreads();
+
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, TcElem, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, TcElem, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0],  32);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
+            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0],  32);
+            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
+            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
+            __syncthreads();
+        }
+
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        const int total_out = tc * 32;
+        for (int idx = tid; idx < total_out; idx += 64) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (row0 + c < latent_dim) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[r] * latent_dim + row0 + c], s_wts[r] * s_C[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)n_groups; (void)latent_accum; (void)latent_dim; (void)inter_dim;
+#endif
+}
+
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
@@ -1389,9 +1652,30 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     } else if (M <= 4) {
         const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
-    } else {
+    } else if (M <= 6) {
         const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+    } else {
+        const int blocks = (N + 3) / 4;
+        k_kquant_gemv<QT, 8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+    }
+}
+
+template <typename OutT>
+void dispatch_kquant_gemv_qtype(NcQuantType qt, const uint8_t* W, const uint8_t* img, OutT* C,
+                                int M, int N, int K, cudaStream_t stream) {
+    switch (qt) {
+        case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q2_K: launch_kquant_gemv_t<NcQuantType::Q2_K, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q4_0: launch_kquant_gemv_t<NcQuantType::Q4_0, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q4_1: launch_kquant_gemv_t<NcQuantType::Q4_1, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_0: launch_kquant_gemv_t<NcQuantType::Q5_0, OutT>(W, img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_1: launch_kquant_gemv_t<NcQuantType::Q5_1, OutT>(W, img, C, M, N, K, stream); break;
+        default: break;
     }
 }
 
@@ -1507,25 +1791,13 @@ void nc_kquant_linear(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    if (M <= 8) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
             img = act_scratch;
         }
-        switch (W.qtype) {
-            case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            default: break;
-        }
+        dispatch_kquant_gemv_qtype<__nv_bfloat16>(W.qtype, W.raw, img, C, M, N, K, stream);
         return;
     }
 
@@ -1538,6 +1810,14 @@ void nc_kquant_linear(cublasHandle_t handle,
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
                    : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N)));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if (act_scratch != nullptr) {
+            for (int m = 0; m < M; m += 8) {
+                const int mc = (M - m < 8) ? (M - m) : 8;
+                nc_quant_bf16_to_act_img(A + (int64_t)m * K, act_scratch, mc, K, stream);
+                dispatch_kquant_gemv_qtype<__nv_bfloat16>(W.qtype, W.raw, act_scratch, C + (int64_t)m * N, mc, N, K, stream);
+            }
+            return;
+        }
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
         return;
@@ -1632,25 +1912,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    if (M <= 8) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
             img = act_scratch;
         }
-        switch (W.qtype) {
-            case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream); break;
-            default: break;
-        }
+        dispatch_kquant_gemv_qtype<float>(W.qtype, W.raw, img, C, M, N, K, stream);
         return;
     }
 
@@ -1663,6 +1931,14 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
                    : ((size_t)N * (size_t)K + (size_t)M * (size_t)K));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if (act_scratch != nullptr) {
+            for (int m = 0; m < M; m += 8) {
+                const int mc = (M - m < 8) ? (M - m) : 8;
+                nc_quant_bf16_to_act_img(A + (int64_t)m * K, act_scratch, mc, K, stream);
+                dispatch_kquant_gemv_qtype<float>(W.qtype, W.raw, act_scratch, C + (int64_t)m * N, mc, N, K, stream);
+            }
+            return;
+        }
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
         return;
@@ -1782,8 +2058,23 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool use_tc) {
     if (n_groups <= 0 || total_tasks <= 0) return;
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+    if (use_tc && w1_qt == NcQuantType::Q8_0 && w2_qt == NcQuantType::Q8_0 &&
+        latent_in != nullptr && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        dim3 g1((inter_dim + 31) / 32, n_groups);
+        k_q8_0_moe_w1_tc_grouped<<<g1, 64, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, n_groups,
+            inter_scratch, latent_dim, inter_dim, clamp_scale);
+        dim3 g2((latent_dim + 31) / 32, n_groups);
+        k_q8_0_moe_w2_tc_grouped<<<g2, 64, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups,
+            latent_accum, latent_dim, inter_dim);
+        return;
+    }
+#endif
 
     if (latent_in != nullptr) {
         nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);

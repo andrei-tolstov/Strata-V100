@@ -2432,7 +2432,8 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
     const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
     const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
-    int H, float decay_lower_bound, float eps) {
+    int H, float decay_lower_bound, float eps,
+    bool neg_exp_a_prebaked, bool hh_outer) {
     constexpr int DV = 64, NHH = 3, NW = 8, RPW = DV / NW;  // 8 rows per warp
     __shared__ __align__(16) __nv_bfloat16 s_q[128];
     __shared__ __align__(16) __nv_bfloat16 s_k[NHH * 128];
@@ -2448,13 +2449,22 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
         const int ch = tid + 256 * i;
         cw[i][0] = cw[i][1] = cw[i][2] = cw[i][3] = 0.f;
         if (ch < NCH) {
-            const __nv_bfloat16* w = (ch < NQ) ? q_w + (int64_t)(h * NQ + ch) * 4
-                                   : (ch < NQ + NK) ? k_w + (int64_t)(h * NK + (ch - NQ)) * 4
-                                                    : v_w + (int64_t)(h * NV + (ch - NQ - NK)) * 4;
+            const __nv_bfloat16* w = nullptr;
+            if (ch < NQ) {
+                w = q_w + (int64_t)(h * NQ + ch) * 4;
+            } else if (ch < NQ + NK) {
+                const int kl = ch - NQ;
+                const int kh = hh_outer ? ((kl >> 7) * H + h) : (h * NHH + (kl >> 7));
+                w = k_w + (int64_t)(kh * 128 + (kl & 127)) * 4;
+            } else {
+                const int vl = ch - NQ - NK;
+                const int vh = hh_outer ? ((vl >> 6) * H + h) : (h * NHH + (vl >> 6));
+                w = v_w + (int64_t)(vh * DV + (vl & 63)) * 4;
+            }
             cw[i][0] = nc_bf16_to_f32_dev(w[0]); cw[i][1] = nc_bf16_to_f32_dev(w[1]); cw[i][2] = nc_bf16_to_f32_dev(w[2]); cw[i][3] = nc_bf16_to_f32_dev(w[3]);
         }
     }
-    const float neg_exp_a = -expf(A_log[h]);
+    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
     const float bias_h = dt_bias[h];
     const float q_scale = rsqrtf(128.0f);
     const int dv0 = wid * RPW;
@@ -2469,7 +2479,10 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
     const float dec_raw = nc_bf16_to_f32_dev(decay_raw[h]);
     float beta_raw_f[NHH];
     #pragma unroll
-    for (int hh = 0; hh < NHH; ++hh) beta_raw_f[hh] = nc_bf16_to_f32_dev(beta_raw[h * NHH + hh]);
+    for (int hh = 0; hh < NHH; ++hh) {
+        const int b_idx = hh_outer ? (hh * H + h) : (h * NHH + hh);
+        beta_raw_f[hh] = nc_bf16_to_f32_dev(beta_raw[b_idx]);
+    }
     const float gate_t = tid < DV ? nc_bf16_to_f32_dev(gate[(int64_t)h * DV + tid]) : 0.f;
     // ---- conv1d + SiLU, T = 1 ----
     #pragma unroll
@@ -2479,9 +2492,17 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
             const __nv_bfloat16 *in;
             __nv_bfloat16 *cst, *dst;
             int c;
-            if (ch < NQ) { c = h * NQ + ch; in = q_in; cst = q_st; dst = s_q + ch; }
-            else if (ch < NQ + NK) { c = h * NK + (ch - NQ); in = k_in; cst = k_st; dst = s_k + (ch - NQ); }
-            else { c = h * NV + (ch - NQ - NK); in = v_in; cst = v_st; dst = s_v + (ch - NQ - NK); }
+            if (ch < NQ) {
+                c = h * NQ + ch; in = q_in; cst = q_st; dst = s_q + ch;
+            } else if (ch < NQ + NK) {
+                const int kl = ch - NQ;
+                const int kh = hh_outer ? ((kl >> 7) * H + h) : (h * NHH + (kl >> 7));
+                c = kh * 128 + (kl & 127); in = k_in; cst = k_st; dst = s_k + kl;
+            } else {
+                const int vl = ch - NQ - NK;
+                const int vh = hh_outer ? ((vl >> 6) * H + h) : (h * NHH + (vl >> 6));
+                c = vh * DV + (vl & 63); in = v_in; cst = v_st; dst = s_v + vl;
+            }
             __nv_bfloat16* st = cst + (int64_t)c * 3;
             const float s0c = nc_bf16_to_f32_dev(st[0]), s1c = nc_bf16_to_f32_dev(st[1]), s2c = nc_bf16_to_f32_dev(st[2]);
             const float x = nc_bf16_to_f32_dev(in[c]);
@@ -2559,12 +2580,14 @@ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_
                      const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
                      const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
                      float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
-                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream) {
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream,
+                     bool neg_exp_a_prebaked, bool hh_outer) {
     ncpdl::launch(k_gdp_t1_fused, dim3(n_heads), dim3(256), 0, stream, q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
-                  A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps);
+                  A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps,
+                  neg_exp_a_prebaked, hh_outer);
 }
 #else
-void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
+void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t, bool, bool) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
 #endif
 
 // ============================================================================

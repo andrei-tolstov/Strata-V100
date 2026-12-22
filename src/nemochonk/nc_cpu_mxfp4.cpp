@@ -549,6 +549,12 @@ void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept
         return;
     }
 #endif
+#if defined(NC_HAVE_AVX1_TU)
+    if (nc_cpu_has_avx1()) {
+        nc_quant_f32_to_q8_1_avx1_impl(x, out, K);
+        return;
+    }
+#endif
     quant_f32_to_q8_1_scalar(x, out, K);
 }
 
@@ -556,6 +562,12 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2() && n >= 8) {
         nc_f32_to_bf16_avx2_impl(src, dst, n);
+        return;
+    }
+#endif
+#if defined(NC_HAVE_AVX1_TU)
+    if (nc_cpu_has_avx1() && n >= 8) {
+        nc_f32_to_bf16_avx1_impl(src, dst, n);
         return;
     }
 #endif
@@ -581,6 +593,18 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
             case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            default: break;
+        }
+    }
+#endif
+#if defined(NC_HAVE_AVX1_TU)
+    if (nc_cpu_has_avx1()) {
+        switch (qt) {
+            case NcQuantType::Q4_K: nc_q4k_row_multi_tok_avx1_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q6_K: nc_q6k_row_multi_tok_avx1_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx1_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx1_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx1_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
     }
