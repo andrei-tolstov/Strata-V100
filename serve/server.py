@@ -5427,8 +5427,12 @@ class Service:
             {"role": "user", "content": "\u0000warm"}
         marked, marked_tools, changed = mark_think_literals(messages + [dummy], ctx["tools"], self.literals)
         prompt = self.render_history(marked, marked_tools, ctx["kwargs"])
-        marker = ("<|message_tool|>" if reply.get("tool_calls") else "<|message_user|>") \
-            if getattr(self.template, "inkling", False) else "<|im_start|>"
+        if getattr(self.template, "inkling", False):
+            marker = "<|message_tool|>" if reply.get("tool_calls") else "<|message_user|>"
+        elif getattr(self.template, "nemochonk", False):
+            marker = "[TOOL_RESULTS]" if reply.get("tool_calls") else "[INST]"
+        else:
+            marker = "<|im_start|>"
         prompt = prompt[:prompt.rindex(marker)]             # drop the last dummy turn
         ids = self._encode_rendered(prompt, changed)
         if ctx.get("image_counts") is not None:              # the history's images, as the request expanded them
