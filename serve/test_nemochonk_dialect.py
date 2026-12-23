@@ -301,6 +301,21 @@ class TemplateTest(unittest.TestCase):
             self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"path": "a.py", "content": raw_text})
             self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
 
+    def test_reasoning_state_and_clean_point_with_partial_tag(self):
+        p = NemochonkOutputParser(thinking=True)
+        p.feed("[THINK]plan")
+        self.assertEqual(p.state, "reasoning")
+        self.assertTrue(p.reasoning_now)
+        self.assertTrue(p.clean)
+        p.feed("[/TH")
+        self.assertEqual(p.state, "reasoning")
+        self.assertTrue(p.reasoning_now)
+        self.assertFalse(p.clean)
+        p.feed("INK]done")
+        self.assertEqual(p.state, "content")
+        self.assertFalse(p.reasoning_now)
+        self.assertTrue(p.clean)
+
 
 if __name__ == "__main__":
     unittest.main()

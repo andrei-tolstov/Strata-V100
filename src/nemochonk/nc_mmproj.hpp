@@ -9,11 +9,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(NC_MMPROJ_STB_IMPL) && !defined(STB_IMAGE_IMPLEMENTATION)
@@ -157,11 +160,18 @@ public:
     ~NcMmprojEncoder() { unload(); }
 
     bool is_loaded() const { return loaded_; }
+    bool is_cpu_mode() const { return use_cpu_; }
     const NcMmprojConfig& config() const { return cfg_; }
 
-    bool load(const std::string& path, int cuda_dev, std::string& err) {
+    bool load(const std::string& path, int cuda_dev, std::string& err,
+              bool use_cpu = false, int cpu_threads = 0) {
         unload();
         cuda_dev_ = cuda_dev;
+        const char* env_cpu = std::getenv("STRATA_MMPROJ_CPU");
+        if (!env_cpu) env_cpu = std::getenv("NC_MMPROJ_CPU");
+        use_cpu_ = use_cpu || (env_cpu && *env_cpu && std::atoi(env_cpu) != 0);
+        cpu_threads_ = (cpu_threads > 0) ? cpu_threads
+                       : std::max(1, (int)std::thread::hardware_concurrency());
         if (!gguf_.open(path, err)) return false;
         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
 
@@ -303,45 +313,60 @@ public:
         const int n_heads = cfg_.head_count;
         const int hd = H / n_heads;
 
-        // Patch embedding conv2d: [N, H]
+        const int n_thr = std::max(1, cpu_threads_);
+        auto parallel_for = [&](int count, auto&& fn) {
+            if (count <= 0) return;
+            const int nt = std::min(count, n_thr);
+            if (nt <= 1) {
+                for (int i = 0; i < count; ++i) fn(i);
+                return;
+            }
+            std::atomic<int> next_idx{0};
+            std::vector<std::thread> threads;
+            threads.reserve((size_t)nt - 1u);
+            auto worker = [&]() {
+                for (;;) {
+                    const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= count) break;
+                    fn(i);
+                }
+            };
+            for (int t = 1; t < nt; ++t) threads.emplace_back(worker);
+            worker();
+            for (auto& th : threads) th.join();
+        };
+
+        // Patch embedding conv2d: [N, H] (multi-threaded CPU)
         std::vector<float> x((size_t)N * H, 0.0f);
         const int patch_elems = 3 * ps * ps;
-        for (int py = 0; py < nh; ++py) {
-            for (int px = 0; px < nw; ++px) {
-                float* dst = x.data() + (size_t)(py * nw + px) * H;
-                for (int oc = 0; oc < H; ++oc) {
-                    const float* w_oc = patch_embd_.data() + (size_t)oc * patch_elems;
-                    double acc = 0.0;
-                    for (int c = 0; c < 3; ++c) {
-                        for (int ky = 0; ky < ps; ++ky) {
-                            const float* im_row = img.data() + ((size_t)c * dst_h + py * ps + ky) * dst_w + px * ps;
-                            const float* wk_row = w_oc + ((size_t)c * ps + ky) * ps;
-                            for (int kx = 0; kx < ps; ++kx) acc += (double)im_row[kx] * wk_row[kx];
-                        }
+        parallel_for(N, [&](int pidx) {
+            const int py = pidx / nw;
+            const int px = pidx % nw;
+            float* dst = x.data() + (size_t)pidx * H;
+            for (int oc = 0; oc < H; ++oc) {
+                const float* w_oc = patch_embd_.data() + (size_t)oc * patch_elems;
+                double acc = 0.0;
+                for (int c = 0; c < 3; ++c) {
+                    for (int ky = 0; ky < ps; ++ky) {
+                        const float* im_row = img.data() + ((size_t)c * dst_h + py * ps + ky) * dst_w + px * ps;
+                        const float* wk_row = w_oc + ((size_t)c * ps + ky) * ps;
+                        for (int kx = 0; kx < ps; ++kx) acc += (double)im_row[kx] * wk_row[kx];
                     }
-                    dst[oc] = (float)acc;
                 }
+                dst[oc] = (float)acc;
             }
-        }
+        });
         rmsnorm_inplace(x.data(), pre_ln_.data(), N, H, cfg_.norm_eps);
 
         // Precompute 2D RoPE cos/sin [N, hd]
         std::vector<float> rope_cos((size_t)N * hd), rope_sin((size_t)N * hd);
         build_2d_rope(nh, nw, hd, cfg_.rope_freq_base, rope_cos.data(), rope_sin.data());
 
-        // Set CUDA device and cuBLAS handle for fast linear projections (BF16-TC on sm_80+, FP32 on sm_75; 0 permanent VRAM)
-        cudaSetDevice(cuda_dev_);
-        int cc_major = 8;
-        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_);
-        const bool use_bf16_tc = (cc_major >= 8);
+        // Select execution backend: explicit CPU mode (--mmproj-cpu / --vision-mode cpu / STRATA_MMPROJ_CPU=1)
+        // uses 0 bytes of VRAM; GPU mode automatically falls back to CPU if temporary VRAM allocation fails.
+        bool run_cpu = use_cpu_;
+        bool use_bf16_tc = false;
         cublasHandle_t cublas = nullptr;
-        if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
-            err = "mmproj cublasCreate failed";
-            return false;
-        }
-        const size_t max_w_elems = (size_t)std::max(H, F) * std::max(H, std::max(F, cfg_.projection_dim));
-        const size_t max_act_elems = (size_t)N * std::max(H, F);
-        const size_t elem_sz = use_bf16_tc ? 2u : 4u;
         void* d_w = nullptr;
         void* d_a = nullptr;
         void* d_b = nullptr;
@@ -350,29 +375,81 @@ public:
         float* d_vh = nullptr;
         float* d_oh = nullptr;
         float* d_scores = nullptr;
-        if (cudaMalloc(&d_w, max_w_elems * elem_sz) != cudaSuccess ||
-            cudaMalloc(&d_a, max_act_elems * elem_sz) != cudaSuccess ||
-            cudaMalloc(&d_b, max_act_elems * elem_sz) != cudaSuccess ||
-            cudaMalloc(&d_qh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_kh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_vh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_oh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_scores, (size_t)N * N * sizeof(float)) != cudaSuccess) {
-            if (d_w) cudaFree(d_w);
-            if (d_a) cudaFree(d_a);
-            if (d_b) cudaFree(d_b);
-            if (d_qh) cudaFree(d_qh);
-            if (d_kh) cudaFree(d_kh);
-            if (d_vh) cudaFree(d_vh);
-            if (d_oh) cudaFree(d_oh);
-            if (d_scores) cudaFree(d_scores);
-            cublasDestroy(cublas);
-            err = "mmproj temporary CUDA alloc failed";
-            return false;
+        auto free_gpu = [&]() {
+            if (d_w) { cudaFree(d_w); d_w = nullptr; }
+            if (d_a) { cudaFree(d_a); d_a = nullptr; }
+            if (d_b) { cudaFree(d_b); d_b = nullptr; }
+            if (d_qh) { cudaFree(d_qh); d_qh = nullptr; }
+            if (d_kh) { cudaFree(d_kh); d_kh = nullptr; }
+            if (d_vh) { cudaFree(d_vh); d_vh = nullptr; }
+            if (d_oh) { cudaFree(d_oh); d_oh = nullptr; }
+            if (d_scores) { cudaFree(d_scores); d_scores = nullptr; }
+            if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        };
+        if (!run_cpu) {
+            cudaSetDevice(cuda_dev_);
+            int cc_major = 8;
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_);
+            use_bf16_tc = (cc_major >= 8);
+            const size_t max_w_elems = (size_t)std::max(H, F) * std::max(H, std::max(F, cfg_.projection_dim));
+            const size_t max_act_elems = (size_t)N * std::max(H, F);
+            const size_t elem_sz = use_bf16_tc ? 2u : 4u;
+            if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
+                cudaMalloc(&d_w, max_w_elems * elem_sz) != cudaSuccess ||
+                cudaMalloc(&d_a, max_act_elems * elem_sz) != cudaSuccess ||
+                cudaMalloc(&d_b, max_act_elems * elem_sz) != cudaSuccess ||
+                cudaMalloc(&d_qh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_kh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_vh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_oh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_scores, (size_t)N * N * sizeof(float)) != cudaSuccess) {
+                free_gpu();
+                std::fprintf(stderr, "[mmproj] GPU temporary alloc failed, falling back to CPU vision encoder (%d threads)\n", n_thr);
+                run_cpu = true;
+            }
         }
 
-        auto gpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
+        auto cpu_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
                               std::vector<float>& out) -> bool {
+            std::vector<float> wf;
+            if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+            if ((int)wf.size() != out_d * in_d) {
+                err = "mmproj linear dim mismatch for " + tname;
+                return false;
+            }
+            out.resize((size_t)rows * out_d);
+            parallel_for(rows, [&](int r) {
+                const float* xr = in.data() + (size_t)r * in_d;
+                float* yr = out.data() + (size_t)r * out_d;
+                int o = 0;
+                for (; o + 4 <= out_d; o += 4) {
+                    const float* w0 = wf.data() + (size_t)(o + 0) * in_d;
+                    const float* w1 = wf.data() + (size_t)(o + 1) * in_d;
+                    const float* w2 = wf.data() + (size_t)(o + 2) * in_d;
+                    const float* w3 = wf.data() + (size_t)(o + 3) * in_d;
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    for (int k_i = 0; k_i < in_d; ++k_i) {
+                        const float xv = xr[k_i];
+                        a0 += xv * w0[k_i];
+                        a1 += xv * w1[k_i];
+                        a2 += xv * w2[k_i];
+                        a3 += xv * w3[k_i];
+                    }
+                    yr[o + 0] = a0; yr[o + 1] = a1; yr[o + 2] = a2; yr[o + 3] = a3;
+                }
+                for (; o < out_d; ++o) {
+                    const float* w0 = wf.data() + (size_t)o * in_d;
+                    float a0 = 0.0f;
+                    for (int k_i = 0; k_i < in_d; ++k_i) a0 += xr[k_i] * w0[k_i];
+                    yr[o] = a0;
+                }
+            });
+            return true;
+        };
+
+        auto run_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
+                              std::vector<float>& out) -> bool {
+            if (run_cpu) return cpu_linear(tname, in, rows, in_d, out_d, out);
             std::vector<float> wf;
             if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
             if ((int)wf.size() != out_d * in_d) {
@@ -422,80 +499,112 @@ public:
             std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
             rmsnorm_inplace(hnorm.data(), ln1_[(size_t)bi].data(), N, H, cfg_.norm_eps);
 
-            ok = gpu_linear(bp + ".attn_q.weight", hnorm, N, H, H, q) &&
-                 gpu_linear(bp + ".attn_k.weight", hnorm, N, H, H, k) &&
-                 gpu_linear(bp + ".attn_v.weight", hnorm, N, H, H, v);
+            ok = run_linear(bp + ".attn_q.weight", hnorm, N, H, H, q) &&
+                 run_linear(bp + ".attn_k.weight", hnorm, N, H, H, k) &&
+                 run_linear(bp + ".attn_v.weight", hnorm, N, H, H, v);
             if (!ok) break;
 
             apply_2d_rope(q.data(), N, n_heads, hd, rope_cos.data(), rope_sin.data());
             apply_2d_rope(k.data(), N, n_heads, hd, rope_cos.data(), rope_sin.data());
 
-            // Bidirectional multi-head attention on GPU (per-head cublasGemmEx + CUDA softmax)
+            // Bidirectional multi-head attention (multi-threaded CPU or GPU cuBLAS + softmax)
             const float inv_sqrt_d = 1.0f / std::sqrt((float)hd);
-            std::vector<float> qh((size_t)N * H), kh((size_t)N * H), vh((size_t)N * H), oh((size_t)N * H);
-            for (int h = 0; h < n_heads; ++h) {
-                for (int i = 0; i < N; ++i) {
-                    std::memcpy(&qh[((size_t)h * N + i) * hd], &q[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
-                    std::memcpy(&kh[((size_t)h * N + i) * hd], &k[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
-                    std::memcpy(&vh[((size_t)h * N + i) * hd], &v[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
+            if (run_cpu) {
+                parallel_for(n_heads, [&](int h) {
+                    std::vector<float> scores((size_t)N);
+                    for (int i = 0; i < N; ++i) {
+                        const float* qi = &q[((size_t)i * n_heads + h) * hd];
+                        float mx = -1e30f;
+                        for (int j = 0; j < N; ++j) {
+                            const float* kj = &k[((size_t)j * n_heads + h) * hd];
+                            float dot = 0.0f;
+                            for (int d = 0; d < hd; ++d) dot += qi[d] * kj[d];
+                            const float sc = dot * inv_sqrt_d;
+                            scores[(size_t)j] = sc;
+                            if (sc > mx) mx = sc;
+                        }
+                        float se = 0.0f;
+                        for (int j = 0; j < N; ++j) {
+                            const float e = std::exp(scores[(size_t)j] - mx);
+                            scores[(size_t)j] = e;
+                            se += e;
+                        }
+                        const float isum = 1.0f / std::max(se, 1e-12f);
+                        float* oi = &attn_out[((size_t)i * n_heads + h) * hd];
+                        std::memset(oi, 0, (size_t)hd * sizeof(float));
+                        for (int j = 0; j < N; ++j) {
+                            const float wj = scores[(size_t)j] * isum;
+                            const float* vj = &v[((size_t)j * n_heads + h) * hd];
+                            for (int d = 0; d < hd; ++d) oi[d] += wj * vj[d];
+                        }
+                    }
+                });
+            } else {
+                std::vector<float> qh((size_t)N * H), kh((size_t)N * H), vh((size_t)N * H), oh((size_t)N * H);
+                for (int h = 0; h < n_heads; ++h) {
+                    for (int i = 0; i < N; ++i) {
+                        std::memcpy(&qh[((size_t)h * N + i) * hd], &q[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
+                        std::memcpy(&kh[((size_t)h * N + i) * hd], &k[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
+                        std::memcpy(&vh[((size_t)h * N + i) * hd], &v[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
+                    }
                 }
-            }
-            cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice);
-            float alpha = 1.0f, beta = 0.0f;
-            for (int h = 0; h < n_heads; ++h) {
-                const size_t hoff = (size_t)h * N * hd;
-                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                             N, N, hd, &alpha,
-                             d_kh + hoff, CUDA_R_32F, hd,
-                             d_qh + hoff, CUDA_R_32F, hd, &beta,
-                             d_scores, CUDA_R_32F, N,
-                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice);
+                float alpha = 1.0f, beta = 0.0f;
+                for (int h = 0; h < n_heads; ++h) {
+                    const size_t hoff = (size_t)h * N * hd;
+                    cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 N, N, hd, &alpha,
+                                 d_kh + hoff, CUDA_R_32F, hd,
+                                 d_qh + hoff, CUDA_R_32F, hd, &beta,
+                                 d_scores, CUDA_R_32F, N,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 #ifdef __CUDACC__
-                k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
+                    k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
 #else
-                std::vector<float> h_sc((size_t)N * N);
-                cudaMemcpy(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
-                for (int r = 0; r < N; ++r) {
-                    float* rowp = h_sc.data() + (size_t)r * N;
-                    float mx = -1e30f;
-                    for (int j = 0; j < N; ++j) { rowp[j] *= inv_sqrt_d; if (rowp[j] > mx) mx = rowp[j]; }
-                    float se = 0.0f;
-                    for (int j = 0; j < N; ++j) { rowp[j] = std::exp(rowp[j] - mx); se += rowp[j]; }
-                    const float isum = 1.0f / std::max(se, 1e-12f);
-                    for (int j = 0; j < N; ++j) rowp[j] *= isum;
-                }
-                cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    std::vector<float> h_sc((size_t)N * N);
+                    cudaMemcpy(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < N; ++r) {
+                        float* rowp = h_sc.data() + (size_t)r * N;
+                        float mx = -1e30f;
+                        for (int j = 0; j < N; ++j) { rowp[j] *= inv_sqrt_d; if (rowp[j] > mx) mx = rowp[j]; }
+                        float se = 0.0f;
+                        for (int j = 0; j < N; ++j) { rowp[j] = std::exp(rowp[j] - mx); se += rowp[j]; }
+                        const float isum = 1.0f / std::max(se, 1e-12f);
+                        for (int j = 0; j < N; ++j) rowp[j] *= isum;
+                    }
+                    cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
 #endif
-                cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                             hd, N, N, &alpha,
-                             d_vh + hoff, CUDA_R_32F, hd,
-                             d_scores, CUDA_R_32F, N, &beta,
-                             d_oh + hoff, CUDA_R_32F, hd,
-                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            }
-            cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
-            for (int h = 0; h < n_heads; ++h) {
-                for (int i = 0; i < N; ++i) {
-                    std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));
+                    cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                 hd, N, N, &alpha,
+                                 d_vh + hoff, CUDA_R_32F, hd,
+                                 d_scores, CUDA_R_32F, N, &beta,
+                                 d_oh + hoff, CUDA_R_32F, hd,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                }
+                cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                for (int h = 0; h < n_heads; ++h) {
+                    for (int i = 0; i < N; ++i) {
+                        std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));
+                    }
                 }
             }
 
-            if (!gpu_linear(bp + ".attn_out.weight", attn_out, N, H, H, proj)) { ok = false; break; }
+            if (!run_linear(bp + ".attn_out.weight", attn_out, N, H, H, proj)) { ok = false; break; }
             for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
 
             std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
             rmsnorm_inplace(hnorm.data(), ln2_[(size_t)bi].data(), N, H, cfg_.norm_eps);
 
-            ok = gpu_linear(bp + ".ffn_gate.weight", hnorm, N, H, F, gate) &&
-                 gpu_linear(bp + ".ffn_up.weight", hnorm, N, H, F, up);
+            ok = run_linear(bp + ".ffn_gate.weight", hnorm, N, H, F, gate) &&
+                 run_linear(bp + ".ffn_up.weight", hnorm, N, H, F, up);
             if (!ok) break;
             for (size_t i = 0; i < ff_in.size(); ++i) {
                 float g = gate[i];
                 ff_in[i] = (g / (1.0f + std::exp(-g))) * up[i];
             }
-            if (!gpu_linear(bp + ".ffn_down.weight", ff_in, N, F, H, ff_out)) { ok = false; break; }
+            if (!run_linear(bp + ".ffn_down.weight", ff_in, N, F, H, ff_out)) { ok = false; break; }
             for (size_t i = 0; i < x.size(); ++i) x[i] += ff_out[i];
         }
 
@@ -507,34 +616,34 @@ public:
             const int M = mh * mw;
             const int merge_in_dim = sm * sm * H;
             std::vector<float> merged((size_t)M * H, 0.0f);
-            for (int my = 0; my < mh; ++my) {
-                for (int mx = 0; mx < mw; ++mx) {
-                    float* dst = merged.data() + (size_t)(my * mw + mx) * H;
-                    std::vector<float> cat((size_t)merge_in_dim);
-                    for (int c = 0; c < H; ++c) {
-                        for (int dy = 0; dy < sm; ++dy) {
-                            for (int dx = 0; dx < sm; ++dx) {
-                                const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
-                                cat[(size_t)(c * sm * sm + dy * sm + dx)] = src[c];
-                            }
+            parallel_for(M, [&](int midx) {
+                const int my = midx / mw;
+                const int mx = midx % mw;
+                float* dst = merged.data() + (size_t)midx * H;
+                std::vector<float> cat((size_t)merge_in_dim);
+                for (int c = 0; c < H; ++c) {
+                    for (int dy = 0; dy < sm; ++dy) {
+                        for (int dx = 0; dx < sm; ++dx) {
+                            const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
+                            cat[(size_t)(c * sm * sm + dy * sm + dx)] = src[c];
                         }
                     }
-                    for (int o = 0; o < H; ++o) {
-                        const float* wrow = mm_patch_merger_.data() + (size_t)o * merge_in_dim;
-                        double acc = 0.0;
-                        for (int k_i = 0; k_i < merge_in_dim; ++k_i) acc += (double)cat[(size_t)k_i] * wrow[k_i];
-                        dst[o] = (float)acc;
-                    }
                 }
-            }
+                for (int o = 0; o < H; ++o) {
+                    const float* wrow = mm_patch_merger_.data() + (size_t)o * merge_in_dim;
+                    double acc = 0.0;
+                    for (int k_i = 0; k_i < merge_in_dim; ++k_i) acc += (double)cat[(size_t)k_i] * wrow[k_i];
+                    dst[o] = (float)acc;
+                }
+            });
 
             std::vector<float> p1, p2;
-            ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
+            ok = run_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
             if (ok) {
                 for (float& v_i : p1) {
                     v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
                 }
-                ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
+                ok = run_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
             if (ok) {
                 const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
@@ -559,20 +668,13 @@ public:
                     if (!std::isfinite(v_i)) nans++;
                     else sum2 += (double)v_i * v_i;
                 }
-                std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
+                std::fprintf(stderr, "[mmproj/%s] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
+                             run_cpu ? "cpu" : "gpu",
                              dst_w, dst_h, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans);
             }
         }
 
-        cudaFree(d_w);
-        cudaFree(d_a);
-        cudaFree(d_b);
-        cudaFree(d_qh);
-        cudaFree(d_kh);
-        cudaFree(d_vh);
-        cudaFree(d_oh);
-        cudaFree(d_scores);
-        cublasDestroy(cublas);
+        free_gpu();
         return ok;
     }
 
@@ -660,6 +762,8 @@ private:
     }
 
     bool loaded_ = false;
+    bool use_cpu_ = false;
+    int cpu_threads_ = 0;
     int cuda_dev_ = 0;
     NcMmprojConfig cfg_;
     NcGgufDir gguf_;

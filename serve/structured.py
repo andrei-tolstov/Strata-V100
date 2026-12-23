@@ -177,9 +177,14 @@ def _extract_json(text: str) -> str:
             end = s.find("```", first + 1)
             if end != -1:
                 s = s[first + 1:end].strip()
-    start = s.find("{")
-    if start == -1:
+    obj_i = s.find("{")
+    arr_i = s.find("[")
+    if obj_i == -1 and arr_i == -1:
         return s
+    if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
+        start, open_ch, close_ch = arr_i, "[", "]"
+    else:
+        start, open_ch, close_ch = obj_i, "{", "}"
     depth = 0
     in_str = False
     esc = False
@@ -195,9 +200,9 @@ def _extract_json(text: str) -> str:
         else:
             if ch == "\"":
                 in_str = True
-            elif ch == "{":
+            elif ch == open_ch:
                 depth += 1
-            elif ch == "}":
+            elif ch == close_ch:
                 depth -= 1
                 if depth == 0:
                     return s[start:i + 1]

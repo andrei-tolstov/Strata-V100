@@ -393,6 +393,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    if "--mmproj" in out and _vision_device_cfg(cfg) == "cpu" and "--vision-mode" not in out and "--mmproj-cpu" not in out:
+        out = [*out, "--vision-mode", "cpu"]
     if announce:
         note = drafting_default_note(cfg, out)
         if note:

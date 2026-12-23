@@ -209,6 +209,18 @@ class Structured(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parents[1]))
         self.assertEqual(r.returncode, 0)
 
+    def test_native_json_object_extracts_arrays_and_code_fences(self):
+        from serve import structured
+        _, validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=False)
+        for raw, want in (
+            ("[1, 2]", "[1,2]"),
+            ('[{"a": 1}, {"b": 2}]', '[{"a":1},{"b":2}]'),
+            ('```json\n[{"a": 1}, {"b": {"c": [3, 4]}}]\n```', '[{"a":1},{"b":{"c":[3,4]}}]'),
+            ('Here is the JSON: {"nested": [{"x": 1}]} trailing', '{"nested":[{"x":1}]}'),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(structured.validated_json(raw, validator, "stop"), want)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -168,15 +168,16 @@ class Tokenizer:
             self.ranks[(parts[0], parts[1])] = i
         # Qwen4's `qwen4` pre-tokenizer is qwen35's split rule with ignore_merges on (llama.cpp maps both to
         # LLAMA_VOCAB_PRE_TYPE_QWEN35 and sets ignore_merges from the name), so it takes QWEN35_PATTERN.
-        self._ignore_merges = pre in INKLING_PRE_TYPES or pre == "qwen4"
-        if pre_tokenizer_kind(pre) is None:
+        kind = pre_tokenizer_kind(pre)
+        if kind is None:
             raise UnknownPreTokenizer(f"Unknown pre-tokenizer: {pre!r}")
+        self._ignore_merges = pre in INKLING_PRE_TYPES or pre == "qwen4"
         if pre == "hy_v4":
             self._re = _Hy4Splits()
-        elif pre_tokenizer_kind(pre) == "nemochonk":
+        elif kind == "nemochonk":
             self._re = regex.compile(NEMOCHONK_PATTERN)
         else:
-            self._re = regex.compile(O200K_PATTERN if pre in INKLING_PRE_TYPES else QWEN35_PATTERN)
+            self._re = regex.compile(O200K_PATTERN if kind == "o200k" else QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -229,9 +230,12 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        norm = md.get("tokenizer.ggml.normalizer")
+        if isinstance(norm, str):
+            norm = norm.strip().lower() or None
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   md.get("tokenizer.ggml.pre", "qwen35"), special, normalizer=norm)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -526,6 +530,7 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
+    kind = pre_tokenizer_kind(tk.pre)
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -535,12 +540,14 @@ def extract(gguf_path, out_dir) -> dict:
         "add_bos_token": False,
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": (NEMOCHONK_PATTERN if pre_tokenizer_kind(tk.pre) == "nemochonk"
-                        else O200K_PATTERN if tk.pre in INKLING_PRE_TYPES else QWEN35_PATTERN),
-        "pre_pattern_source": ("Mistral Tekken v15 (nemochonk)" if pre_tokenizer_kind(tk.pre) == "nemochonk"
-                               else "GPT-4o o200k" if tk.pre in INKLING_PRE_TYPES
+        "pre_pattern": (NEMOCHONK_PATTERN if kind == "nemochonk"
+                        else O200K_PATTERN if kind == "o200k" else QWEN35_PATTERN),
+        "pre_pattern_source": ("Mistral Tekken v15 (nemochonk)" if kind == "nemochonk"
+                               else "GPT-4o o200k" if kind == "o200k"
                                else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
+    if tk.nfc:
+        cfg["normalizer"] = "nfc"
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
                                               sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")

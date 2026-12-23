@@ -148,6 +148,8 @@ void print_usage() {
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
+        "  --mmproj-cpu           Run vision projector on CPU (0 VRAM; or --vision-mode cpu)\n"
+        "  --vision-mode M        Vision encoder device: gpu (default, auto CPU fallback) | cpu\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
@@ -830,6 +832,8 @@ int main(int argc, char** argv) {
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
+        else if (a == "--mmproj-cpu") opts.mmproj_cpu = true;
+        else if (a == "--vision-mode") { std::string vm = nx(); opts.mmproj_cpu = (vm == "cpu"); }
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());

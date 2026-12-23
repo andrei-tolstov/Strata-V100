@@ -390,6 +390,46 @@ class ByteCache(unittest.TestCase):
         with ThreadPoolExecutor(len(texts)) as pool:
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
+    def test_o200k_alias_uses_o200k_pattern(self):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        tk = ST.Tokenizer(tokens, [], pre="o200k")
+        self.assertEqual(ST.pre_tokenizer_kind("o200k"), "o200k")
+        self.assertEqual(tk._re.pattern, ST.O200K_PATTERN)
+
+    def test_gguf_nfc_normalizer_round_trip(self):
+        import struct
+        import tempfile
+        import nemochonk_tokenizer as NT
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        # Build a minimal valid GGUF v3 file with tokenizer.ggml.normalizer = "nfc"
+        def pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        def kv_str(k: str, v: str) -> bytes:
+            return pack_str(k) + struct.pack("<I", 8) + pack_str(v)
+        def kv_str_arr(k: str, vals: list[str]) -> bytes:
+            return pack_str(k) + struct.pack("<I", 9) + struct.pack("<IQ", 8, len(vals)) + b"".join(pack_str(x) for x in vals)
+        kvs = [
+            kv_str("tokenizer.ggml.model", "gpt2"),
+            kv_str("tokenizer.ggml.pre", "o200k"),
+            kv_str("tokenizer.ggml.normalizer", "nfc"),
+            kv_str_arr("tokenizer.ggml.tokens", tokens),
+            kv_str_arr("tokenizer.ggml.merges", []),
+        ]
+        blob = b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)) + b"".join(kvs)
+        with tempfile.TemporaryDirectory() as td:
+            gguf = Path(td) / "toy.gguf"
+            gguf.write_bytes(blob)
+            tk = ST.Tokenizer.from_gguf(gguf)
+            self.assertTrue(tk.nfc)
+            self.assertEqual(tk.encode("e\u0301"), tk.encode("\u00e9"))
+            cfg = ST.extract(gguf, td)
+            self.assertEqual(cfg.get("normalizer"), "nfc")
+            self.assertEqual(cfg.get("pre_pattern"), ST.O200K_PATTERN)
+            tk2 = NT.load_dir(Path(td) / "tokenizer")
+            self.assertTrue(tk2.nfc)
+            self.assertEqual(tk2.encode("e\u0301"), tk2.encode("\u00e9"))
+
 
 if __name__ == "__main__":
     unittest.main()
