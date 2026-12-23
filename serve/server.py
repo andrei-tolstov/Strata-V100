@@ -5053,6 +5053,7 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         image_counts = None
+        nemo_image_paths = None
         images = images_of(messages)
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -5078,6 +5079,7 @@ class Service:
                         staged.append(src)
                 if nemochonk_images.expands_in_serve(getattr(self.engine, "info", {}) or {}):
                     ids = nemochonk_images.expand(ids, staged)
+                    nemo_image_paths = list(staged)
                 if isinstance(req, dict):
                     req["image_paths"] = staged
                 images = []
@@ -5152,7 +5154,7 @@ class Service:
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
         self.req_ctx.pending = {"messages": messages, "tools": tools, "kwargs": dict(kwargs),
-                                "image_counts": image_counts}
+                                "image_counts": image_counts, "nemo_image_paths": nemo_image_paths}
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         thinking = kwargs.get("enable_thinking", True) is not False
@@ -5437,6 +5439,8 @@ class Service:
         ids = self._encode_rendered(prompt, changed)
         if ctx.get("image_counts") is not None:              # the history's images, as the request expanded them
             ids = self._expand_images(ids, ctx["image_counts"])
+        elif ctx.get("nemo_image_paths"):
+            ids = nemochonk_images.expand(ids, ctx["nemo_image_paths"])
         return ids
 
     @staticmethod
@@ -8877,7 +8881,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
         pre = meta.get("pre", "qwen35")
         aliases = ({int(i): text for i, text in meta.get("aliases", {}).items()} if pre == "hy_v4" else None)
-        tok = ST.Tokenizer(tokens, merges, types, pre=pre, special_ids=meta.get("special_ids"), aliases=aliases)
+        tok = ST.Tokenizer(tokens, merges, types, pre=pre, special_ids=meta.get("special_ids"),
+                           aliases=aliases, normalizer=meta.get("normalizer"))
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")

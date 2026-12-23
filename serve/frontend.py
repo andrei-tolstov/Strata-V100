@@ -1713,6 +1713,8 @@ class NemochonkOutputParser(OutputParser):
     def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
         out: list[Event] = []
         saw = False
+        if self.state == "reasoning":
+            self.state = "content"
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
@@ -1721,6 +1723,8 @@ class NemochonkOutputParser(OutputParser):
                 out.extend(super().feed(chunk))
         if not saw:
             out.extend(super().feed(""))
+        if self._dialect.in_think:
+            self.state = "reasoning"
         return out
 
     def feed(self, delta: str) -> list[Event]:
@@ -1728,7 +1732,12 @@ class NemochonkOutputParser(OutputParser):
 
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
-        return out + super().finish(reason)
+        if self.state == "reasoning":
+            self.state = "content"
+        out.extend(super().finish(reason))
+        if self._dialect.in_think:
+            self.state = "reasoning"
+        return out
 
 
 def parser_for_template(template) -> type[OutputParser]:

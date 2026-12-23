@@ -20,6 +20,7 @@ import json
 import pathlib
 import sys
 import threading
+import unicodedata
 
 import regex
 
@@ -306,6 +307,8 @@ class Tokenizer:
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
 
     def _encode_plain(self, text: str) -> list[int]:
+        if self.nfc:
+            text = unicodedata.normalize("NFC", text)
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
@@ -532,9 +535,11 @@ def extract(gguf_path, out_dir) -> dict:
         "add_bos_token": False,
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if tk.pre in INKLING_PRE_TYPES else QWEN35_PATTERN,
-        "pre_pattern_source": ("GPT-4o o200k" if tk.pre in INKLING_PRE_TYPES else
-                               ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
+        "pre_pattern": (NEMOCHONK_PATTERN if pre_tokenizer_kind(tk.pre) == "nemochonk"
+                        else O200K_PATTERN if tk.pre in INKLING_PRE_TYPES else QWEN35_PATTERN),
+        "pre_pattern_source": ("Mistral Tekken v15 (nemochonk)" if pre_tokenizer_kind(tk.pre) == "nemochonk"
+                               else "GPT-4o o200k" if tk.pre in INKLING_PRE_TYPES
+                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in

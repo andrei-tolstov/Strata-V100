@@ -28,6 +28,19 @@ class _ObjectError:
     message = "the answer is not a JSON object"
 
 
+class _ObjectOrArray:
+    """Validator for native json_object (format_schema allows object or array)."""
+
+    def iter_errors(self, value):
+        if not isinstance(value, (dict, list)):
+            yield _ObjectOrArrayError()
+
+
+class _ObjectOrArrayError:
+    absolute_path = ()
+    message = "the answer is not a JSON object or array"
+
+
 _jsonschema = None                     # (validators, SchemaError, Registry, NoSuchResource), False when not installed
 _jsonschema_lock = threading.Lock()
 
@@ -118,7 +131,7 @@ def prepare_format(response_format, messages, with_tools=False, inject_prompt=Tr
                 check_refs(value)
     check_refs(schema)
     if modules is None:
-        validator = _ObjectOnly()
+        validator = _ObjectOrArray() if (kind == "json_object" and not inject_prompt) else _ObjectOnly()
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 

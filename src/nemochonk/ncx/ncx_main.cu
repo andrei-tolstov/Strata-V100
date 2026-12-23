@@ -1244,7 +1244,15 @@ struct Engine {
     }
 
     void embed_rows(const int* ids, int T) {
-        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+        const size_t max_rows = (emb_row_bytes > 0) ? (emb_host.size() / emb_row_bytes) : 0u;
+        const int vocab_lim = (int)std::min<size_t>((size_t)VOCAB, max_rows);
+        for (int t = 0; t < T; ++t) {
+            if (ids[t] < 0 || ids[t] >= vocab_lim) {
+                std::fprintf(stderr, "embed_rows: token id %d out of range [0, %d)\n", ids[t], vocab_lim);
+                std::exit(4);
+            }
+            std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+        }
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
         if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output

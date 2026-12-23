@@ -99,7 +99,8 @@ def _refuse_hf_overwrite(out: Path) -> None:
     existing = out / "tokenizer.json"
     if existing.is_file():                          # never turn the pack's own Hugging Face tokenizer.json into the Strata config
         try:
-            if "model" in json.loads(existing.read_text(encoding="utf-8")):
+            data = json.loads(existing.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("model"), dict):
                 raise NotNemochonkTokenizer(f"{out} holds a Hugging Face tokenizer.json: write the directory serve reads somewhere else")
         except ValueError as e:
             if isinstance(e, NotNemochonkTokenizer):

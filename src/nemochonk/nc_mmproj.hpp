@@ -129,6 +129,22 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
         err = "invalid mmproj hidden_size/head_count";
         return false;
     }
+    if (cfg.patch_size <= 0 || cfg.spatial_merge_size <= 0 || cfg.image_size <= 0 ||
+        cfg.ffn_size <= 0 || cfg.block_count <= 0 || cfg.projection_dim <= 0) {
+        err = "invalid mmproj non-positive vision geometry parameter";
+        return false;
+    }
+    if ((int64_t)cfg.patch_size * (int64_t)cfg.spatial_merge_size <= 0 ||
+        (int64_t)cfg.patch_size * (int64_t)cfg.spatial_merge_size > cfg.image_size) {
+        err = "invalid mmproj patch_size * spatial_merge_size vs image_size";
+        return false;
+    }
+    for (int c = 0; c < 3; ++c) {
+        if (!(cfg.image_std[c] > 0.0f) || !std::isfinite(cfg.image_std[c]) || !std::isfinite(cfg.image_mean[c])) {
+            err = "invalid mmproj image_mean/image_std";
+            return false;
+        }
+    }
     if (!gguf.has("v.patch_embd.weight") || !gguf.has("mm.patch_merger.weight")) {
         err = "mmproj GGUF missing Pixtral vision/merger tensors";
         return false;
@@ -150,19 +166,38 @@ public:
         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
 
         // Preload small F32 vectors (norms, patch_embd, img_break); stream quantized block weights on demand
-        if (!gguf_.read_tensor_f32("v.patch_embd.weight", patch_embd_, err)) return false;
-        if (!gguf_.read_tensor_f32("v.pre_ln.weight", pre_ln_, err)) return false;
-        if (!gguf_.read_tensor_f32("mm.input_norm.weight", mm_input_norm_, err)) return false;
-        if (!gguf_.read_tensor_f32("mm.patch_merger.weight", mm_patch_merger_, err)) return false;
+        auto check_size = [&](const std::string& name, size_t got, size_t want) -> bool {
+            if (got != want) {
+                err = "mmproj tensor " + name + " has " + std::to_string(got) +
+                      " elements, expected " + std::to_string(want);
+                unload();
+                return false;
+            }
+            return true;
+        };
+        const size_t H = (size_t)cfg_.hidden_size;
+        const size_t ps = (size_t)cfg_.patch_size;
+        const size_t sm = (size_t)cfg_.spatial_merge_size;
+        if (!gguf_.read_tensor_f32("v.patch_embd.weight", patch_embd_, err)) { unload(); return false; }
+        if (!check_size("v.patch_embd.weight", patch_embd_.size(), H * 3u * ps * ps)) return false;
+        if (!gguf_.read_tensor_f32("v.pre_ln.weight", pre_ln_, err)) { unload(); return false; }
+        if (!check_size("v.pre_ln.weight", pre_ln_.size(), H)) return false;
+        if (!gguf_.read_tensor_f32("mm.input_norm.weight", mm_input_norm_, err)) { unload(); return false; }
+        if (!check_size("mm.input_norm.weight", mm_input_norm_.size(), H)) return false;
+        if (!gguf_.read_tensor_f32("mm.patch_merger.weight", mm_patch_merger_, err)) { unload(); return false; }
+        if (!check_size("mm.patch_merger.weight", mm_patch_merger_.size(), H * H * sm * sm)) return false;
         if (gguf_.has("v.token_embd.img_break")) {
-            if (!gguf_.read_tensor_f32("v.token_embd.img_break", img_break_, err)) return false;
+            if (!gguf_.read_tensor_f32("v.token_embd.img_break", img_break_, err)) { unload(); return false; }
+            if (!check_size("v.token_embd.img_break", img_break_.size(), (size_t)cfg_.projection_dim)) return false;
         }
         ln1_.resize((size_t)cfg_.block_count);
         ln2_.resize((size_t)cfg_.block_count);
         for (int i = 0; i < cfg_.block_count; ++i) {
             std::string p = "v.blk." + std::to_string(i);
-            if (!gguf_.read_tensor_f32(p + ".ln1.weight", ln1_[(size_t)i], err)) return false;
-            if (!gguf_.read_tensor_f32(p + ".ln2.weight", ln2_[(size_t)i], err)) return false;
+            if (!gguf_.read_tensor_f32(p + ".ln1.weight", ln1_[(size_t)i], err)) { unload(); return false; }
+            if (!check_size(p + ".ln1.weight", ln1_[(size_t)i].size(), H)) return false;
+            if (!gguf_.read_tensor_f32(p + ".ln2.weight", ln2_[(size_t)i], err)) { unload(); return false; }
+            if (!check_size(p + ".ln2.weight", ln2_[(size_t)i].size(), H)) return false;
         }
         loaded_ = true;
         return true;
