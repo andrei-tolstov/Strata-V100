@@ -4481,8 +4481,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
                             : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
                             : topo.nodes.front().node_id;
-            // The conversation cache (parked K/V + pinned staging) binds to the same node as the experts.
-            impl_->conv_numa_node = target_node;
+            // The conversation cache (parked K/V + pinned staging) binds to STRATA_CONV_NUMA_NODE when set,
+            // else --numa-node / NCX_NUMA_NODE / the GPU's node, like the experts.
+            int conv_explicit = cpu::parse_numa_node("STRATA_CONV_NUMA_NODE");
+            int conv_node = (conv_explicit >= 0 && topo.find(conv_explicit)) ? conv_explicit : target_node;
+            impl_->conv_numa_node = conv_node;
             const char* pol_str = !opts.numa_policy.empty() ? opts.numa_policy.c_str() : std::getenv("NCX_NUMA_POLICY");
             const cpu::NumaPolicy pol = cpu::parse_numa_policy(pol_str);  // falls back to STRATA_NUMA_POLICY
             const cpu::HostNumaPlan plan = cpu::plan_host_numa(
