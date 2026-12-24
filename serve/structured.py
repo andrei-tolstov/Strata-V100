@@ -167,24 +167,8 @@ def prepare_format(response_format, messages, with_tools=False, inject_prompt=Tr
     return messages, validator
 
 
-def _extract_json(text: str) -> str:
-    s = (text or "").strip()
-    if not s:
-        return ""
-    if s.startswith("```"):
-        first = s.find("\n")
-        if first != -1:
-            end = s.find("```", first + 1)
-            if end != -1:
-                s = s[first + 1:end].strip()
-    obj_i = s.find("{")
-    arr_i = s.find("[")
-    if obj_i == -1 and arr_i == -1:
-        return s
-    if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
-        start, open_ch, close_ch = arr_i, "[", "]"
-    else:
-        start, open_ch, close_ch = obj_i, "{", "}"
+def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
+    """Return s[start:i+1] for the balanced span opened at s[start], or s[start:] when it never closes."""
     depth = 0
     in_str = False
     esc = False
@@ -207,6 +191,50 @@ def _extract_json(text: str) -> str:
                 if depth == 0:
                     return s[start:i + 1]
     return s[start:]
+
+
+def _extract_json(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if s.startswith("```"):
+        first = s.find("\n")
+        if first != -1:
+            end = s.find("```", first + 1)
+            if end != -1:
+                s = s[first + 1:end].strip()
+    # Try every "{" and "[" candidate in order of appearance and take the first span that parses as JSON.
+    # Prose around the answer may itself contain brackets ("a [link](url) {"a":1}"), so the earliest
+    # bracket is not necessarily the root; validating each candidate keeps both roots and prose safe.
+    def _reject(value):
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    def _unique_pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    for start, ch in enumerate(s):
+        if ch not in "{[":
+            continue
+        open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
+        candidate = _scan_balanced(s, start, open_ch, close_ch)
+        try:
+            json.loads(candidate, object_pairs_hook=_unique_pairs, parse_constant=_reject)
+        except ValueError:
+            continue
+        return candidate
+    # Nothing parsed: fall back to the earliest bracket span (its error surfaces through json.loads).
+    obj_i = s.find("{")
+    arr_i = s.find("[")
+    if obj_i == -1 and arr_i == -1:
+        return s
+    if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
+        return _scan_balanced(s, arr_i, "[", "]")
+    return _scan_balanced(s, obj_i, "{", "}")
 
 
 def validated_json(text, validator, finish):

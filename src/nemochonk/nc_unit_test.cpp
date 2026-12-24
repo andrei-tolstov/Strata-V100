@@ -9,6 +9,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -1832,6 +1834,39 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+static bool test_parallel_for_exception_safety() {
+    // Review finding 1: a throw inside the work function must propagate to the caller after every worker
+    // is joined (no std::terminate from destroying a joinable thread during unwinding), and a normal run
+    // must visit every index exactly once.
+    bool ok = true;
+    {
+        std::atomic<int> sum{0};
+        nc_parallel_for(1000, 8, [&](int i) { sum += i; });
+        const int got = sum.load();
+        const int want = 999 * 1000 / 2;
+        if (got != want) { std::printf("[FAIL] parallel_for sum %d != %d\n", got, want); ok = false; }
+    }
+    {
+        // fn throws on a specific index: the exception must surface, not terminate.
+        bool caught = false;
+        try {
+            nc_parallel_for(500, 8, [&](int i) { if (i == 250) throw std::runtime_error("boom"); });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        if (!caught) { std::printf("[FAIL] parallel_for should propagate a worker throw\n"); ok = false; }
+    }
+    {
+        // count <= 1 and n_thr <= 1 take the serial path without spawning threads.
+        int seen = 0;
+        nc_parallel_for(0, 8, [&](int) { ++seen; });
+        nc_parallel_for(5, 1, [&](int) { ++seen; });
+        if (seen != 5) { std::printf("[FAIL] parallel_for serial path saw %d, want 5\n", seen); ok = false; }
+    }
+    std::printf("[%s] parallel_for exception safety\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -1840,6 +1875,19 @@ static bool test_mmproj_gguf() {
     if (enc.encode_rgb(nullptr, 0, 0, out, toks, err)) {
         std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
         return false;
+    }
+    // Review finding 3: an explicit CLI choice outranks STRATA_MMPROJ_CPU.  load() reads the env only when
+    // cpu_explicit is false; with a bad path it fails after the decision, so is_cpu_mode() is checked before
+    // the open, and the env is toggled around each case.  A missing GGUF still fails load() either way.
+    {
+        const char* saved = std::getenv("STRATA_MMPROJ_CPU");
+        setenv("STRATA_MMPROJ_CPU", "1", 1);
+        std::string e1;
+        enc.load("/nonexistent-mmproj.gguf", 0, e1, /*use_cpu=*/false, 1, /*cpu_explicit=*/true);
+        if (enc.is_cpu_mode()) { std::printf("[FAIL] explicit gpu must outrank STRATA_MMPROJ_CPU=1\n"); return false; }
+        enc.load("/nonexistent-mmproj.gguf", 0, e1, /*use_cpu=*/false, 1, /*cpu_explicit=*/false);
+        if (!enc.is_cpu_mode()) { std::printf("[FAIL] env must enable cpu when no explicit choice\n"); return false; }
+        if (saved) setenv("STRATA_MMPROJ_CPU", saved, 1); else unsetenv("STRATA_MMPROJ_CPU");
     }
     const char* mp = std::getenv("STRATA_TEST_MMPROJ");
     FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
@@ -3483,6 +3531,7 @@ int main(int argc, char** argv) {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_parallel_for_exception_safety();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();

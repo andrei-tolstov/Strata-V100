@@ -832,8 +832,17 @@ int main(int argc, char** argv) {
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
-        else if (a == "--mmproj-cpu") opts.mmproj_cpu = true;
-        else if (a == "--vision-mode") { std::string vm = nx(); opts.mmproj_cpu = (vm == "cpu"); }
+        else if (a == "--mmproj-cpu") { opts.mmproj_cpu = true; opts.mmproj_cpu_explicit = true; }
+        else if (a == "--vision-mode") {
+            std::string vm = nx();
+            if (vm != "cpu" && vm != "gpu") {
+                std::fprintf(stderr, "Invalid --vision-mode: '%s' (expected cpu or gpu)\n", vm.c_str());
+                print_usage();
+                return 2;
+            }
+            opts.mmproj_cpu = (vm == "cpu");
+            opts.mmproj_cpu_explicit = true;
+        }
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());

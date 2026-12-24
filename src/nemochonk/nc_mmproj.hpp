@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <thread>
 #include <vector>
@@ -155,6 +156,45 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
     return true;
 }
 
+// Exception-safe parallel for: a throw inside fn() (bad_alloc, etc.) or from emplace_back() is captured
+// and rethrown on the calling thread after every worker is joined, so no joinable std::thread is ever
+// destroyed during unwinding (which would call std::terminate).  Free function so unit tests can drive it.
+template <typename Fn>
+inline void nc_parallel_for(int count, int n_thr, Fn&& fn) {
+    if (count <= 0) return;
+    const int nt = std::min(count, std::max(1, n_thr));
+    if (nt <= 1) {
+        for (int i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    std::atomic<int> next_idx{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr perr;
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)nt - 1u);
+    auto worker = [&]() {
+        try {
+            for (;;) {
+                const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                fn(i);
+            }
+        } catch (...) {
+            if (!failed.exchange(true)) perr = std::current_exception();   // first failure wins; the exchange orders the write
+        }
+    };
+    try {
+        for (int t = 1; t < nt; ++t) threads.emplace_back(worker);
+    } catch (...) {
+        // Some threads may already be joinable: join them all before propagating.
+        for (auto& th : threads) if (th.joinable()) th.join();
+        throw;
+    }
+    worker();
+    for (auto& th : threads) th.join();
+    if (perr) std::rethrow_exception(perr);
+}
+
 class NcMmprojEncoder {
 public:
     ~NcMmprojEncoder() { unload(); }
@@ -164,11 +204,13 @@ public:
     const NcMmprojConfig& config() const { return cfg_; }
 
     bool load(const std::string& path, int cuda_dev, std::string& err,
-              bool use_cpu = false, int cpu_threads = 0) {
+              bool use_cpu = false, int cpu_threads = 0, bool cpu_explicit = false) {
         unload();
         cuda_dev_ = cuda_dev;
-        const char* env_cpu = std::getenv("STRATA_MMPROJ_CPU");
-        if (!env_cpu) env_cpu = std::getenv("NC_MMPROJ_CPU");
+        // An explicit CLI choice (--mmproj-cpu / --vision-mode) outranks the environment; the env is read
+        // only when the command line did not say, so --vision-mode gpu with STRATA_MMPROJ_CPU=1 stays on GPU.
+        const char* env_cpu = cpu_explicit ? nullptr : std::getenv("STRATA_MMPROJ_CPU");
+        if (!env_cpu && !cpu_explicit) env_cpu = std::getenv("NC_MMPROJ_CPU");
         use_cpu_ = use_cpu || (env_cpu && *env_cpu && std::atoi(env_cpu) != 0);
         cpu_threads_ = (cpu_threads > 0) ? cpu_threads
                        : std::max(1, (int)std::thread::hardware_concurrency());
@@ -233,7 +275,7 @@ public:
             err = "failed to decode image file: " + path;
             return false;
         }
-        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+        bool ok = encode_rgb_guarded(rgb, w, h, out_bf16, out_tokens, err);
         stbi_image_free(rgb);
         return ok;
     }
@@ -247,7 +289,7 @@ public:
             int w = 0, h = 0, ch = 0;
             uint8_t* rgb = stbi_load_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch, 3);
             if (!rgb) { err = "failed to decode base64 image"; return false; }
-            bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+            bool ok = encode_rgb_guarded(rgb, w, h, out_bf16, out_tokens, err);
             stbi_image_free(rgb);
             return ok;
         }
@@ -315,25 +357,7 @@ public:
 
         const int n_thr = std::max(1, cpu_threads_);
         auto parallel_for = [&](int count, auto&& fn) {
-            if (count <= 0) return;
-            const int nt = std::min(count, n_thr);
-            if (nt <= 1) {
-                for (int i = 0; i < count; ++i) fn(i);
-                return;
-            }
-            std::atomic<int> next_idx{0};
-            std::vector<std::thread> threads;
-            threads.reserve((size_t)nt - 1u);
-            auto worker = [&]() {
-                for (;;) {
-                    const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= count) break;
-                    fn(i);
-                }
-            };
-            for (int t = 1; t < nt; ++t) threads.emplace_back(worker);
-            worker();
-            for (auto& th : threads) th.join();
+            nc_parallel_for(count, n_thr, fn);
         };
 
         // Patch embedding conv2d: [N, H] (multi-threaded CPU)
@@ -676,6 +700,22 @@ public:
 
         free_gpu();
         return ok;
+    }
+
+    // encode_rgb may throw from its parallel_for workers (bad_alloc, system_error).  Catch it here so the
+    // callers (encode_image_file / encode_image_url, and the engine's request loop) get a graceful false +
+    // err instead of an uncaught exception tearing the process down.
+    bool encode_rgb_guarded(const uint8_t* rgb, int src_w, int src_h,
+                            std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
+        try {
+            return encode_rgb(rgb, src_w, src_h, out_bf16, out_tokens, err);
+        } catch (const std::exception& e) {
+            err = std::string("mmproj encode failed: ") + e.what();
+            return false;
+        } catch (...) {
+            err = "mmproj encode failed: unknown exception";
+            return false;
+        }
     }
 
 private:
