@@ -1004,6 +1004,9 @@ struct NcEngine::Impl {
     uint64_t parked_evictions = 0;
     uint64_t active_conv_id = 0;
     uint64_t next_conv_id = 1;
+    // NUMA node the conversation cache (parked K/V + pinned staging) is bound to: the GPU's node when known,
+    // else --numa-node / NCX_NUMA_NODE, else -1 (no binding).  Resolved once at load, used by every park/restore.
+    int conv_numa_node = -1;
 
     // Reusable double-buffered pinned host staging (2 x 32 MiB) for fast PCIe D2H / H2D conv-cache transfers.
     static constexpr size_t kConvStageBytes = 32ULL << 20;
@@ -1019,6 +1022,11 @@ struct NcEngine::Impl {
                 if (cudaHostAlloc((void**)&conv_stage[s], kConvStageBytes, cudaHostAllocDefault) != cudaSuccess) {
                     free_conv_stage();
                     return false;
+                }
+                // Keep the staging pages on the GPU's NUMA node so the D2H/H2D bounce never crosses the socket
+                // link (the CPU-expert arenas are bound the same way).  A no-op when conv_numa_node < 0.
+                if (conv_numa_node >= 0) {
+                    strata::kernels::cpu::bind_memory_nodes(conv_stage[s], kConvStageBytes, {conv_numa_node}, true);
                 }
             }
             if (!conv_stage_ev[s]) {
@@ -4473,6 +4481,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
                             : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
                             : topo.nodes.front().node_id;
+            // The conversation cache (parked K/V + pinned staging) binds to the same node as the experts.
+            impl_->conv_numa_node = target_node;
             const char* pol_str = !opts.numa_policy.empty() ? opts.numa_policy.c_str() : std::getenv("NCX_NUMA_POLICY");
             const cpu::NumaPolicy pol = cpu::parse_numa_policy(pol_str);  // falls back to STRATA_NUMA_POLICY
             const cpu::HostNumaPlan plan = cpu::plan_host_numa(
@@ -4525,6 +4535,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 std::fprintf(stderr, "[nc] NUMA experts: mode=%s primary=node%d (%.2f GiB, mbind=%s)\n",
                              cpu::numa_mode_name(plan.mode), plan.primary_node,
                              total_ram_bytes / 1073741824.0, any_mbind_ok ? "ok" : "fallback");
+            }
+            if (!opts.quiet && opts.conv_cache_mib > 0) {
+                std::fprintf(stderr, "[nc] conversation cache NUMA: parked K/V + staging bound to node%d (mbind)\n",
+                             impl_->conv_numa_node);
             }
         }
     }
@@ -4768,7 +4782,11 @@ int NcEngine::current_vram_experts() const {
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+    // STRATA_TRACE_RESUME=1: log every decision of this request - what was reused, from where, and why a
+    // full re-read happened - the nemochonk counterpart of the main engine's trace (generate.cpp).
+    const bool trace = std::getenv("STRATA_TRACE_RESUME") != nullptr;
     if (!token_ids || prompt_len <= 1) {
+        if (trace) std::fprintf(stderr, "[nc] trace-resume: prompt_len=%d -> reset, reuse=0\n", prompt_len);
         reset_state();
         return 0;
     }
@@ -4780,15 +4798,30 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
         (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
         bool match = true;
+        int mismatch_at = -1;
         for (int i = 0; i < cur_pos_; ++i) {
             if (active_tokens_[(size_t)i] < 0 ||
                 active_tokens_[(size_t)i] != token_ids[i] ||
                 impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
                 match = false;
+                mismatch_at = i;
                 break;
             }
         }
-        if (match) return cur_pos_;
+        if (match) {
+            if (trace) std::fprintf(stderr,
+                "[nc] trace-resume: fast-path live append, prompt=%d cur_pos=%d reuse=%d\n",
+                prompt_len, cur_pos_, cur_pos_);
+            return cur_pos_;
+        }
+        if (trace) std::fprintf(stderr,
+            "[nc] trace-resume: fast-path live mismatch at token %d (prompt=%d cur_pos=%d)\n",
+            mismatch_at, prompt_len, cur_pos_);
+    } else if (trace) {
+        std::fprintf(stderr,
+            "[nc] trace-resume: fast-path gates (cur_pos=%d max_match=%d live=%zu kv=%zu mtp_ok=%d)\n",
+            cur_pos_, max_match, active_tokens_.size(), impl_->prefix_kv.kv_tokens.size(),
+            (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size())) ? 1 : 0);
     }
 
     const size_t conv_budget_bytes = (opts_.conv_cache_mib > 0)
@@ -4910,6 +4943,15 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.idx_k_cache, dst + 2u * mtp_kc_b, mtp_ikc_b});
         }
         if (!impl_->conv_d2h_pipelined(d2h_xfers)) return;
+        // Bind the parked K/V (dsa_kv + mtp_kv) to the GPU's NUMA node so the later H2D restore reads from
+        // local memory instead of crossing the socket link.  The std::vector buffers are heap-allocated;
+        // mbind() with MPOL_BIND + move_pages relocates the resident pages.  No-op when conv_numa_node < 0.
+        if (impl_->conv_numa_node >= 0) {
+            if (!pc.dsa_kv.empty())
+                strata::kernels::cpu::bind_memory_nodes(pc.dsa_kv.data(), dsa_total, {impl_->conv_numa_node}, true);
+            if (!pc.mtp_kv.empty())
+                strata::kernels::cpu::bind_memory_nodes(pc.mtp_kv.data(), mtp_total, {impl_->conv_numa_node}, true);
+        }
         pc.lru_tick = ++impl_->parked_lru_clock;
         const size_t pb = pc.total_bytes();
         impl_->parked_bytes += pb;
@@ -4930,6 +4972,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
         token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
     const int best_live_len = (best_idx >= 0) ? impl_->checkpoints[(size_t)best_idx].pos : 0;
+    if (trace) std::fprintf(stderr,
+        "[nc] trace-resume: prompt=%d live_ckpts=%zu best_live=%d (best_idx=%d)\n",
+        prompt_len, impl_->checkpoints.size(), best_live_len, best_idx);
 
     // Also search host-RAM parked conversations for a strictly longer matching prefix
     int best_park_idx = -1;
@@ -4962,6 +5007,14 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         reset_state();
         return false;
     };
+
+    if (trace) std::fprintf(stderr,
+        "[nc] trace-resume: parked=%zu best_park=%d (conv %d ckpt %d, %d tokens); choosing %s\n",
+        impl_->parked_convs.size(), best_park_idx,
+        best_park_idx >= 0 ? impl_->parked_convs[(size_t)best_park_idx].conv_id : -1,
+        best_park_ckpt, best_park_len,
+        (best_park_idx >= 0 && best_park_len > best_live_len) ? "parked RAM" :
+        (best_idx >= 0) ? "live VRAM checkpoint" : "full re-read from token 0");
 
     // Prefer host-RAM parked conversation if it matches strictly more tokens than live VRAM checkpoints
     if (best_park_idx >= 0 && best_park_len > best_live_len) {
@@ -5092,13 +5145,21 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                              cur_pos_, pc.saved_len, total_h2d_bytes / 1048576.0, ms, gib_s,
                              impl_->parked_convs.size(), impl_->parked_bytes);
             }
+            if (trace) std::fprintf(stderr,
+                "[nc] trace-resume: restored from parked conv %d, reuse=%d of prompt=%d\n",
+                pc.conv_id, cur_pos_, prompt_len);
             return cur_pos_;
         }
+        if (trace) std::fprintf(stderr,
+            "[nc] trace-resume: parked match lost after re-park -> falling through to live checkpoint path\n");
     }
 
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
 
     if (!best) {
+        if (trace) std::fprintf(stderr,
+            "[nc] trace-resume: no checkpoint matches the prompt prefix -> full re-read of %d tokens from 0\n",
+            prompt_len);
         park_live(-1);
         reset_state();
         impl_->active_conv_id = impl_->next_conv_id++;
@@ -5143,6 +5204,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    if (trace) std::fprintf(stderr,
+        "[nc] trace-resume: restored from live VRAM checkpoint %d, reuse=%d of prompt=%d\n",
+        best_idx, best->pos, prompt_len);
     return best->pos;
 }
 
