@@ -528,6 +528,142 @@ inline int nc_plan_prefill_borrow_chunk(int want_tokens, int decode_tmax, int au
     return best > decode_tmax ? best : decode_tmax;
 }
 
+// Plan a global shared hot-expert pool across `n_layers` MoE layers on one GPU.
+// Slots are laid out in a single contiguous VRAM arena ordered from globally hottest (offset 0)
+// to globally coldest (tail), so both `--prefill auto:N` borrowing and `--elastic 1` VMM shrink
+// evict the globally coldest slots evenly across all layers rather than zeroing the last layers.
+// `layer_eprof[i]` may be nullptr (uniform fallback) or point to `n_experts` hit counts.
+// `layer_weights` (optional, from STRATA_LAYER_WEIGHT / NCX_LAYER_WEIGHT) scales layer priority.
+inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
+                                         const std::vector<size_t>& eb_bytes,
+                                         size_t avail_bytes,
+                                         const std::vector<const uint64_t*>& layer_eprof,
+                                         const std::vector<double>& layer_weights,
+                                         std::vector<int>& out_layer_slots,
+                                         std::vector<std::vector<size_t>>& out_slot_offsets) {
+    out_layer_slots.assign((size_t)n_layers, 0);
+    out_slot_offsets.assign((size_t)n_layers, {});
+    if (n_layers <= 0 || n_experts <= 0 || avail_bytes == 0 || (int)eb_bytes.size() != n_layers) return 0;
+
+    size_t sum_eb = 0;
+    for (int i = 0; i < n_layers; ++i) sum_eb += eb_bytes[(size_t)i];
+    if (sum_eb == 0) return 0;
+
+    const int uniform_slots = std::min(n_experts, (int)(avail_bytes / sum_eb));
+    bool has_eprof = false;
+    for (int i = 0; i < n_layers; ++i) {
+        if (i < (int)layer_eprof.size() && layer_eprof[(size_t)i] != nullptr) {
+            has_eprof = true;
+            break;
+        }
+    }
+
+    if (!has_eprof) {
+        if (uniform_slots <= 0) return 0;
+        for (int i = 0; i < n_layers; ++i) {
+            out_layer_slots[(size_t)i] = uniform_slots;
+            out_slot_offsets[(size_t)i].reserve((size_t)uniform_slots);
+        }
+        size_t off = 0;
+        // Slot-major interleaved layout: rank 0 across all layers, then rank 1, ..., so tail eviction is uniform.
+        for (int r = 0; r < uniform_slots; ++r) {
+            for (int i = 0; i < n_layers; ++i) {
+                out_slot_offsets[(size_t)i].push_back(off);
+                off += eb_bytes[(size_t)i];
+            }
+        }
+        return off;
+    }
+
+    // With eprof: compute per-layer descending sorted counts + global weighted score.
+    struct Entry {
+        int layer;
+        int rank;
+        double score;
+    };
+    std::vector<std::vector<uint64_t>> sorted_counts((size_t)n_layers);
+    double max_known_score = 1.0;
+    for (int i = 0; i < n_layers; ++i) {
+        const double lw = (i < (int)layer_weights.size() && layer_weights[(size_t)i] > 0.0)
+                        ? layer_weights[(size_t)i] : 1.0;
+        auto& sc = sorted_counts[(size_t)i];
+        sc.resize((size_t)n_experts, 0);
+        if (i < (int)layer_eprof.size() && layer_eprof[(size_t)i] != nullptr) {
+            std::copy_n(layer_eprof[(size_t)i], n_experts, sc.begin());
+            std::sort(sc.begin(), sc.end(), std::greater<uint64_t>());
+            if (!sc.empty()) max_known_score = std::max(max_known_score, (double)sc[0] * lw);
+        }
+    }
+    // For layers without eprof (e.g. MTP MoE), synthesize a smooth descending curve at median scale
+    // so they receive a fair share (~uniform_slots) without starving or hogging trunk layers.
+    for (int i = 0; i < n_layers; ++i) {
+        if (i >= (int)layer_eprof.size() || layer_eprof[(size_t)i] == nullptr) {
+            auto& sc = sorted_counts[(size_t)i];
+            for (int r = 0; r < n_experts; ++r) {
+                sc[(size_t)r] = (uint64_t)std::max(1.0, max_known_score * 0.25 / (double)(r + 1));
+            }
+        }
+    }
+
+    // Safety floor so every layer keeps at least min_floor slots (if budget allows).
+    const int min_floor = std::min(uniform_slots, std::max(1, std::min(16, uniform_slots / 4)));
+    size_t used_b = 0;
+    for (int i = 0; i < n_layers; ++i) {
+        for (int r = 0; r < min_floor; ++r) {
+            if (used_b + eb_bytes[(size_t)i] <= avail_bytes) {
+                out_layer_slots[(size_t)i]++;
+                used_b += eb_bytes[(size_t)i];
+            }
+        }
+    }
+
+    std::vector<Entry> candidates;
+    candidates.reserve((size_t)n_layers * (size_t)n_experts);
+    for (int i = 0; i < n_layers; ++i) {
+        const double lw = (i < (int)layer_weights.size() && layer_weights[(size_t)i] > 0.0)
+                        ? layer_weights[(size_t)i] : 1.0;
+        for (int r = out_layer_slots[(size_t)i]; r < n_experts; ++r) {
+            candidates.push_back({i, r, (double)sorted_counts[(size_t)i][(size_t)r] * lw});
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Entry& a, const Entry& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.layer < b.layer;
+    });
+    for (const auto& c : candidates) {
+        if (out_layer_slots[(size_t)c.layer] >= n_experts) continue;
+        if (used_b + eb_bytes[(size_t)c.layer] <= avail_bytes) {
+            out_layer_slots[(size_t)c.layer]++;
+            used_b += eb_bytes[(size_t)c.layer];
+        }
+    }
+
+    // Build final rank-ordered global layout: all chosen (layer, rank) sorted by score DESC
+    // (tie-break rank ASC, layer ASC). Within each layer, rank 0..k-1 have strictly increasing offsets.
+    std::vector<Entry> chosen;
+    chosen.reserve((size_t)n_layers * (size_t)std::max(1, uniform_slots));
+    for (int i = 0; i < n_layers; ++i) {
+        const double lw = (i < (int)layer_weights.size() && layer_weights[(size_t)i] > 0.0)
+                        ? layer_weights[(size_t)i] : 1.0;
+        out_slot_offsets[(size_t)i].reserve((size_t)out_layer_slots[(size_t)i]);
+        for (int r = 0; r < out_layer_slots[(size_t)i]; ++r) {
+            chosen.push_back({i, r, (double)sorted_counts[(size_t)i][(size_t)r] * lw});
+        }
+    }
+    std::stable_sort(chosen.begin(), chosen.end(), [](const Entry& a, const Entry& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.layer < b.layer;
+    });
+    size_t off = 0;
+    for (const auto& c : chosen) {
+        out_slot_offsets[(size_t)c.layer].push_back(off);
+        off += eb_bytes[(size_t)c.layer];
+    }
+    return off;
+}
+
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
 inline std::string nc_decode_serve_path(const std::string& in) {
     std::string out;

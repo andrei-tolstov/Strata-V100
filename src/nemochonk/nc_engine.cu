@@ -25,6 +25,29 @@ namespace strata::nemochonk {
 
 // FP16 WMMA Tensor-core kernels exist for NVIDIA sm_70+.
 // HIP reports gfx906 as "sm_90" (major 9), so always false on HIP.
+static inline bool nc_kq_tc_qt_ok(NcQuantType qt, int dim) {
+    if (qt == NcQuantType::Q8_0) return (dim & 31) == 0;
+    if (qt == NcQuantType::Q4_K || qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K ||
+        qt == NcQuantType::Q3_K || qt == NcQuantType::Q2_K) {
+        return (dim & 255) == 0;
+    }
+    return false;
+}
+
+static inline bool nc_kq_moe_tc_enabled() {
+    static const bool on = []() {
+        const char* e1 = std::getenv("STRATA_KQ_MOE_TC");
+        if (e1 && *e1) return std::atoi(e1) != 0;
+        const char* e0 = std::getenv("STRATA_Q8_MOE_TC");
+        return !(e0 && *e0 && std::atoi(e0) == 0);
+    }();
+    return on;
+}
+
+static inline bool nc_kq_moe_tc_ok(NcQuantType w1_qt, NcQuantType w2_qt, int L, int I) {
+    return nc_kq_moe_tc_enabled() && nc_kq_tc_qt_ok(w1_qt, L) && nc_kq_tc_qt_ok(w2_qt, I);
+}
+
 static inline bool nc_fp16_tc_ok(int sm) {
 #if defined(STRATA_USE_HIP)
     (void)sm; return false;
@@ -161,6 +184,7 @@ struct MoeLayerWeights {
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     uint8_t* d_expert_pool = nullptr;
+    std::vector<uint8_t*> slot_ptrs;  // optional global rank-ordered slot pointers (hottest first, coldest last)
     int vram_slots = 0;
 
     // Asymmetric Peer GPU VRAM resident pool (when --peer-device >= 0; permanently pinned, no host RAM copy)
@@ -197,7 +221,9 @@ struct MoeLayerWeights {
     const uint8_t* host_w2_p(int e) const { return host_arena.get() + slices[(size_t)e].w2_off; }
     const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr; }
 
-    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const { return d_expert_pool + (size_t)slot * eb.total(); }
+    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const {
+        return !slot_ptrs.empty() ? slot_ptrs[(size_t)slot] : (d_expert_pool + (size_t)slot * eb.total());
+    }
     const uint8_t* gpu_w1_p(int slot, const ExpertBytes& eb) const { return gpu_slot_base(slot, eb); }
     const uint8_t* gpu_w1_s(int slot, const ExpertBytes& eb) const { return gpu_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* gpu_w2_p(int slot, const ExpertBytes& eb) const { return gpu_w1_s(slot, eb) + eb.w1_scale; }
@@ -452,6 +478,7 @@ struct GpuCtx {
 
     // Prefill expert-cache borrowing (--prefill auto[:N]): unified per-GPU expert pool tail
     uint8_t*                      exp_pool_arena = nullptr;
+    size_t                        exp_pool_bytes = 0;
     std::vector<MoeLayerWeights*> exp_pool_moes;
     std::vector<size_t>           exp_pool_off;
     std::vector<int>              exp_pool_max_slots;
@@ -535,6 +562,7 @@ struct GpuCtx {
         elastic_dsas.clear();
         kv_mapped_tokens = 0;
         exp_pool_arena = nullptr;
+        exp_pool_bytes = 0;
         exp_pool_moes.clear();
         exp_pool_off.clear();
         exp_pool_max_slots.clear();
@@ -830,15 +858,34 @@ struct NcEngine::Impl {
         return (int64_t)((bytes + gran - 1) / gran);
     }
 
+    static int live_slots_below_bytes(const MoeLayerWeights* mp, const uint8_t* base, size_t limit_b, int max_sl) {
+        const size_t eb_tot = mp->eb.total();
+        if (eb_tot == 0) return 0;
+        if (!mp->slot_ptrs.empty() && base) {
+            const int lim = std::min(max_sl, (int)mp->slot_ptrs.size());
+            int cnt = 0;
+            while (cnt < lim) {
+                const size_t off = (size_t)(mp->slot_ptrs[(size_t)cnt] - base);
+                if (off + eb_tot > limit_b) break;
+                ++cnt;
+            }
+            return cnt;
+        }
+        return 0;
+    }
+
     static void sync_elastic_moe_slots(GpuCtx& g) {
         const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
+        const uint8_t* base = g.elastic_exp_vmm.base();
         for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
             MoeLayerWeights* mp = g.elastic_moes[i];
             const size_t off_b = g.elastic_moe_off[i];
             const int max_sl = g.elastic_moe_max_slots[i];
             const size_t eb_tot = mp->eb.total();
             int new_sl = 0;
-            if (mapped_b > off_b && eb_tot > 0) {
+            if (!mp->slot_ptrs.empty() && base) {
+                new_sl = live_slots_below_bytes(mp, base, (size_t)mapped_b, max_sl);
+            } else if (mapped_b > off_b && eb_tot > 0) {
                 new_sl = (int)std::min<uint64_t>((uint64_t)max_sl, (mapped_b - off_b) / eb_tot);
             }
             if (new_sl < mp->vram_slots) {
@@ -1537,9 +1584,7 @@ struct NcEngine::Impl {
 
     static size_t gpu_exp_pool_live_bytes(const GpuCtx& g, bool elastic) {
         if (elastic) return (size_t)g.elastic_exp_vmm.mapped_bytes();
-        if (g.exp_pool_moes.empty()) return 0;
-        const size_t last = g.exp_pool_moes.size() - 1;
-        return g.exp_pool_off[last] + (size_t)g.exp_pool_moes[last]->vram_slots * g.exp_pool_moes[last]->eb.total();
+        return g.exp_pool_bytes;
     }
 
     int pp_borrow_begin(int n_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
@@ -1617,16 +1662,23 @@ struct NcEngine::Impl {
             const size_t borrow_start = (live_b - need_b) & ~size_t(255u);
             borrowed_bytes = std::max(borrowed_bytes, live_b - borrow_start);
 
+            const uint8_t* pool_base = gpu_exp_pool_base(g, opts.elastic);
             g.pp_lent.clear();
             for (size_t i = 0; i < g.exp_pool_moes.size(); ++i) {
                 MoeLayerWeights* mp = g.exp_pool_moes[i];
                 const size_t off_b = g.exp_pool_off[i];
                 const size_t eb = mp->eb.total();
                 total_live_before += mp->vram_slots;
-                const size_t layer_end = off_b + (size_t)mp->vram_slots * eb;
-                if (layer_end <= borrow_start) continue;
-                const int new_sl = (borrow_start <= off_b || eb == 0) ? 0
-                                 : std::min(mp->vram_slots, (int)((borrow_start - off_b) / eb));
+                int new_sl = mp->vram_slots;
+                if (!mp->slot_ptrs.empty() && pool_base) {
+                    new_sl = live_slots_below_bytes(mp, pool_base, borrow_start, mp->vram_slots);
+                } else {
+                    const size_t layer_end = off_b + (size_t)mp->vram_slots * eb;
+                    if (layer_end > borrow_start) {
+                        new_sl = (borrow_start <= off_b || eb == 0) ? 0
+                               : std::min(mp->vram_slots, (int)((borrow_start - off_b) / eb));
+                    }
+                }
                 if (new_sl >= mp->vram_slots) continue;
 
                 GpuCtx::PpLentLayer lent;
@@ -3306,16 +3358,11 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
-            static const bool q8_moe_tc_on = []() {
-                const char* e = std::getenv("STRATA_Q8_MOE_TC");
-                return !(e && *e && std::atoi(e) == 0);
-            }();
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
-            const bool q8_tc_shape = (q8_moe_tc_on && m.is_kquant &&
-                                      m.w1_qtype == NcQuantType::Q8_0 && m.w2_qtype == NcQuantType::Q8_0 &&
-                                      (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
-            const bool any_tc_shape = mxfp4_tc_shape || q8_tc_shape;
+            const bool kq_tc_shape = (m.is_kquant &&
+                                      nc_kq_moe_tc_ok(m.w1_qtype, m.w2_qtype, cfg.expert_latent_dim, cfg.expert_hidden_dim));
+            const bool any_tc_shape = mxfp4_tc_shape || kq_tc_shape;
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             const size_t max_gpu_g  = (T >= 32 && nc_fp16_tc_ok(g.sm_version) && any_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_fp16_tc_ok(peer.sm_version) && any_tc_shape) ? 64 : base_gpu_g;
@@ -3544,19 +3591,14 @@ struct NcEngine::Impl {
                     peer.h2d_groups_pending = true;
                 }
                 if (m.is_kquant) {
-                    static const bool peer_q8_tc_on = []() {
-                        const char* e = std::getenv("STRATA_Q8_MOE_TC");
-                        return !(e && *e && std::atoi(e) == 0);
-                    }();
-                    const bool peer_q8_tc = (peer_q8_tc_on && T >= 32 && nc_fp16_tc_ok(peer.sm_version) &&
-                                             m.w1_qtype == NcQuantType::Q8_0 && m.w2_qtype == NcQuantType::Q8_0 &&
-                                             (L & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
+                    const bool peer_kq_tc = (T >= 32 && nc_fp16_tc_ok(peer.sm_version) &&
+                                             nc_kq_moe_tc_ok(m.w1_qtype, m.w2_qtype, L, cfg.expert_hidden_dim));
                     nc_kquant_experts_gpu_grouped(
                         m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
                         p_grps, plan.n_peer_groups, plan.n_peer_tasks,
                         p_toks, p_wts, peer.d_moe_inter,
                         peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, peer_q8_tc);
+                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, peer_kq_tc);
                 } else {
                     nc_mxfp4_experts_gpu_grouped(
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
@@ -3626,19 +3668,14 @@ struct NcEngine::Impl {
                         plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream,
                         (T == 1) ? g.d_moe_lat_q8 : nullptr);
                 } else {
-                    static const bool q8_moe_tc_on = []() {
-                        const char* e = std::getenv("STRATA_Q8_MOE_TC");
-                        return !(e && *e && std::atoi(e) == 0);
-                    }();
-                    const bool q8_use_tc = (q8_moe_tc_on && T >= 32 && nc_fp16_tc_ok(g.sm_version) &&
-                                            m.w1_qtype == NcQuantType::Q8_0 && m.w2_qtype == NcQuantType::Q8_0 &&
-                                            (L & 31) == 0 && (I & 31) == 0);
+                    const bool kq_use_tc = (T >= 32 && nc_fp16_tc_ok(g.sm_version) &&
+                                            nc_kq_moe_tc_ok(m.w1_qtype, m.w2_qtype, L, I));
                     nc_kquant_experts_gpu_grouped(
                         m.w1_qtype, m.w2_qtype, (T <= 8) ? nullptr : g.d_latent_in, T,
                         dg_grps, plan.n_gpu_groups, plan.n_gpu_tasks,
                         dg_toks, dg_wts, g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, q8_use_tc);
+                        L, I, cfg.clamp_scale, g.stream, kq_use_tc);
                 }
             } else if (!plan.use_grouped_gpu) {
                 nc_mxfp4_experts_gpu_batched(
@@ -3656,15 +3693,10 @@ struct NcEngine::Impl {
 
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
-            static const bool q8_moe_tc_on = []() {
-                const char* e = std::getenv("STRATA_Q8_MOE_TC");
-                return !(e && *e && std::atoi(e) == 0);
-            }();
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const bool q8_tc_shape = (q8_moe_tc_on && m.is_kquant && nc_fp16_tc_ok(g.sm_version) &&
-                                      m.w1_qtype == NcQuantType::Q8_0 && m.w2_qtype == NcQuantType::Q8_0 &&
-                                      (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? (q8_tc_shape ? 64u : ((L > 1024) ? 4u : 8u))
+            const bool kq_tc_shape = (m.is_kquant && nc_fp16_tc_ok(g.sm_version) &&
+                                      nc_kq_moe_tc_ok(m.w1_qtype, m.w2_qtype, L, I));
+            const size_t max_cg = m.is_kquant ? (kq_tc_shape ? 64u : ((L > 1024) ? 4u : 8u))
                                               : (mxfp4_tc_shape ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
@@ -3714,13 +3746,13 @@ struct NcEngine::Impl {
 
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
                 if (m.is_kquant) {
-                    const __nv_bfloat16* kq_lat_in = (q8_tc_shape || (base == 0 && plan.n_gpu_tasks == 0)) ? g.d_latent_in : nullptr;
+                    const __nv_bfloat16* kq_lat_in = (kq_tc_shape || (base == 0 && plan.n_gpu_tasks == 0)) ? g.d_latent_in : nullptr;
                     nc_kquant_experts_gpu_grouped(
                         m.w1_qtype, m.w2_qtype, kq_lat_in, T,
                         g.d_cold_groups[buf], c_grps, c_toks,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, q8_tc_shape);
+                        L, I, cfg.clamp_scale, g.stream, kq_tc_shape);
                 } else {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
@@ -4908,28 +4940,59 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
         }
-        int slots_per_layer = 0;
-        if (!gpu_moes.empty()) {
-            size_t sum_eb = 0;
-            for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
-            if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
-            slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
-        }
-        if (!gpu_moes.empty() && slots_per_layer > 0) {
-            g.pp_borrow_enabled = opts.prefill_borrow && opts.prefill_auto_max > 0 && !impl_->peer.active();
-            size_t total_exp_bytes = 0;
+        std::vector<int> layer_slots(gpu_moes.size(), 0);
+        std::vector<std::vector<size_t>> layer_slot_offs(gpu_moes.size());
+        size_t total_exp_bytes = 0;
+        if (!gpu_moes.empty() && avail_b > 0) {
+            std::vector<size_t> eb_vec;
+            std::vector<const uint64_t*> ep_vec;
+            std::vector<double> lw_vec;
+            eb_vec.reserve(gpu_moes.size());
+            ep_vec.reserve(gpu_moes.size());
             for (auto& pr : gpu_moes) {
-                MoeLayerWeights* mp = pr.first;
+                eb_vec.push_back(pr.first->eb.total());
+                const int mi = pr.second;
+                ep_vec.push_back((placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
+                                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr);
+            }
+            const char* lw_env = std::getenv("STRATA_LAYER_WEIGHT");
+            if (!lw_env || !*lw_env) lw_env = std::getenv("NCX_LAYER_WEIGHT");
+            if (lw_env && *lw_env) {
+                const char* p = lw_env;
+                while (*p) {
+                    char* endp = nullptr;
+                    double w = std::strtod(p, &endp);
+                    if (endp == p) break;
+                    lw_vec.push_back(w > 0.0 ? w : 1.0);
+                    p = endp;
+                    if (*p == ',') ++p;
+                }
+            }
+            total_exp_bytes = nc_plan_global_expert_pool(
+                (int)gpu_moes.size(), cfg_.num_experts, eb_vec, avail_b,
+                ep_vec, lw_vec, layer_slots, layer_slot_offs);
+        }
+        int slots_per_layer = 0;
+        if (!layer_slots.empty()) {
+            size_t sum_sl = 0;
+            for (int sl : layer_slots) sum_sl += (size_t)sl;
+            slots_per_layer = (int)(sum_sl / layer_slots.size());
+        }
+        if (!gpu_moes.empty() && total_exp_bytes > 0) {
+            g.pp_borrow_enabled = opts.prefill_borrow && opts.prefill_auto_max > 0 && !impl_->peer.active();
+            g.exp_pool_bytes = total_exp_bytes;
+            for (size_t i = 0; i < gpu_moes.size(); ++i) {
+                MoeLayerWeights* mp = gpu_moes[i].first;
                 g.exp_pool_moes.push_back(mp);
-                g.exp_pool_off.push_back(total_exp_bytes);
-                g.exp_pool_max_slots.push_back(slots_per_layer);
+                g.exp_pool_off.push_back(0);
+                g.exp_pool_max_slots.push_back(layer_slots[i]);
                 if (opts.elastic) {
                     g.elastic_moes.push_back(mp);
-                    g.elastic_moe_off.push_back(total_exp_bytes);
-                    g.elastic_moe_max_slots.push_back(slots_per_layer);
+                    g.elastic_moe_off.push_back(0);
+                    g.elastic_moe_max_slots.push_back(layer_slots[i]);
                 }
-                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
             }
+            uint8_t* pool_base = nullptr;
             if (opts.elastic) {
                 if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
                     !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
@@ -4938,19 +5001,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     err = "CUDA VMM (--elastic) expert pool allocation failed on GPU " + std::to_string(g.dev_id);
                     return false;
                 }
-                for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
-                    g.elastic_moes[i]->d_expert_pool = g.elastic_exp_vmm.base() + g.elastic_moe_off[i];
-                }
+                pool_base = g.elastic_exp_vmm.base();
             } else {
                 g.exp_pool_arena = g.dev_alloc<uint8_t>(total_exp_bytes, err);
                 if (!g.exp_pool_arena) return false;
-                for (size_t i = 0; i < g.exp_pool_moes.size(); ++i) {
-                    g.exp_pool_moes[i]->d_expert_pool = g.exp_pool_arena + g.exp_pool_off[i];
+                pool_base = g.exp_pool_arena;
+            }
+            for (size_t i = 0; i < gpu_moes.size(); ++i) {
+                MoeLayerWeights* mp = gpu_moes[i].first;
+                mp->d_expert_pool = pool_base;
+                mp->slot_ptrs.resize(layer_slot_offs[i].size());
+                for (size_t s = 0; s < layer_slot_offs[i].size(); ++s) {
+                    mp->slot_ptrs[s] = pool_base + layer_slot_offs[i][s];
                 }
             }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
-        for (auto& pr : gpu_moes) {
+        for (size_t i = 0; i < gpu_moes.size(); ++i) {
+            auto& pr = gpu_moes[i];
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
@@ -4959,8 +5027,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, layer_slots[i], opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                : impl_->load_moe_experts_placed(g, *mp, cfg_, layer_slots[i], opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));

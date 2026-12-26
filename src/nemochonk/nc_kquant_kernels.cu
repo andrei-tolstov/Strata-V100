@@ -1381,11 +1381,170 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
 }
 
 // ============================================================================
-// Tensor Core FP16/BF16 WMMA Grouped Q8_0 MoE Prefill Kernels (sm_70..sm_90+)
-// One Q8_0 block (34 bytes = fp16 d + 32 int8) maps 1-to-1 to the K=32 WMMA tile.
+// Tensor Core FP16/BF16 WMMA Grouped K-Quant & Q8_0 MoE Prefill Kernels (sm_70..sm_90+)
+// Supports Q8_0 (K%32==0) and Q4_K / Q5_K / Q6_K / Q3_K / Q2_K (K%256==0),
+// including mixed w1/w2 quant types (e.g. Q4_K + Q6_K).
 // ============================================================================
+template <typename TcElem>
+__device__ __forceinline__ TcElem kq_f32_to_tc(float v) {
+#if __CUDA_ARCH__ >= 800
+    return kq_f32_to_bf16(v);
+#else
+    return kq_f32_to_f16_clamped(v);
+#endif
+}
+
+template <NcQuantType QT>
+__device__ __forceinline__ size_t kq_tc_row_bytes(int K) {
+    if constexpr (QT == NcQuantType::Q8_0) return (size_t)(K >> 5) * 34u;
+    if constexpr (QT == NcQuantType::Q4_K) return (size_t)(K >> 8) * 144u;
+    if constexpr (QT == NcQuantType::Q5_K) return (size_t)(K >> 8) * 176u;
+    if constexpr (QT == NcQuantType::Q6_K) return (size_t)(K >> 8) * 210u;
+    if constexpr (QT == NcQuantType::Q3_K) return (size_t)(K >> 8) * 110u;
+    if constexpr (QT == NcQuantType::Q2_K) return (size_t)(K >> 8) * 84u;
+    return 0u;
+}
+
+template <NcQuantType QT, typename TcElem>
+__device__ __forceinline__ void kq_dequant_16_to_tc(
+    const uint8_t* __restrict__ row_base, int blk, int w_hf, TcElem* __restrict__ dst16) {
+    if constexpr (QT == NcQuantType::Q8_0) {
+        const uint8_t* p = row_base + (size_t)blk * 34u;
+        const float d = ld_f16_f32(p);
+        const uint8_t* qptr = p + 2 + w_hf * 16;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t q4 = ld_u32_a2(qptr + u * 4);
+            dst16[u * 4 + 0] = kq_f32_to_tc<TcElem>(d * (float)(int8_t)(q4 & 0xFFu));
+            dst16[u * 4 + 1] = kq_f32_to_tc<TcElem>(d * (float)(int8_t)((q4 >> 8) & 0xFFu));
+            dst16[u * 4 + 2] = kq_f32_to_tc<TcElem>(d * (float)(int8_t)((q4 >> 16) & 0xFFu));
+            dst16[u * 4 + 3] = kq_f32_to_tc<TcElem>(d * (float)(int8_t)((q4 >> 24) & 0xFFu));
+        }
+    } else if constexpr (QT == NcQuantType::Q4_K) {
+        const int sb = blk >> 3;
+        const int j  = blk & 7;
+        const int g  = j >> 1;
+        const int is_hi = j & 1;
+        const uint8_t* p = row_base + (size_t)sb * 144u;
+        const float d    = ld_f16_f32(p);
+        const float dmin = ld_f16_f32(p + 2);
+        const uint8_t* sc_ptr = p + 4;
+        uint32_t sc, mn;
+        if (j < 4) {
+            sc = __ldg(sc_ptr + j) & 63u;
+            mn = __ldg(sc_ptr + j + 4) & 63u;
+        } else {
+            const uint8_t b_hi = __ldg(sc_ptr + j + 4);
+            sc = (b_hi & 0xFu) | ((__ldg(sc_ptr + j - 4) >> 6) << 4);
+            mn = (b_hi >> 4)   | ((__ldg(sc_ptr + j)     >> 6) << 4);
+        }
+        const float ds = d * (float)sc;
+        const float ns = dmin * (float)mn;
+        const uint8_t* qptr = p + 16 + 32 * g + w_hf * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t v = __ldg(qptr + i);
+            const uint32_t q = is_hi ? (v >> 4) : (v & 15u);
+            dst16[i] = kq_f32_to_tc<TcElem>(fmaf(ds, (float)q, -ns));
+        }
+    } else if constexpr (QT == NcQuantType::Q5_K) {
+        const int sb = blk >> 3;
+        const int j  = blk & 7;
+        const int g  = j >> 1;
+        const int is_hi = j & 1;
+        const uint8_t* p = row_base + (size_t)sb * 176u;
+        const float d    = ld_f16_f32(p);
+        const float dmin = ld_f16_f32(p + 2);
+        const uint8_t* sc_ptr = p + 4;
+        uint32_t sc, mn;
+        if (j < 4) {
+            sc = __ldg(sc_ptr + j) & 63u;
+            mn = __ldg(sc_ptr + j + 4) & 63u;
+        } else {
+            const uint8_t b_hi = __ldg(sc_ptr + j + 4);
+            sc = (b_hi & 0xFu) | ((__ldg(sc_ptr + j - 4) >> 6) << 4);
+            mn = (b_hi >> 4)   | ((__ldg(sc_ptr + j)     >> 6) << 4);
+        }
+        const float ds = d * (float)sc;
+        const float ns = dmin * (float)mn;
+        const uint8_t* hptr = p + 16 + w_hf * 16;
+        const uint8_t* qptr = p + 48 + 32 * g + w_hf * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t v = __ldg(qptr + i);
+            const uint32_t hb = (__ldg(hptr + i) >> j) & 1u;
+            const uint32_t q  = (is_hi ? (v >> 4) : (v & 15u)) | (hb << 4);
+            dst16[i] = kq_f32_to_tc<TcElem>(fmaf(ds, (float)q, -ns));
+        }
+    } else if constexpr (QT == NcQuantType::Q6_K) {
+        const int sb   = blk >> 3;
+        const int ib32 = blk & 7;
+        const int n    = ib32 >> 2;
+        const int sub4 = ib32 & 3;
+        const uint8_t* p = row_base + (size_t)sb * 210u;
+        const float d = ld_f16_f32(p + 208);
+        const int sc  = (int)(int8_t)__ldg(p + 192 + 8 * n + w_hf + 2 * sub4);
+        const float ds = d * (float)sc;
+        const uint8_t* qlptr = p + 64 * n + 32 * (sub4 & 1) + w_hf * 16;
+        const uint8_t* qhptr = p + 128 + 32 * n + w_hf * 16;
+        const int ql_hi = sub4 >> 1;
+        const int qh_sh = 2 * sub4;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t qlv = __ldg(qlptr + i);
+            const uint8_t qhv = __ldg(qhptr + i);
+            const uint32_t lo4 = ql_hi ? (qlv >> 4) : (qlv & 15u);
+            const int q = (int)(lo4 | (((qhv >> qh_sh) & 3u) << 4)) - 32;
+            dst16[i] = kq_f32_to_tc<TcElem>(ds * (float)q);
+        }
+    } else if constexpr (QT == NcQuantType::Q3_K) {
+        const int sb   = blk >> 3;
+        const int ib32 = blk & 7;
+        const int n    = ib32 >> 2;
+        const int s    = ib32 & 3;
+        const uint8_t* p = row_base + (size_t)sb * 110u;
+        const float d = ld_f16_f32(p + 108);
+        const int t = 8 * n + 2 * s + w_hf;
+        const uint8_t sb_lo = __ldg(p + 96 + (t & 7));
+        const uint8_t sb_hi = __ldg(p + 104 + (t & 3));
+        const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
+        const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
+        const int sc  = (lo4 | (hi2 << 4)) - 32;
+        const float ds = d * (float)sc;
+        const uint8_t* hmptr = p + w_hf * 16;
+        const uint8_t* qptr  = p + 32 + 32 * n + w_hf * 16;
+        const int hm_bit = 4 * n + s;
+        const int q_sh   = 2 * s;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int lo = (__ldg(qptr + i) >> q_sh) & 3;
+            const int hb = (__ldg(hmptr + i) >> hm_bit) & 1;
+            const int q  = hb ? lo : (lo - 4);
+            dst16[i] = kq_f32_to_tc<TcElem>(ds * (float)q);
+        }
+    } else if constexpr (QT == NcQuantType::Q2_K) {
+        const int sb   = blk >> 3;
+        const int ib32 = blk & 7;
+        const int n    = ib32 >> 2;
+        const int shift = (ib32 & 3) * 2;
+        const uint8_t* p = row_base + (size_t)sb * 84u;
+        const float d    = ld_f16_f32(p + 80);
+        const float dmin = ld_f16_f32(p + 82);
+        const uint8_t scb = __ldg(p + (size_t)(2 * ib32 + w_hf));
+        const float ds = d * (float)(scb & 0xFu);
+        const float ns = dmin * (float)(scb >> 4);
+        const uint8_t* qptr = p + 16 + 32 * n + w_hf * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t q = (__ldg(qptr + i) >> shift) & 3u;
+            dst16[i] = kq_f32_to_tc<TcElem>(fmaf(ds, (float)q, -ns));
+        }
+    }
+}
+
+template <NcQuantType QT>
 __global__ void __launch_bounds__(64, 8)
-k_q8_0_moe_w1_tc_grouped(
+k_kquant_moe_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
     const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ group_tok_ids,
@@ -1407,7 +1566,7 @@ k_q8_0_moe_w1_tc_grouped(
 #endif
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
-    const size_t rb = (size_t)(latent_dim >> 5) * 34u;
+    const size_t rb = kq_tc_row_bytes<QT>(latent_dim);
     const uint8_t* w1_base = grp.w1_packed;
 
     __shared__ int32_t s_toks[16];
@@ -1451,28 +1610,7 @@ k_q8_0_moe_w1_tc_grouped(
 
             const int gr = row0 + w_r;
             if (gr < inter_dim) {
-                const uint8_t* p = w1_base + (size_t)gr * rb + (size_t)blk * 34u;
-                const float d = ld_f16_f32(p);
-                const uint8_t* qptr = p + 2 + w_hf * 16;
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const uint32_t q4 = ld_u32_a2(qptr + u * 4);
-                    const float f0 = d * (float)(int8_t)(q4 & 0xFFu);
-                    const float f1 = d * (float)(int8_t)((q4 >> 8) & 0xFFu);
-                    const float f2 = d * (float)(int8_t)((q4 >> 16) & 0xFFu);
-                    const float f3 = d * (float)(int8_t)((q4 >> 24) & 0xFFu);
-#if __CUDA_ARCH__ >= 800
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_bf16(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_bf16(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
-#else
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_f16_clamped(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_f16_clamped(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_f16_clamped(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_f16_clamped(f3);
-#endif
-                }
+                kq_dequant_16_to_tc<QT, TcElem>(w1_base + (size_t)gr * rb, blk, w_hf, &s_W[w_r][w_hf * 16]);
             } else {
                 *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 0]) = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 8]) = make_uint4(0, 0, 0, 0);
@@ -1510,8 +1648,9 @@ k_q8_0_moe_w1_tc_grouped(
 #endif
 }
 
+template <NcQuantType QT>
 __global__ void __launch_bounds__(64, 8)
-k_q8_0_moe_w2_tc_grouped(
+k_kquant_moe_w2_tc_grouped(
     const __nv_bfloat16* __restrict__ inter_in,
     const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ group_tok_ids,
@@ -1534,7 +1673,7 @@ k_q8_0_moe_w2_tc_grouped(
 #endif
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
-    const size_t rb = (size_t)(inter_dim >> 5) * 34u;
+    const size_t rb = kq_tc_row_bytes<QT>(inter_dim);
     const uint8_t* w2_base = grp.w2_packed;
 
     __shared__ int32_t s_toks[16];
@@ -1582,28 +1721,7 @@ k_q8_0_moe_w2_tc_grouped(
 
             const int gr = row0 + w_r;
             if (gr < latent_dim) {
-                const uint8_t* p = w2_base + (size_t)gr * rb + (size_t)blk * 34u;
-                const float d = ld_f16_f32(p);
-                const uint8_t* qptr = p + 2 + w_hf * 16;
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const uint32_t q4 = ld_u32_a2(qptr + u * 4);
-                    const float f0 = d * (float)(int8_t)(q4 & 0xFFu);
-                    const float f1 = d * (float)(int8_t)((q4 >> 8) & 0xFFu);
-                    const float f2 = d * (float)(int8_t)((q4 >> 16) & 0xFFu);
-                    const float f3 = d * (float)(int8_t)((q4 >> 24) & 0xFFu);
-#if __CUDA_ARCH__ >= 800
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_bf16(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_bf16(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
-#else
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_f16_clamped(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_f16_clamped(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_f16_clamped(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_f16_clamped(f3);
-#endif
-                }
+                kq_dequant_16_to_tc<QT, TcElem>(w2_base + (size_t)gr * rb, blk, w_hf, &s_W[w_r][w_hf * 16]);
             } else {
                 *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 0]) = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(&s_W[w_r][w_hf * 16 + 8]) = make_uint4(0, 0, 0, 0);
@@ -1638,6 +1756,15 @@ k_q8_0_moe_w2_tc_grouped(
     (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
     (void)n_groups; (void)latent_accum; (void)latent_dim; (void)inter_dim;
 #endif
+}
+
+static inline bool kq_tc_supported_qt(NcQuantType qt, int dim) {
+    if (qt == NcQuantType::Q8_0) return (dim & 31) == 0;
+    if (qt == NcQuantType::Q4_K || qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K ||
+        qt == NcQuantType::Q3_K || qt == NcQuantType::Q2_K) {
+        return (dim & 255) == 0;
+    }
+    return false;
 }
 
 template <NcQuantType QT, typename OutT>
@@ -2066,16 +2193,28 @@ void nc_kquant_experts_gpu_grouped(
     if (n_groups <= 0 || total_tasks <= 0) return;
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
-    if (use_tc && w1_qt == NcQuantType::Q8_0 && w2_qt == NcQuantType::Q8_0 &&
-        latent_in != nullptr && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+    if (use_tc && latent_in != nullptr &&
+        kq_tc_supported_qt(w1_qt, latent_dim) && kq_tc_supported_qt(w2_qt, inter_dim)) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
-        k_q8_0_moe_w1_tc_grouped<<<g1, 64, 0, stream>>>(
-            latent_in, d_groups, d_group_tok_ids, n_groups,
-            inter_scratch, latent_dim, inter_dim, clamp_scale);
+        switch (w1_qt) {
+            case NcQuantType::Q8_0: k_kquant_moe_w1_tc_grouped<NcQuantType::Q8_0><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            case NcQuantType::Q4_K: k_kquant_moe_w1_tc_grouped<NcQuantType::Q4_K><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            case NcQuantType::Q5_K: k_kquant_moe_w1_tc_grouped<NcQuantType::Q5_K><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            case NcQuantType::Q6_K: k_kquant_moe_w1_tc_grouped<NcQuantType::Q6_K><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            case NcQuantType::Q3_K: k_kquant_moe_w1_tc_grouped<NcQuantType::Q3_K><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            case NcQuantType::Q2_K: k_kquant_moe_w1_tc_grouped<NcQuantType::Q2_K><<<g1, 64, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, n_groups, inter_scratch, latent_dim, inter_dim, clamp_scale); break;
+            default: break;
+        }
         dim3 g2((latent_dim + 31) / 32, n_groups);
-        k_q8_0_moe_w2_tc_grouped<<<g2, 64, 0, stream>>>(
-            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups,
-            latent_accum, latent_dim, inter_dim);
+        switch (w2_qt) {
+            case NcQuantType::Q8_0: k_kquant_moe_w2_tc_grouped<NcQuantType::Q8_0><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            case NcQuantType::Q4_K: k_kquant_moe_w2_tc_grouped<NcQuantType::Q4_K><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            case NcQuantType::Q5_K: k_kquant_moe_w2_tc_grouped<NcQuantType::Q5_K><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            case NcQuantType::Q6_K: k_kquant_moe_w2_tc_grouped<NcQuantType::Q6_K><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            case NcQuantType::Q3_K: k_kquant_moe_w2_tc_grouped<NcQuantType::Q3_K><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            case NcQuantType::Q2_K: k_kquant_moe_w2_tc_grouped<NcQuantType::Q2_K><<<g2, 64, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights, n_groups, latent_accum, latent_dim, inter_dim); break;
+            default: break;
+        }
         return;
     }
 #endif

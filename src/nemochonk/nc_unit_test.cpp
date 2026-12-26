@@ -3546,6 +3546,201 @@ static bool test_prefill_borrow_planner() {
     return ok;
 }
 
+static bool test_global_expert_pool_planner() {
+    bool ok = true;
+    const int L = 4, E = 16;
+    const std::vector<size_t> eb(L, 1024);
+    const size_t avail = 24 * 1024;  // room for 24 slots total (avg 6/layer)
+
+    // 1) No eprof: uniform slots, slot-major interleaved so tail eviction is balanced across all layers
+    std::vector<const uint64_t*> no_ep(L, nullptr);
+    std::vector<int> slots;
+    std::vector<std::vector<size_t>> offs;
+    size_t tot = nc_plan_global_expert_pool(L, E, eb, avail, no_ep, {}, slots, offs);
+    if (tot != avail) ok = false;
+    for (int i = 0; i < L; ++i) {
+        if (slots[(size_t)i] != 6 || (int)offs[(size_t)i].size() != 6) ok = false;
+        for (int r = 1; r < (int)offs[(size_t)i].size(); ++r) {
+            if (offs[(size_t)i][(size_t)r] <= offs[(size_t)i][(size_t)(r - 1)]) ok = false;
+        }
+    }
+    // Tail 25% borrow (limit = 18 * 1024): every layer keeps >= 4 slots (none drops to 0!)
+    for (int i = 0; i < L; ++i) {
+        int kept = 0;
+        for (size_t o : offs[(size_t)i]) if (o + 1024 <= 18 * 1024) ++kept;
+        if (kept < 4) ok = false;
+    }
+
+    // 2) Skewed eprof: layer 0 is 10x hotter than layer 3 -> layer 0 gets more slots, and offsets stay ascending
+    std::vector<std::vector<uint64_t>> ep_data(L, std::vector<uint64_t>(E, 1));
+    for (int e = 0; e < 12; ++e) ep_data[0][(size_t)e] = 1000 - e * 10;
+    for (int e = 0; e < 4; ++e)  ep_data[3][(size_t)e] = 50 - e * 5;
+    std::vector<const uint64_t*> ep_ptrs = {ep_data[0].data(), ep_data[1].data(), ep_data[2].data(), ep_data[3].data()};
+    tot = nc_plan_global_expert_pool(L, E, eb, avail, ep_ptrs, {}, slots, offs);
+    if (tot != avail) ok = false;
+    if (!(slots[0] > slots[3] && slots[3] >= 1)) ok = false;
+    for (int i = 0; i < L; ++i) {
+        for (int r = 1; r < (int)offs[(size_t)i].size(); ++r) {
+            if (offs[(size_t)i][(size_t)r] <= offs[(size_t)i][(size_t)(r - 1)]) ok = false;
+        }
+    }
+
+    std::printf("[%s] Global shared expert pool planner & balanced tail borrow: %s (skew slots=%d,%d,%d,%d)\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "MISMATCH",
+                slots[0], slots[1], slots[2], slots[3]);
+    return ok;
+}
+
+static bool test_kquant_moe_tc_grouped_parity() {
+    int dev = 0, maj = 0, min = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+    if (maj * 10 + min < 70) {
+        std::printf("[SKIP] K-quant MoE WMMA TC grouped parity: requires sm_70+\n");
+        return true;
+    }
+
+    auto make_fp16 = [](float f) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        uint32_t sign = (u >> 16) & 0x8000u;
+        int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = (u >> 13) & 0x3FFu;
+        return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+    };
+
+    auto sb_bytes = [](NcQuantType qt) -> size_t {
+        switch (qt) {
+            case NcQuantType::Q4_K: return 144u;
+            case NcQuantType::Q5_K: return 176u;
+            case NcQuantType::Q6_K: return 210u;
+            case NcQuantType::Q3_K: return 110u;
+            case NcQuantType::Q2_K: return 84u;
+            default: return 0u;
+        }
+    };
+
+    auto fill_kquant_buf = [&](std::vector<uint8_t>& buf, NcQuantType qt, int rows, int cols, std::mt19937& rng) {
+        const size_t sbb = sb_bytes(qt);
+        const size_t nsb = (size_t)rows * (size_t)(cols >> 8);
+        buf.resize(nsb * sbb);
+        const uint16_t d_f16 = make_fp16(0.015f);
+        const uint16_t dmin_f16 = make_fp16(0.007f);
+        for (size_t sb = 0; sb < nsb; ++sb) {
+            uint8_t* p = buf.data() + sb * sbb;
+            for (size_t i = 0; i < sbb; ++i) p[i] = (uint8_t)(rng() & 0xFFu);
+            if (qt == NcQuantType::Q4_K || qt == NcQuantType::Q5_K) {
+                std::memcpy(p + 0, &d_f16, 2);
+                std::memcpy(p + 2, &dmin_f16, 2);
+            } else if (qt == NcQuantType::Q6_K) {
+                std::memcpy(p + 208, &d_f16, 2);
+                for (int i = 0; i < 16; ++i) p[192 + i] = (uint8_t)(int8_t)((int)(rng() % 31) - 15);
+            } else if (qt == NcQuantType::Q3_K) {
+                std::memcpy(p + 108, &d_f16, 2);
+            } else if (qt == NcQuantType::Q2_K) {
+                std::memcpy(p + 80, &d_f16, 2);
+                std::memcpy(p + 82, &dmin_f16, 2);
+            }
+        }
+    };
+
+    struct Case { const char* name; NcQuantType w1; NcQuantType w2; };
+    const Case cases[] = {
+        {"Q4_K", NcQuantType::Q4_K, NcQuantType::Q4_K},
+        {"Q5_K", NcQuantType::Q5_K, NcQuantType::Q5_K},
+        {"Q6_K", NcQuantType::Q6_K, NcQuantType::Q6_K},
+        {"Q3_K", NcQuantType::Q3_K, NcQuantType::Q3_K},
+        {"Q2_K", NcQuantType::Q2_K, NcQuantType::Q2_K},
+        {"Q4_K+Q6_K", NcQuantType::Q4_K, NcQuantType::Q6_K},
+    };
+
+    const int T = 48, L = 768, I = 1024;
+    std::mt19937 rng(202604);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+    std::vector<uint16_t> h_lat((size_t)T * L);
+    for (auto& v : h_lat) v = f32_to_bf16(fdist(rng));
+
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    uint8_t *d_lq8 = nullptr, *d_glq8 = nullptr, *d_iq8 = nullptr;
+    float *d_acc_tc = nullptr, *d_acc_dp = nullptr, *d_wts = nullptr;
+    int32_t *d_toks = nullptr;
+    GpuExpertGroup* d_grps = nullptr;
+
+    cudaMalloc(&d_lat, h_lat.size() * 2);
+    cudaMalloc(&d_inter, (size_t)T * I * 2);
+    cudaMalloc(&d_lq8, (size_t)T * nc_act_img_col_bytes(L));
+    cudaMalloc(&d_glq8, (size_t)T * nc_act_img_col_bytes(L));
+    cudaMalloc(&d_iq8, (size_t)T * nc_act_img_col_bytes(I));
+    cudaMalloc(&d_acc_tc, (size_t)T * L * 4);
+    cudaMalloc(&d_acc_dp, (size_t)T * L * 4);
+    cudaMalloc(&d_toks, (size_t)T * 4);
+    cudaMalloc(&d_wts, (size_t)T * 4);
+    cudaMalloc(&d_grps, 2 * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+
+    std::vector<int32_t> h_toks(T);
+    std::vector<float> h_wts(T, 0.5f);
+    for (int i = 0; i < T; ++i) h_toks[i] = i;
+    cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice);
+
+    bool all_ok = true;
+    for (const auto& c : cases) {
+        std::vector<uint8_t> h_w1, h_w2;
+        fill_kquant_buf(h_w1, c.w1, 2 * I, L, rng);
+        fill_kquant_buf(h_w2, c.w2, 2 * L, I, rng);
+        const size_t w1_e = h_w1.size() / 2;
+        const size_t w2_e = h_w2.size() / 2;
+
+        uint8_t *d_w1 = nullptr, *d_w2 = nullptr;
+        cudaMalloc(&d_w1, h_w1.size());
+        cudaMalloc(&d_w2, h_w2.size());
+        cudaMemcpy(d_w1, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w2, h_w2.data(), h_w2.size(), cudaMemcpyHostToDevice);
+
+        GpuExpertGroup h_grps[2] = {};
+        for (int g = 0; g < 2; ++g) {
+            h_grps[g].w1_packed = d_w1 + g * w1_e;
+            h_grps[g].w2_packed = d_w2 + g * w2_e;
+            h_grps[g].tok_offset = g * (T / 2);
+            h_grps[g].count = T / 2;
+        }
+        cudaMemcpy(d_grps, h_grps, sizeof(h_grps), cudaMemcpyHostToDevice);
+
+        cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
+        cudaMemset(d_acc_dp, 0, (size_t)T * L * 4);
+        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, 2, T, d_toks, d_wts,
+                                      d_inter, d_lq8, d_glq8, d_iq8, d_acc_tc, L, I, 16.0f, nullptr, true);
+        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, 2, T, d_toks, d_wts,
+                                      d_inter, d_lq8, d_glq8, d_iq8, d_acc_dp, L, I, 16.0f, nullptr, false);
+        cudaDeviceSynchronize();
+
+        std::vector<float> out_tc((size_t)T * L), out_dp((size_t)T * L);
+        cudaMemcpy(out_tc.data(), d_acc_tc, out_tc.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(out_dp.data(), d_acc_dp, out_dp.size() * 4, cudaMemcpyDeviceToHost);
+
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < out_tc.size(); ++i) {
+            double a = out_tc[i], b = out_dp[i];
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+        bool ok = std::isfinite(cos_sim) && cos_sim > 0.9990;
+        if (!ok) all_ok = false;
+        std::printf("[%s] K-quant MoE WMMA TC grouped parity (%s, T=%d, L=%d, I=%d): cos=%.7f\n",
+                    ok ? "PASS/CHECK" : "FAIL", c.name, T, L, I, cos_sim);
+
+        cudaFree(d_w1);
+        cudaFree(d_w2);
+    }
+
+    cudaFree(d_lat); cudaFree(d_inter);
+    cudaFree(d_lq8); cudaFree(d_glq8); cudaFree(d_iq8);
+    cudaFree(d_acc_tc); cudaFree(d_acc_dp);
+    cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grps);
+    return all_ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -3601,6 +3796,8 @@ int main(int argc, char** argv) {
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
     ok &= test_prefill_borrow_planner();
+    ok &= test_global_expert_pool_planner();
+    ok &= test_kquant_moe_tc_grouped_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
