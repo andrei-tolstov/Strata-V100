@@ -466,6 +466,9 @@ struct GpuCtx {
     };
     std::vector<PpLentLayer>      pp_lent;
     std::vector<void*>            pp_saved_ptrs;
+    size_t                        pp_saved_fp8_deq_elems = 0;
+    void*                         pp_saved_gdp_wy = nullptr;
+    size_t                        pp_saved_gdp_wy_bytes = 0;
 
     template <class F>
     void for_each_row_ptr(F&& f) {
@@ -488,6 +491,7 @@ struct GpuCtx {
         }
         f(d_final_h);
         f(d_mtp_concat); f(d_mtp_x); f(d_mtp_res);
+        f(d_fp8_deq);
     }
 
     template <typename T>
@@ -1337,6 +1341,19 @@ struct NcEngine::Impl {
     }
 
     // ---- Prefill expert-cache borrowing (--prefill auto[:N], analogous to Qwen4) ----
+    static size_t fp8_deq_needed_elems(const GpuCtx& g, int T) {
+        const size_t max_q = std::max(g.max_fp8_elems, g.max_deq_elems);
+        const size_t f32_io_need = (size_t)2 * (size_t)T * g.max_linear_io;
+        if (nc_use_fp32_prefill(g.dev_id)) {
+            return (std::max(g.max_linear_elems, max_q) + (size_t)T * g.max_linear_io) * 2u;
+        } else if (!g.has_bf16_tc) {
+            return std::max(std::max(g.max_linear_elems, max_q) + (size_t)T * g.max_linear_io, f32_io_need);
+        } else if (max_q > 0) {
+            return std::max(max_q, f32_io_need);
+        }
+        return 0;
+    }
+
     static size_t carve_gpu_row_bufs(GpuCtx& g, const NcConfig& cfg, bool is_gguf, bool has_cold_stage,
                                      bool is_last_gpu, bool has_mtp, int T, uint8_t* base) {
         auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
@@ -1446,6 +1463,11 @@ struct NcEngine::Impl {
                 take(g.d_mtp_x,      (size_t)T * H, off);
                 take(g.d_mtp_res,    (size_t)T * H, off);
             }
+            off = align256(off);
+        }
+        const size_t deq_need = fp8_deq_needed_elems(g, T);
+        if (deq_need > g.fp8_deq_elems) {
+            take(g.d_fp8_deq, deq_need, off);
             off = align256(off);
         }
         return off;
@@ -1626,8 +1648,20 @@ struct NcEngine::Impl {
 
             g.pp_saved_ptrs.clear();
             g.for_each_row_ptr([&](auto*& p) { g.pp_saved_ptrs.push_back((void*)p); });
+            __nv_bfloat16* const old_fp8_deq = g.d_fp8_deq;
+            g.pp_saved_fp8_deq_elems = g.fp8_deq_elems;
+            g.pp_saved_gdp_wy        = g.d_gdp_wy;
+            g.pp_saved_gdp_wy_bytes  = g.gdp_wy_bytes;
             uint8_t* borrow_ptr = gpu_exp_pool_base(g, opts.elastic) + borrow_start;
             (void)carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, borrow_ptr);
+            const size_t deq_need = fp8_deq_needed_elems(g, chunk_T);
+            if (deq_need > g.pp_saved_fp8_deq_elems) {
+                g.fp8_deq_elems = deq_need;
+                if (g.pp_saved_gdp_wy == (void*)old_fp8_deq) {
+                    g.d_gdp_wy = g.d_fp8_deq;
+                    g.gdp_wy_bytes = deq_need * sizeof(__nv_bfloat16);
+                }
+            }
             g.pp_borrow_active = true;
         }
 
@@ -1657,6 +1691,9 @@ struct NcEngine::Impl {
                 ++idx;
             });
             g.pp_saved_ptrs.clear();
+            g.fp8_deq_elems = g.pp_saved_fp8_deq_elems;
+            g.d_gdp_wy      = g.pp_saved_gdp_wy;
+            g.gdp_wy_bytes  = g.pp_saved_gdp_wy_bytes;
 
             for (const auto& lent : g.pp_lent) {
                 MoeLayerWeights* mp = lent.mp;
