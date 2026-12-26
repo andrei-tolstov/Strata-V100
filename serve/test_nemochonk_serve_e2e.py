@@ -549,6 +549,12 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual(control, [1, 17, 18, 36, 37, 3, 4])             # <s> [SYSTEM_PROMPT] [/SYSTEM_PROMPT] [MODEL_SETTINGS] [/MODEL_SETTINGS] [INST] [/INST]: the template's own, once
             self.assertIn(evil, prompt)                                       # ... and the message's text is all there, as ordinary tokens
 
+    def test_vision_cli_flags_reach_the_mock_engine(self):
+        # Review finding 4: the mock's KNOWN list must track nc_main.cpp's vision flags.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS], extra_args=["--mmproj-cpu", "--vision-mode", "cpu"]) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(r["choices"][0]["message"]["content"], "ok")
+
     def test_model_names(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS]) as h:
             for name in ("nemochonk-ultra", "nemochonk", "nemochonk-nano-95b-a7b", "gpt-4"):

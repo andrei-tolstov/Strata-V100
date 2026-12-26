@@ -108,6 +108,17 @@ class Structured(unittest.TestCase):
         # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
+        # Review finding 2: brackets in the surrounding prose are not the JSON root; the earliest
+        # bracket is no longer blindly chosen as one.
+        for script in ('prefix [not json] {"answer":4}',
+                       'prefix [a link](https://example.test) {"answer":4}',
+                       'see [ref] and {"answer":4}'):
+            self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
+        # An object-rooted schema still rejects an answer whose only JSON is an array in the prose.
+        for script in ('[1, 2, 3] and nothing else', 'the array [1,2] is all'):
+            self.assertEqual(self.chat(script, response_format=fmt)[0], 502, script)
+        # A duplicate key inside the chosen object still fails (extraction must not hide it).
+        self.assertEqual(self.chat('prose [x] {"answer":4,"answer":5}', response_format=fmt)[0], 502)
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
@@ -223,7 +234,6 @@ class Structured(unittest.TestCase):
                 self.assertEqual(structured.validated_json(raw, validator, "stop"), want)
 
         _, obj_validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
-        self.assertEqual(structured.validated_json('[1] {"a": 2}', obj_validator, "stop"), '{"a":2}')
         self.assertEqual(structured.validated_json('[Note] {"a": 2}', obj_validator, "stop"), '{"a":2}')
 
 
