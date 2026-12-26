@@ -172,7 +172,7 @@ class MockProtocolTest(unittest.TestCase):
     """The mock speaks what nc_main.cpp --serve speaks (the engine lane compares its real output with this)."""
 
     def run_mock(self, stdin: str, *args):
-        done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4", *args], input=stdin, capture_output=True, text=True, timeout=30)
+        done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--prefill", "4", *args], input=stdin, capture_output=True, text=True, timeout=30)
         return done.stdout.splitlines()
 
     def test_start_lines_and_a_request(self):
@@ -197,7 +197,7 @@ class MockProtocolTest(unittest.TestCase):
     def test_the_predict_key_in_the_nc_fastmtp_form(self):
         import os
         env = {**os.environ, "NEMOCHONK_MOCK_PREDICT": "1"}
-        run = lambda stdin, e=env: subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4"], input=stdin, capture_output=True, text=True, timeout=30, env=e).stdout.splitlines()
+        run = lambda stdin, e=env: subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--prefill", "4"], input=stdin, capture_output=True, text=True, timeout=30, env=e).stdout.splitlines()
         out = run("GEN 8 predict=111,107,2 5,6,7\nQUIT\n")                            # the default reply is o k </s> = 111 107 2: all three come from the prediction
         done = [l for l in out if l.startswith("DONE")][0].split()
         self.assertEqual(len(done), 13)
