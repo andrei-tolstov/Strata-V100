@@ -167,7 +167,7 @@ def prepare_format(response_format, messages, with_tools=False, inject_prompt=Tr
     return messages, validator
 
 
-def _extract_json(text: str) -> str:
+def _extract_json(text: str, *, allow_array: bool = False) -> str:
     s = (text or "").strip()
     if not s:
         return ""
@@ -178,7 +178,7 @@ def _extract_json(text: str) -> str:
             if end != -1:
                 s = s[first + 1:end].strip()
     obj_i = s.find("{")
-    arr_i = s.find("[")
+    arr_i = s.find("[") if allow_array else -1
     if obj_i == -1 and arr_i == -1:
         return s
     if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
@@ -223,8 +223,15 @@ def validated_json(text, validator, finish):
 
     if finish != "stop":
         raise StructuredOutputError(f"structured output was incomplete (finish_reason={finish}); increase the output budget")
+    allow_array = isinstance(validator, _ObjectOrArray)
     try:
-        value = json.loads(_extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
+        try:
+            value = json.loads(_extract_json(text, allow_array=allow_array), object_pairs_hook=pairs, parse_constant=constant)
+        except ValueError:
+            if not allow_array:
+                raise
+            # Prose before an object may contain `[Note] {"a": 1}`: fall back to object extraction.
+            value = json.loads(_extract_json(text, allow_array=False), object_pairs_hook=pairs, parse_constant=constant)
         canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (ValueError, TypeError) as exc:
         raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc

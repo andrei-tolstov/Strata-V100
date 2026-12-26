@@ -1700,9 +1700,9 @@ class NemochonkOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False):
-        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True)
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=False)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self._dialect = nemochonk_dialect.NemochonkDialect(typed_calls=True)
         self.wrap_up = nemochonk_dialect.WRAP_UP
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
 
@@ -1714,34 +1714,29 @@ class NemochonkOutputParser(OutputParser):
     def clean(self) -> bool:
         return not self.buf and not self._dialect.buf and self._dialect.state in ("text", "think")
 
-    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+    def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
         out: list[Event] = []
-        saw = False
-        if self.state == "reasoning":
-            self.state = "content"
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
+            elif kind == "tool_call":
+                name, args_json = chunk
+                args = json.loads(args_json)
+                call = ToolCall(name=name, arguments=args)
+                if self.stream_tools:
+                    out.append(Event("tool_start", call=call))
+                    out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+                out.append(Event("tool_call", call=call))
             else:
-                saw = True
-                out.extend(super().feed(chunk))
-        if not saw:
-            out.extend(super().feed(""))
-        if self._dialect.in_think:
-            self.state = "reasoning"
+                out.append(Event("content", chunk))
+        self.state = "reasoning" if self._dialect.in_think else "content"
         return out
 
     def feed(self, delta: str) -> list[Event]:
         return self._dispatch(self._dialect.feed_channels(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
-        if self.state == "reasoning":
-            self.state = "content"
-        out.extend(super().finish(reason))
-        if self._dialect.in_think:
-            self.state = "reasoning"
-        return out
+        return self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
 
 
 def parser_for_template(template) -> type[OutputParser]:

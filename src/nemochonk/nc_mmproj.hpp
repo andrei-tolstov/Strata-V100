@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -128,7 +130,8 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
             for (int c = 0; c < 3; ++c) cfg.image_std[c] = (float)s->arr_f64[(size_t)c];
         }
     }
-    if (cfg.hidden_size <= 0 || cfg.head_count <= 0 || cfg.hidden_size % cfg.head_count != 0) {
+    if (cfg.hidden_size <= 0 || cfg.head_count <= 0 || cfg.hidden_size % cfg.head_count != 0 ||
+        (cfg.hidden_size / cfg.head_count) % 4 != 0) {
         err = "invalid mmproj hidden_size/head_count";
         return false;
     }
@@ -164,12 +167,13 @@ public:
     const NcMmprojConfig& config() const { return cfg_; }
 
     bool load(const std::string& path, int cuda_dev, std::string& err,
-              bool use_cpu = false, int cpu_threads = 0) {
+              int use_cpu_mode = -1, int cpu_threads = 0) {
         unload();
         cuda_dev_ = cuda_dev;
         const char* env_cpu = std::getenv("STRATA_MMPROJ_CPU");
-        if (!env_cpu) env_cpu = std::getenv("NC_MMPROJ_CPU");
-        use_cpu_ = use_cpu || (env_cpu && *env_cpu && std::atoi(env_cpu) != 0);
+        if (!env_cpu || !*env_cpu) env_cpu = std::getenv("NC_MMPROJ_CPU");
+        use_cpu_ = (use_cpu_mode >= 0) ? (use_cpu_mode != 0)
+                                       : (env_cpu && *env_cpu && std::atoi(env_cpu) != 0);
         cpu_threads_ = (cpu_threads > 0) ? cpu_threads
                        : std::max(1, (int)std::thread::hardware_concurrency());
         if (!gguf_.open(path, err)) return false;
@@ -322,18 +326,36 @@ public:
                 return;
             }
             std::atomic<int> next_idx{0};
+            std::mutex ex_mu;
+            std::exception_ptr first_ex;
             std::vector<std::thread> threads;
             threads.reserve((size_t)nt - 1u);
+            struct ThreadJoiner {
+                std::vector<std::thread>& ts;
+                ~ThreadJoiner() {
+                    for (auto& th : ts) {
+                        if (th.joinable()) th.join();
+                    }
+                }
+            } joiner{threads};
             auto worker = [&]() {
-                for (;;) {
-                    const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= count) break;
-                    fn(i);
+                try {
+                    for (;;) {
+                        const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= count) break;
+                        fn(i);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(ex_mu);
+                    if (!first_ex) first_ex = std::current_exception();
                 }
             };
             for (int t = 1; t < nt; ++t) threads.emplace_back(worker);
             worker();
-            for (auto& th : threads) th.join();
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
+            if (first_ex) std::rethrow_exception(first_ex);
         };
 
         // Patch embedding conv2d: [N, H] (multi-threaded CPU)
@@ -386,15 +408,20 @@ public:
             if (d_scores) { cudaFree(d_scores); d_scores = nullptr; }
             if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         };
+        struct GpuGuard {
+            decltype(free_gpu)& fn;
+            ~GpuGuard() { fn(); }
+        } gpu_guard{free_gpu};
         if (!run_cpu) {
-            cudaSetDevice(cuda_dev_);
             int cc_major = 8;
-            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_);
-            use_bf16_tc = (cc_major >= 8);
             const size_t max_w_elems = (size_t)std::max(H, F) * std::max(H, std::max(F, cfg_.projection_dim));
             const size_t max_act_elems = (size_t)N * std::max(H, F);
+            bool gpu_ready = (cudaSetDevice(cuda_dev_) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_) == cudaSuccess);
+            use_bf16_tc = (cc_major >= 8);
             const size_t elem_sz = use_bf16_tc ? 2u : 4u;
-            if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
+            if (!gpu_ready ||
+                cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
                 cudaMalloc(&d_w, max_w_elems * elem_sz) != cudaSuccess ||
                 cudaMalloc(&d_a, max_act_elems * elem_sz) != cudaSuccess ||
                 cudaMalloc(&d_b, max_act_elems * elem_sz) != cudaSuccess ||
@@ -404,6 +431,7 @@ public:
                 cudaMalloc(&d_oh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_scores, (size_t)N * N * sizeof(float)) != cudaSuccess) {
                 free_gpu();
+                (void)cudaGetLastError();
                 std::fprintf(stderr, "[mmproj] GPU temporary alloc failed, falling back to CPU vision encoder (%d threads)\n", n_thr);
                 run_cpu = true;
             }
@@ -413,7 +441,7 @@ public:
                               std::vector<float>& out) -> bool {
             std::vector<float> wf;
             if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
-            if ((int)wf.size() != out_d * in_d) {
+            if (wf.size() != (size_t)out_d * (size_t)in_d) {
                 err = "mmproj linear dim mismatch for " + tname;
                 return false;
             }
@@ -452,7 +480,7 @@ public:
             if (run_cpu) return cpu_linear(tname, in, rows, in_d, out_d, out);
             std::vector<float> wf;
             if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
-            if ((int)wf.size() != out_d * in_d) {
+            if (wf.size() != (size_t)out_d * (size_t)in_d) {
                 err = "mmproj linear dim mismatch for " + tname;
                 return false;
             }

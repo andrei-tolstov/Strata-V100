@@ -69,11 +69,12 @@ def is_nemochonk(cfg: dict | None) -> bool:
     if cfg.get("arch") == ARCH:
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+    return exe == REFERENCE or is_nemochonk_exe(exe)
 
 
 def is_nemochonk_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    base = _base(exe)
+    return base.startswith(EXE_PREFIX) or base in ("ncx", "ncx.exe")
 
 
 def is_nemochonk_model_path(path) -> bool:
@@ -141,10 +142,24 @@ def encode_path(path) -> str:
 
 
 def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
-    """The picture files of one request, in prompt order (serve/hy4_kind.write_images, with a folder of its own); used once the engine takes `image=` keys."""
+    """The picture files of one request, in prompt order, normalized for stb_image and written to `folder`."""
+    import hashlib
     import tempfile
-    from serve import hy4_kind
-    return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
+    out_dir = Path(folder) if folder is not None else Path(tempfile.gettempdir()) / "strata-nemochonk-images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    for src in sources:
+        if cancel is not None and cancel.is_set():
+            break
+        raw = normalize(load(src))
+        ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png"
+        dest = out_dir / (hashlib.sha256(raw).hexdigest()[:24] + ext)
+        if not dest.is_file():
+            tmp = out_dir / f".{dest.name}.{os.getpid()}.tmp"
+            tmp.write_bytes(raw)
+            os.replace(tmp, dest)
+        paths.append(str(dest))
+    return paths
 
 
 def _drop(args: list[str], flag: str) -> list[str]:

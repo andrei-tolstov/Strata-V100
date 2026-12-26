@@ -316,6 +316,29 @@ class TemplateTest(unittest.TestCase):
         self.assertFalse(p.reasoning_now)
         self.assertTrue(p.clean)
 
+    def test_backtick_and_literal_xml_do_not_break_nemochonk_parser(self):
+        def run_parse(text, size):
+            p = NemochonkOutputParser(thinking=True, tools=[t["function"] for t in WEATHER], stream_tools=True)
+            out = []
+            for i in range(0, len(text), size):
+                out.extend(p.feed(text[i:i + size]))
+            out.extend(p.finish("stop"))
+            return out
+
+        # Unpaired backtick / unclosed fence before [TOOL_CALLS] must not suppress the real call
+        ev = run_parse("Note `unclosed\n" + CALL, size=5)
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(calls[0].arguments, {"city": "Paris", "days": 3})
+        self.assertNotIn("<tool_call>", "".join(e.text for e in ev if e.kind == "content"))
+
+        # Literal XML <tool_call> in prose must stay plain content (not parsed as a real call)
+        prose = 'Example:\n<tool_call>\n<function=get_weather>\n<arguments>{"city": "X"}</arguments>\n</function>\n</tool_call>'
+        ev2 = run_parse(prose, size=7)
+        self.assertEqual([e.call for e in ev2 if e.kind == "tool_call"], [])
+        self.assertEqual("".join(e.text for e in ev2 if e.kind == "content"), prose)
+
 
 if __name__ == "__main__":
     unittest.main()

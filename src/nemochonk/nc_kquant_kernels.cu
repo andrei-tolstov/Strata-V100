@@ -14,6 +14,10 @@ namespace strata::nemochonk {
 
 namespace {
 
+__device__ __forceinline__ __half kq_f32_to_f16_clamped(float x) {
+    return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     return __bfloat162float(x);
@@ -1437,8 +1441,8 @@ k_q8_0_moe_w1_tc_grouped(
                 for (int u = 0; u < 4; ++u) {
                     const float f0 = __uint_as_float((p[u] & 0xFFFFu) << 16);
                     const float f1 = __uint_as_float(p[u] & 0xFFFF0000u);
-                    s_A[a_r][a_c + 2 * u + 0] = __float2half_rn(f0);
-                    s_A[a_r][a_c + 2 * u + 1] = __float2half_rn(f1);
+                    s_A[a_r][a_c + 2 * u + 0] = kq_f32_to_f16_clamped(f0);
+                    s_A[a_r][a_c + 2 * u + 1] = kq_f32_to_f16_clamped(f1);
                 }
 #endif
             } else {
@@ -1463,10 +1467,10 @@ k_q8_0_moe_w1_tc_grouped(
                     s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
                     s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
 #else
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = __float2half_rn(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = __float2half_rn(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = __float2half_rn(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = __float2half_rn(f3);
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_f16_clamped(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_f16_clamped(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_f16_clamped(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_f16_clamped(f3);
 #endif
                 }
             } else {
@@ -1568,8 +1572,8 @@ k_q8_0_moe_w2_tc_grouped(
                 for (int u = 0; u < 4; ++u) {
                     const float f0 = __uint_as_float((p[u] & 0xFFFFu) << 16);
                     const float f1 = __uint_as_float(p[u] & 0xFFFF0000u);
-                    s_A[a_r][a_c + 2 * u + 0] = __float2half_rn(f0);
-                    s_A[a_r][a_c + 2 * u + 1] = __float2half_rn(f1);
+                    s_A[a_r][a_c + 2 * u + 0] = kq_f32_to_f16_clamped(f0);
+                    s_A[a_r][a_c + 2 * u + 1] = kq_f32_to_f16_clamped(f1);
                 }
 #endif
             } else {
@@ -1594,10 +1598,10 @@ k_q8_0_moe_w2_tc_grouped(
                     s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_bf16(f2);
                     s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_bf16(f3);
 #else
-                    s_W[w_r][w_hf * 16 + u * 4 + 0] = __float2half_rn(f0);
-                    s_W[w_r][w_hf * 16 + u * 4 + 1] = __float2half_rn(f1);
-                    s_W[w_r][w_hf * 16 + u * 4 + 2] = __float2half_rn(f2);
-                    s_W[w_r][w_hf * 16 + u * 4 + 3] = __float2half_rn(f3);
+                    s_W[w_r][w_hf * 16 + u * 4 + 0] = kq_f32_to_f16_clamped(f0);
+                    s_W[w_r][w_hf * 16 + u * 4 + 1] = kq_f32_to_f16_clamped(f1);
+                    s_W[w_r][w_hf * 16 + u * 4 + 2] = kq_f32_to_f16_clamped(f2);
+                    s_W[w_r][w_hf * 16 + u * 4 + 3] = kq_f32_to_f16_clamped(f3);
 #endif
                 }
             } else {

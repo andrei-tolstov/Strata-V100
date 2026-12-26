@@ -1016,7 +1016,7 @@ struct NcEngine::Impl {
         if (cudaSetDevice(dev_id) != cudaSuccess) return false;
         for (int s = 0; s < 2; ++s) {
             if (!conv_stage[s]) {
-                if (cudaHostAlloc((void**)&conv_stage[s], kConvStageBytes, cudaHostAllocDefault) != cudaSuccess) {
+                if (cudaHostAlloc((void**)&conv_stage[s], kConvStageBytes, cudaHostAllocPortable) != cudaSuccess) {
                     free_conv_stage();
                     return false;
                 }
@@ -1087,25 +1087,44 @@ struct NcEngine::Impl {
             pend[s].active = false;
             return true;
         };
+        auto sync_all_pending = [&]() {
+            for (int s = 0; s < 2; ++s) {
+                if (!pend[s].active) continue;
+                if (pend[s].dev_id == conv_stage_dev) {
+                    (void)cudaEventSynchronize(conv_stage_ev[s]);
+                } else if (cudaSetDevice(pend[s].dev_id) == cudaSuccess) {
+                    (void)cudaStreamSynchronize(pend[s].stream);
+                }
+                pend[s].active = false;
+            }
+        };
         int slot = 0;
         for (const auto& x : xfers) {
             if (x.bytes == 0) continue;
-            if (cudaSetDevice(x.dev_id) != cudaSuccess) return false;
             size_t off = 0;
             while (off < x.bytes) {
                 const size_t n = std::min(kConvStageBytes, x.bytes - off);
-                if (!drain(slot)) return false;
+                if (!drain(slot)) { sync_all_pending(); return false; }
+                if (cudaSetDevice(x.dev_id) != cudaSuccess) { sync_all_pending(); return false; }
                 const uint8_t* src_dev = reinterpret_cast<const uint8_t*>(x.dev_ptr) + off;
-                if (cudaMemcpyAsync(conv_stage[slot], src_dev, n, cudaMemcpyDeviceToHost, x.stream) != cudaSuccess) return false;
+                if (cudaMemcpyAsync(conv_stage[slot], src_dev, n, cudaMemcpyDeviceToHost, x.stream) != cudaSuccess) {
+                    sync_all_pending();
+                    return false;
+                }
                 if (x.dev_id == conv_stage_dev) {
-                    if (cudaEventRecord(conv_stage_ev[slot], x.stream) != cudaSuccess) return false;
+                    if (cudaEventRecord(conv_stage_ev[slot], x.stream) != cudaSuccess) {
+                        sync_all_pending();
+                        return false;
+                    }
                 }
                 pend[slot] = Pending{true, x.dev_id, x.stream, x.host_ptr + off, n};
                 slot ^= 1;
                 off += n;
             }
         }
-        return drain(0) && drain(1);
+        if (!drain(0)) { sync_all_pending(); return false; }
+        if (!drain(1)) { sync_all_pending(); return false; }
+        return true;
     }
 
     bool conv_h2d_pipelined(const std::vector<ConvXfer>& xfers) {
@@ -1137,26 +1156,43 @@ struct NcEngine::Impl {
             pend[s].active = false;
             return true;
         };
+        auto sync_all_pending = [&]() {
+            for (int s = 0; s < 2; ++s) {
+                if (!pend[s].active) continue;
+                if (pend[s].dev_id == conv_stage_dev) {
+                    (void)cudaEventSynchronize(conv_stage_ev[s]);
+                } else if (cudaSetDevice(pend[s].dev_id) == cudaSuccess) {
+                    (void)cudaStreamSynchronize(pend[s].stream);
+                }
+                pend[s].active = false;
+            }
+        };
         int slot = 0;
         for (const auto& x : xfers) {
             if (x.bytes == 0) continue;
-            if (cudaSetDevice(x.dev_id) != cudaSuccess) return false;
             size_t off = 0;
             while (off < x.bytes) {
                 const size_t n = std::min(kConvStageBytes, x.bytes - off);
-                if (!wait_slot(slot)) return false;
+                if (!wait_slot(slot)) { sync_all_pending(); return false; }
                 std::memcpy(conv_stage[slot], x.host_ptr + off, n);
+                if (cudaSetDevice(x.dev_id) != cudaSuccess) { sync_all_pending(); return false; }
                 uint8_t* dst_dev = reinterpret_cast<uint8_t*>(x.dev_ptr) + off;
-                if (cudaMemcpyAsync(dst_dev, conv_stage[slot], n, cudaMemcpyHostToDevice, x.stream) != cudaSuccess) return false;
+                if (cudaMemcpyAsync(dst_dev, conv_stage[slot], n, cudaMemcpyHostToDevice, x.stream) != cudaSuccess) {
+                    sync_all_pending();
+                    return false;
+                }
                 if (x.dev_id == conv_stage_dev) {
-                    if (cudaEventRecord(conv_stage_ev[slot], x.stream) != cudaSuccess) return false;
+                    if (cudaEventRecord(conv_stage_ev[slot], x.stream) != cudaSuccess) {
+                        sync_all_pending();
+                        return false;
+                    }
                 }
                 pend[slot] = Pending{true, x.dev_id, x.stream};
                 slot ^= 1;
                 off += n;
             }
         }
-        if (!wait_slot(0) || !wait_slot(1)) return false;
+        if (!wait_slot(0) || !wait_slot(1)) { sync_all_pending(); return false; }
         for (auto& g : gpus) {
             if (cudaSetDevice(g.dev_id) != cudaSuccess || cudaStreamSynchronize(g.stream) != cudaSuccess) return false;
         }
@@ -2425,6 +2461,8 @@ struct NcEngine::Impl {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
         const bool use_gdp_t1_fused =
             gdp_t1_fused_on && T == 1 && !rec &&
+            cfg.gdp_n_qk_heads == cfg.gdp_n_v_heads &&
+            cfg.gdp_conv_kernel == 4 &&
             cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
             cfg.gdp_num_householder == 3;
 #else
@@ -3422,9 +3460,11 @@ void NcEngine::unload() {
         impl_->mtp.moe.promo_ev = nullptr;
     }
     if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
+    impl_->cpu_pool.reset();
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
     impl_->blocks.clear();
+    impl_->numa_placements.clear();
     impl_->gdp_states.clear();
     impl_->dsa_caches.clear();
     impl_->mtp = MtpWeights{};
@@ -3432,7 +3472,6 @@ void NcEngine::unload() {
     impl_->tok_emb_f32_tmp.clear();
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
-    impl_->cpu_pool.reset();
     impl_->st.close();
     impl_->gguf.close();
     impl_->mtp_gguf.close();
@@ -4843,6 +4882,36 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
 
         const size_t est_bytes = pc.total_bytes() + dsa_total + mtp_total;
         if (est_bytes > conv_budget_bytes) return;
+        if (protect_idx >= 0) {
+            if (opts_.conv_cache_slots <= 1) return;
+            if (impl_->parked_convs[(size_t)protect_idx].total_bytes() + est_bytes > conv_budget_bytes) return;
+        }
+
+        const auto tp0 = std::chrono::steady_clock::now();
+        pc.dsa_kv.resize(dsa_total);
+        std::vector<Impl::ConvXfer> d2h_xfers;
+        d2h_xfers.reserve((size_t)cfg_.num_dsa_layers * 3u + 3u);
+        size_t off = 0;
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            const auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            uint8_t* dst = pc.dsa_kv.data() + off;
+            d2h_xfers.push_back({g.dev_id, g.stream, dc.k_cache,     dst,             kc_b});
+            d2h_xfers.push_back({g.dev_id, g.stream, dc.v_cache,     dst + kc_b,      kc_b});
+            d2h_xfers.push_back({g.dev_id, g.stream, dc.idx_k_cache, dst + 2u * kc_b, ikc_b});
+            off += layer_b;
+        }
+        if (pc.mtp_pos > 0 && impl_->mtp.loaded) {
+            auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+            pc.mtp_kv.resize(mtp_total);
+            uint8_t* dst = pc.mtp_kv.data();
+            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.k_cache,     dst,                 mtp_kc_b});
+            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.v_cache,     dst + mtp_kc_b,      mtp_kc_b});
+            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.idx_k_cache, dst + 2u * mtp_kc_b, mtp_ikc_b});
+        }
+        if (!impl_->conv_d2h_pipelined(d2h_xfers)) return;
 
         // Prefix superseding: replace any existing slot belonging to the same conversation (same conv_id,
         // identical tokens, or >=95% prefix of pc.tokens) in-place without counting it as an LRU eviction.
@@ -4884,31 +4953,6 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             impl_->parked_evictions++;
         }
 
-        const auto tp0 = std::chrono::steady_clock::now();
-        pc.dsa_kv.resize(dsa_total);
-        std::vector<Impl::ConvXfer> d2h_xfers;
-        d2h_xfers.reserve((size_t)cfg_.num_dsa_layers * 3u + 3u);
-        size_t off = 0;
-        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-            const auto& bw = impl_->blocks[(size_t)b];
-            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
-            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-            const auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
-            uint8_t* dst = pc.dsa_kv.data() + off;
-            d2h_xfers.push_back({g.dev_id, g.stream, dc.k_cache,     dst,             kc_b});
-            d2h_xfers.push_back({g.dev_id, g.stream, dc.v_cache,     dst + kc_b,      kc_b});
-            d2h_xfers.push_back({g.dev_id, g.stream, dc.idx_k_cache, dst + 2u * kc_b, ikc_b});
-            off += layer_b;
-        }
-        if (pc.mtp_pos > 0 && impl_->mtp.loaded) {
-            auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
-            pc.mtp_kv.resize(mtp_total);
-            uint8_t* dst = pc.mtp_kv.data();
-            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.k_cache,     dst,                 mtp_kc_b});
-            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.v_cache,     dst + mtp_kc_b,      mtp_kc_b});
-            d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.idx_k_cache, dst + 2u * mtp_kc_b, mtp_ikc_b});
-        }
-        if (!impl_->conv_d2h_pipelined(d2h_xfers)) return;
         pc.lru_tick = ++impl_->parked_lru_clock;
         const size_t pb = pc.total_bytes();
         impl_->parked_bytes += pb;
@@ -5102,6 +5146,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         reset_state();
         impl_->active_conv_id = impl_->next_conv_id++;
         return 0;
+    }
+
+    if (conv_budget_bytes > 0 && cur_pos_ > best->pos && (cur_pos_ - best->pos) >= opts_.conv_cache_min_tokens) {
+        park_live(-1);
+        impl_->active_conv_id = impl_->next_conv_id++;
     }
 
     const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;

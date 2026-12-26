@@ -217,9 +217,14 @@ class Structured(unittest.TestCase):
             ('[{"a": 1}, {"b": 2}]', '[{"a":1},{"b":2}]'),
             ('```json\n[{"a": 1}, {"b": {"c": [3, 4]}}]\n```', '[{"a":1},{"b":{"c":[3,4]}}]'),
             ('Here is the JSON: {"nested": [{"x": 1}]} trailing', '{"nested":[{"x":1}]}'),
+            ('[Note] {"a": 1}', '{"a":1}'),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(structured.validated_json(raw, validator, "stop"), want)
+
+        _, obj_validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        self.assertEqual(structured.validated_json('[1] {"a": 2}', obj_validator, "stop"), '{"a":2}')
+        self.assertEqual(structured.validated_json('[Note] {"a": 2}', obj_validator, "stop"), '{"a":2}')
 
 
 if __name__ == "__main__":

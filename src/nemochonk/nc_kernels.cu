@@ -16,6 +16,10 @@
 
 namespace strata::nemochonk {
 
+__device__ __forceinline__ __half nc_f32_to_f16_clamped(float x) {
+    return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
 
@@ -2846,8 +2850,8 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-                s_K[jr][kc + 2 * u + 0] = __float2half_rn(f2.x);
-                s_K[jr][kc + 2 * u + 1] = __float2half_rn(f2.y);
+                s_K[jr][kc + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+                s_K[jr][kc + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
             }
         } else {
             *reinterpret_cast<uint4*>(&s_K[jr][kc]) = make_uint4(0u, 0u, 0u, 0u);
@@ -2873,8 +2877,8 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
                 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-                    s_Q[qr][kc + 2 * u + 0] = __float2half_rn(f2.x);
-                    s_Q[qr][kc + 2 * u + 1] = __float2half_rn(f2.y);
+                    s_Q[qr][kc + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+                    s_Q[qr][kc + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
                 }
             } else {
                 *reinterpret_cast<uint4*>(&s_Q[qr][kc]) = make_uint4(0u, 0u, 0u, 0u);
@@ -3644,8 +3648,8 @@ k_mqa_attn_wmma_f16(const __nv_bfloat16* __restrict__ q,
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-            s_Q[hr][d8 + 2 * u + 0] = __float2half_rn(f2.x);
-            s_Q[hr][d8 + 2 * u + 1] = __float2half_rn(f2.y);
+            s_Q[hr][d8 + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+            s_Q[hr][d8 + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
         }
     }
     for (int idx = tid; idx < 16 * 256; idx += 128) {
@@ -3671,8 +3675,8 @@ k_mqa_attn_wmma_f16(const __nv_bfloat16* __restrict__ q,
                     #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-                        s_KV[kr][d8 + 2 * u + 0] = __float2half_rn(f2.x);
-                        s_KV[kr][d8 + 2 * u + 1] = __float2half_rn(f2.y);
+                        s_KV[kr][d8 + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+                        s_KV[kr][d8 + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
                     }
                 } else {
                     *reinterpret_cast<uint4*>(&s_KV[kr][d8]) = make_uint4(0u, 0u, 0u, 0u);
@@ -3691,7 +3695,7 @@ k_mqa_attn_wmma_f16(const __nv_bfloat16* __restrict__ q,
                 const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
                 #pragma unroll
                 for (int j = 0; j < 32; ++j) {
-                    s_KV[kr][blk * 32 + j] = __float2half_rn(d * static_cast<float>(qs[j]));
+                    s_KV[kr][blk * 32 + j] = nc_f32_to_f16_clamped(d * static_cast<float>(qs[j]));
                 }
             } else {
                 #pragma unroll
@@ -4662,8 +4666,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                     #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-                        s_A[r][c + 2 * u + 0] = __float2half_rn(f2.x);
-                        s_A[r][c + 2 * u + 1] = __float2half_rn(f2.y);
+                        s_A[r][c + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+                        s_A[r][c + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
                     }
 #endif
                 } else {
@@ -4689,7 +4693,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
 #if __CUDA_ARCH__ >= 800
                             s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(wf);
 #else
-                            s_W[rr][half * 16 + u * 8 + b] = __float2half_rn(wf);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_f16_clamped(wf);
 #endif
                         }
                     }
@@ -4901,8 +4905,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                     #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         const float2 f2 = nc_bf162_to_f32x2_dev(words[u]);
-                        s_A[r][c + 2 * u + 0] = __float2half_rn(f2.x);
-                        s_A[r][c + 2 * u + 1] = __float2half_rn(f2.y);
+                        s_A[r][c + 2 * u + 0] = nc_f32_to_f16_clamped(f2.x);
+                        s_A[r][c + 2 * u + 1] = nc_f32_to_f16_clamped(f2.y);
                     }
 #endif
                 } else {
@@ -4927,7 +4931,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #if __CUDA_ARCH__ >= 800
                             s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(wf);
 #else
-                            s_W[rr][half * 16 + u * 8 + b] = __float2half_rn(wf);
+                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_f16_clamped(wf);
 #endif
                         }
                     }

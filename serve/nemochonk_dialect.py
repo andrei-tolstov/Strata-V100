@@ -100,12 +100,13 @@ def call_text(name: str, args_json: str) -> str:
 class NemochonkDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS):
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, typed_calls: bool = False):
         self.state = "text"          # text | think | name | args | array
         self.buf = ""
         self.name = ""
         self.calls = 0
         self.max_args_chars = max_args_chars
+        self._typed_calls = typed_calls
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
 
     # ------------------------------------------------------------------ the stream
@@ -286,7 +287,10 @@ class NemochonkDialect:
         return True
 
     def _emit(self, out: list, args_json: str) -> None:
-        out.append(("content", call_text(self.name, args_json)))
+        if self._typed_calls:
+            out.append(("tool_call", (self.name.strip(), args_json)))
+        else:
+            out.append(("content", call_text(self.name, args_json)))
         self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
 
@@ -322,7 +326,11 @@ class NemochonkDialect:
                 if not isinstance(args, dict):
                     out.append(("content", ""))
                     continue
-            out.append(("content", call_text(x["name"], json.dumps(args, ensure_ascii=False))))
+            args_str = json.dumps(args, ensure_ascii=False)
+            if self._typed_calls:
+                out.append(("tool_call", (x["name"].strip(), args_str)))
+            else:
+                out.append(("content", call_text(x["name"], args_str)))
             self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
         return True

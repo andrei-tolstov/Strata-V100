@@ -48,7 +48,7 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
-    bool   mmproj_cpu        = false;   // --mmproj-cpu / --vision-mode cpu: run vision encoder on CPU (0 VRAM)
+    int    mmproj_cpu        = -1;      // --mmproj-cpu / --vision-mode cpu|gpu (-1=auto/env, 0=gpu, 1=cpu)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string numa_policy;            // --numa-policy auto|isolate|sharded|mirror (default: NCX_NUMA_POLICY / STRATA_NUMA_POLICY)
     int numa_node = -1;                 // --numa-node N: primary NUMA node override (-1 = auto from GPU 0 PCI)
