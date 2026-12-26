@@ -193,7 +193,7 @@ def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
     return s[start:]
 
 
-def _extract_json(text: str) -> str:
+def _extract_json(text: str, *, allow_array: bool = True) -> str:
     s = (text or "").strip()
     if not s:
         return ""
@@ -203,9 +203,9 @@ def _extract_json(text: str) -> str:
             end = s.find("```", first + 1)
             if end != -1:
                 s = s[first + 1:end].strip()
-    # Try every "{" and "[" candidate in order of appearance and take the first span that parses as JSON.
-    # Prose around the answer may itself contain brackets ("a [link](url) {"a":1}"), so the earliest
-    # bracket is not necessarily the root; validating each candidate keeps both roots and prose safe.
+    # Try every allowed opener ("{" and, when arrays are permitted, "[") in order of appearance and take the
+    # first span that parses as valid JSON. Prose around the answer may contain brackets ("a [link](url) {"a":1}"
+    # or "ref [9] {"a":1}"), so restricting object-only validators to "{" keeps both roots and prose safe.
     def _reject(value):
         raise ValueError(f"invalid JSON constant: {value}")
 
@@ -217,8 +217,9 @@ def _extract_json(text: str) -> str:
             obj[key] = value
         return obj
 
+    openers = "{[" if allow_array else "{"
     for start, ch in enumerate(s):
-        if ch not in "{[":
+        if ch not in openers:
             continue
         open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
         candidate = _scan_balanced(s, start, open_ch, close_ch)
@@ -227,9 +228,9 @@ def _extract_json(text: str) -> str:
         except ValueError:
             continue
         return candidate
-    # Nothing parsed: fall back to the earliest bracket span (its error surfaces through json.loads).
+    # Nothing parsed: fall back to the earliest allowed bracket span (its error surfaces through json.loads).
     obj_i = s.find("{")
-    arr_i = s.find("[")
+    arr_i = s.find("[") if allow_array else -1
     if obj_i == -1 and arr_i == -1:
         return s
     if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
@@ -251,8 +252,9 @@ def validated_json(text, validator, finish):
 
     if finish != "stop":
         raise StructuredOutputError(f"structured output was incomplete (finish_reason={finish}); increase the output budget")
+    allow_array = isinstance(validator, _ObjectOrArray)
     try:
-        value = json.loads(_extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
+        value = json.loads(_extract_json(text, allow_array=allow_array), object_pairs_hook=pairs, parse_constant=constant)
         canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (ValueError, TypeError) as exc:
         raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc

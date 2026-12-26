@@ -234,6 +234,8 @@ class Structured(unittest.TestCase):
                 self.assertEqual(structured.validated_json(raw, validator, "stop"), want)
 
         _, obj_validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        self.assertEqual(structured.validated_json('[1] {"a": 2}', obj_validator, "stop"), '{"a":2}')
+        self.assertEqual(structured.validated_json('x [9] {"answer":4}', obj_validator, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('[Note] {"a": 2}', obj_validator, "stop"), '{"a":2}')
 
 
