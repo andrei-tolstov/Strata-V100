@@ -486,6 +486,8 @@ struct GpuCtx {
         for (int bi = 0; bi < COLD_STAGE_BUFS; ++bi) {
             f(d_cold_groups[bi]); f(d_cold_tok[bi]); f(d_cold_wt[bi]);
         }
+        f(d_final_h);
+        f(d_mtp_concat); f(d_mtp_x); f(d_mtp_res);
     }
 
     template <typename T>
@@ -1336,7 +1338,7 @@ struct NcEngine::Impl {
 
     // ---- Prefill expert-cache borrowing (--prefill auto[:N], analogous to Qwen4) ----
     static size_t carve_gpu_row_bufs(GpuCtx& g, const NcConfig& cfg, bool is_gguf, bool has_cold_stage,
-                                     int T, uint8_t* base) {
+                                     bool is_last_gpu, bool has_mtp, int T, uint8_t* base) {
         auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
         size_t off = 0;
         auto take = [&](auto*& dst, size_t count, size_t& cursor) {
@@ -1437,6 +1439,15 @@ struct NcEngine::Impl {
             }
         }
         off = align256(std::max(dense_off, moe_off));
+        if (is_last_gpu) {
+            take(g.d_final_h, (size_t)T * H, off);
+            if (has_mtp) {
+                take(g.d_mtp_concat, (size_t)T * 2 * H, off);
+                take(g.d_mtp_x,      (size_t)T * H, off);
+                take(g.d_mtp_res,    (size_t)T * H, off);
+            }
+            off = align256(off);
+        }
         return off;
     }
 
@@ -1539,7 +1550,7 @@ struct NcEngine::Impl {
         const int chunk_T = nc_plan_prefill_borrow_chunk(
             n_tokens, opts.max_chunk, auto_cap, min_avail,
             [&](int cand_T) -> size_t {
-                return carve_gpu_row_bufs(gpus[0], cfg, is_gguf, any_cold, cand_T, nullptr);
+                return carve_gpu_row_bufs(gpus.back(), cfg, is_gguf, any_cold, true, mtp.loaded, cand_T, nullptr);
             });
         if (chunk_T <= opts.max_chunk) return opts.max_chunk;
 
@@ -1552,7 +1563,9 @@ struct NcEngine::Impl {
         int total_live_before = 0;
         size_t borrowed_bytes = 0;
 
-        for (auto& g : gpus) {
+        for (size_t gi = 0; gi < gpus.size(); ++gi) {
+            auto& g = gpus[gi];
+            const bool is_last_gpu = (gi + 1 == gpus.size());
             if (cudaSetDevice(g.dev_id) != cudaSuccess) {
                 pp_borrow_end(cfg, opts);
                 return opts.max_chunk;
@@ -1577,7 +1590,7 @@ struct NcEngine::Impl {
                 }
             }
 
-            const size_t need_b = carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, chunk_T, nullptr);
+            const size_t need_b = carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, nullptr);
             const size_t live_b = gpu_exp_pool_live_bytes(g, opts.elastic);
             const size_t borrow_start = (live_b - need_b) & ~size_t(255u);
             borrowed_bytes = std::max(borrowed_bytes, live_b - borrow_start);
@@ -1614,7 +1627,7 @@ struct NcEngine::Impl {
             g.pp_saved_ptrs.clear();
             g.for_each_row_ptr([&](auto*& p) { g.pp_saved_ptrs.push_back((void*)p); });
             uint8_t* borrow_ptr = gpu_exp_pool_base(g, opts.elastic) + borrow_start;
-            (void)carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, chunk_T, borrow_ptr);
+            (void)carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, borrow_ptr);
             g.pp_borrow_active = true;
         }
 
