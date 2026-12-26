@@ -116,6 +116,7 @@ endif()
 
 list(APPEND _nc_core_srcs
   ${CMAKE_CURRENT_SOURCE_DIR}/vendor/suffix_drafter.cpp
+  ${_engine_root}/src/spec/draft_policy.cpp
   ${_engine_root}/src/kernels/cpu/numa.cpp
 )
 add_library(nemochonk_core STATIC ${_nc_core_srcs})

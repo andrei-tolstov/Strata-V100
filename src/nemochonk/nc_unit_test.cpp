@@ -4008,6 +4008,188 @@ static bool test_milestone4_fused_and_qil() {
     return ok;
 }
 
+static bool test_milestone5_gdp_inplace_and_fast_topk() {
+    std::mt19937 rng(550055);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+    bool ok = true;
+
+    // 1. In-place strided GDP prefill vs split6 + conv1d + recurrence + o_norm (T=260, both ST and GGUF/hh_outer)
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool prebaked = (mode == 1);
+        const bool hh_outer = (mode == 1);
+        const int T = (mode == 0) ? 77 : 260;
+        const int H = 24, dq = 3072, dk = 9216, dv = 4608, dg = 1536, dd = 24, db = 72;
+        const int FUSED = 18528;
+
+        std::vector<uint16_t> h_fused((size_t)T * FUSED);
+        std::vector<uint16_t> h_qw((size_t)dq * 4), h_kw((size_t)dk * 4), h_vw((size_t)dv * 4), h_onw(dg);
+        std::vector<uint16_t> h_qs((size_t)dq * 3), h_ks((size_t)dk * 3), h_vs((size_t)dv * 3);
+        std::vector<float> h_A(H), h_dt(H), h_ssm((size_t)H * 64 * 128);
+        for (auto& x : h_fused) x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_qw)    x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_kw)    x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_vw)    x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_onw)   x = f32_to_bf16(0.5f + std::abs(fdist(rng)));
+        for (auto& x : h_qs)    x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_ks)    x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_vs)    x = f32_to_bf16(fdist(rng));
+        for (int h = 0; h < H; ++h) {
+            h_A[h] = prebaked ? -std::exp(-2.0f + 0.05f * h) : (-2.0f + 0.05f * h);
+            h_dt[h] = -0.3f + 0.02f * h;
+        }
+        for (auto& x : h_ssm) x = fdist(rng) * 0.2f;
+
+        __nv_bfloat16 *d_fused, *d_q, *d_k, *d_v, *d_g, *d_d, *d_b;
+        __nv_bfloat16 *d_qc, *d_kc, *d_vc, *d_qw, *d_kw, *d_vw, *d_onw;
+        __nv_bfloat16 *d_qs1, *d_ks1, *d_vs1, *d_qs2, *d_ks2, *d_vs2;
+        __nv_bfloat16 *d_o1, *d_o2, *d_on1, *d_on2, *d_halo;
+        float *d_A, *d_dt, *d_ssm1, *d_ssm2;
+
+        cudaMalloc(&d_fused, h_fused.size() * 2);
+        cudaMalloc(&d_q, (size_t)T * dq * 2); cudaMalloc(&d_k, (size_t)T * dk * 2); cudaMalloc(&d_v, (size_t)T * dv * 2);
+        cudaMalloc(&d_g, (size_t)T * dg * 2); cudaMalloc(&d_d, (size_t)T * dd * 2); cudaMalloc(&d_b, (size_t)T * db * 2);
+        cudaMalloc(&d_qc, (size_t)T * dq * 2); cudaMalloc(&d_kc, (size_t)T * dk * 2); cudaMalloc(&d_vc, (size_t)T * dv * 2);
+        cudaMalloc(&d_qw, h_qw.size() * 2); cudaMalloc(&d_kw, h_kw.size() * 2); cudaMalloc(&d_vw, h_vw.size() * 2);
+        cudaMalloc(&d_onw, dg * 2);
+        cudaMalloc(&d_qs1, h_qs.size() * 2); cudaMalloc(&d_ks1, h_ks.size() * 2); cudaMalloc(&d_vs1, h_vs.size() * 2);
+        cudaMalloc(&d_qs2, h_qs.size() * 2); cudaMalloc(&d_ks2, h_ks.size() * 2); cudaMalloc(&d_vs2, h_vs.size() * 2);
+        cudaMalloc(&d_o1, (size_t)T * dg * 2); cudaMalloc(&d_o2, (size_t)T * dg * 2);
+        cudaMalloc(&d_on1, (size_t)T * dg * 2); cudaMalloc(&d_on2, (size_t)T * dg * 2);
+        cudaMalloc(&d_halo, (size_t)((T + 255) / 256) * 3 * 16896 * 2);
+        cudaMalloc(&d_A, H * 4); cudaMalloc(&d_dt, H * 4);
+        cudaMalloc(&d_ssm1, h_ssm.size() * 4); cudaMalloc(&d_ssm2, h_ssm.size() * 4);
+
+        cudaMemcpy(d_fused, h_fused.data(), h_fused.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qw, h_qw.data(), h_qw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vw, h_vw.data(), h_vw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_onw, h_onw.data(), dg * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qs1, h_qs.data(), h_qs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ks1, h_ks.data(), h_ks.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vs1, h_vs.data(), h_vs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qs2, h_qs.data(), h_qs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ks2, h_ks.data(), h_ks.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vs2, h_vs.data(), h_vs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_A, h_A.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dt, h_dt.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ssm1, h_ssm.data(), h_ssm.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ssm2, h_ssm.data(), h_ssm.size() * 4, cudaMemcpyHostToDevice);
+
+        // Reference path
+        nc_split_6_bf16(d_fused, d_q, dq, d_k, dk, d_v, dv, d_g, dg, d_d, dd, d_b, db, T, nullptr);
+        nc_gdp_conv1d_silu_qkv(d_q, d_qc, d_qs1, d_qw, dq, d_k, d_kc, d_ks1, d_kw, dk, d_v, d_vc, d_vs1, d_vw, dv, T, nullptr);
+        nc_gdp_recurrence(d_qc, d_kc, d_vc, d_d, d_b, d_A, d_dt, d_ssm1, d_o1, T, H, 128, 64, 3, -5.0f, nullptr, nullptr, prebaked, hh_outer);
+        nc_gdp_o_norm_gated(d_o1, d_g, d_onw, d_on1, T, H, 64, 1e-5f, nullptr);
+
+        // New in-place strided prefill path (modifies d_fused in place)
+        nc_gdp_prefill_inplace_fused(d_fused, d_qs2, d_qw, d_ks2, d_kw, d_vs2, d_vw, d_halo,
+                                     d_A, d_dt, d_ssm2, d_o2, d_onw, d_on2,
+                                     T, H, -5.0f, 1e-5f, nullptr, prebaked, hh_outer);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> o1((size_t)T * dg), o2((size_t)T * dg);
+        std::vector<float> s1(h_ssm.size()), s2(h_ssm.size());
+        cudaMemcpy(o1.data(), d_on1, o1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o2.data(), d_on2, o2.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s1.data(), d_ssm1, s1.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s2.data(), d_ssm2, s2.size() * 4, cudaMemcpyDeviceToHost);
+
+        double d_o = 0, na_o = 0, nb_o = 0, d_s = 0, na_s = 0, nb_s = 0;
+        for (size_t i = 0; i < o1.size(); ++i) {
+            double a = bf16_to_f32(o1[i]), b = bf16_to_f32(o2[i]);
+            d_o += a * b; na_o += a * a; nb_o += b * b;
+        }
+        for (size_t i = 0; i < s1.size(); ++i) {
+            double a = s1[i], b = s2[i];
+            d_s += a * b; na_s += a * a; nb_s += b * b;
+        }
+        double ocos = d_o / (std::sqrt(na_o * nb_o) + 1e-12);
+        double scos = d_s / (std::sqrt(na_s * nb_s) + 1e-12);
+        bool pass = (ocos > 0.9999 && scos > 0.99999);
+        if (!pass) ok = false;
+        std::printf("[%s] GDP In-Place Strided Prefill (mode=%s, T=%d): out_cos=%.7f ssm_cos=%.7f\n",
+                    pass ? "PASS/CHECK" : "FAIL", prebaked ? "GGUF/hh_outer" : "ST", T, ocos, scos);
+
+        cudaFree(d_fused); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g); cudaFree(d_d); cudaFree(d_b);
+        cudaFree(d_qc); cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_qw); cudaFree(d_kw); cudaFree(d_vw); cudaFree(d_onw);
+        cudaFree(d_qs1); cudaFree(d_ks1); cudaFree(d_vs1); cudaFree(d_qs2); cudaFree(d_ks2); cudaFree(d_vs2);
+        cudaFree(d_o1); cudaFree(d_o2); cudaFree(d_on1); cudaFree(d_on2); cudaFree(d_halo);
+        cudaFree(d_A); cudaFree(d_dt); cudaFree(d_ssm1); cudaFree(d_ssm2);
+    }
+
+    // 2. Fast deterministic Top-K (k_dsa_topk_det_fast): exact ascending order & lowest-index tie-breaking
+    {
+        const int T = 4, idx_h = 4, idx_d = 128, topk = 256, pos_start = 4096;
+        const int max_kv = pos_start + T;
+        std::vector<uint16_t> h_q((size_t)T * idx_h * idx_d), h_w((size_t)T * idx_h), h_k((size_t)max_kv * idx_d);
+        for (auto& x : h_q) x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_w) x = f32_to_bf16(0.5f + std::abs(fdist(rng)));
+        for (auto& x : h_k) x = f32_to_bf16(fdist(rng));
+
+        __nv_bfloat16 *d_q, *d_w, *d_k;
+        float *d_sc;
+        int32_t *d_tk;
+        cudaMalloc(&d_q, h_q.size() * 2); cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_k, h_k.size() * 2);
+        cudaMalloc(&d_sc, (size_t)T * max_kv * 4); cudaMalloc(&d_tk, (size_t)T * topk * 4);
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_dsa_indexer_topk(d_q, d_w, d_k, d_sc, d_tk, pos_start, T, idx_h, idx_d, topk, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<float> sc((size_t)T * max_kv);
+        std::vector<int32_t> tk((size_t)T * topk);
+        cudaMemcpy(sc.data(), d_sc, sc.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(tk.data(), d_tk, tk.size() * 4, cudaMemcpyDeviceToHost);
+
+        int bad = 0;
+        for (int t = 0; t < T; ++t) {
+            const int kv_len = pos_start + t + 1;
+            std::vector<int32_t> ref(kv_len);
+            for (int j = 0; j < kv_len; ++j) ref[j] = j;
+            const float* row = sc.data() + (size_t)t * max_kv;
+            std::partial_sort(ref.begin(), ref.begin() + topk, ref.end(), [&](int a, int b) {
+                if (row[a] != row[b]) return row[a] > row[b];
+                return a < b;
+            });
+            ref.resize(topk);
+            std::sort(ref.begin(), ref.end());
+            for (int i = 0; i < topk; ++i) {
+                if (tk[(size_t)t * topk + i] != ref[(size_t)i]) bad++;
+            }
+        }
+        if (bad != 0) ok = false;
+        std::printf("[%s] Fast deterministic Top-K (T=%d, kv=%d, K=%d): mismatch=%d\n",
+                    bad == 0 ? "PASS/CHECK" : "FAIL", T, max_kv, topk, bad);
+        cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc); cudaFree(d_tk);
+    }
+
+    return ok;
+}
+
+#include "strata/spec/draft_policy.hpp"
+
+static bool test_milestone6_draft_policy() {
+    strata::spec::DraftPolicy pol(6, 0.03);
+    // Warm up MTP (t=4, ~2.5 tokens/round at 40ms) vs lookup (long match=12, 4/4 accepted at 45ms)
+    for (int i = 0; i < 12; ++i) {
+        pol.observe(false, 4, 2, 0, 40.0);
+        pol.observe(true, 5, 4, 12, 45.0);
+    }
+    auto p_good = pol.choose(4, 4, 12);
+    // Short match=3 with 0/4 accepted at 50ms -> policy should reject lookup and prefer MTP
+    for (int i = 0; i < 12; ++i) {
+        pol.observe(true, 5, 0, 3, 50.0);
+    }
+    auto p_bad = pol.choose(4, 4, 3);
+    bool ok = (p_good.lookup && p_good.t >= 4 && !p_bad.lookup && p_bad.t == 4);
+    std::printf("[%s] Cost-based DraftPolicy (good_match=%d/t=%d, bad_match=%d/t=%d): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", (int)p_good.lookup, p_good.t, (int)p_bad.lookup, p_bad.t,
+                ok ? "OK" : "MISMATCH");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -4067,6 +4249,8 @@ int main(int argc, char** argv) {
     ok &= test_kquant_moe_tc_grouped_parity();
     ok &= test_dsa_cuda_graph_device_pos();
     ok &= test_milestone4_fused_and_qil();
+    ok &= test_milestone5_gdp_inplace_and_fast_topk();
+    ok &= test_milestone6_draft_policy();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -6,6 +6,7 @@
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/draft_policy.hpp"
 #include "strata/kernels/cpu/numa.hpp"
 
 #include <algorithm>
@@ -197,6 +198,7 @@ struct MoeLayerWeights {
     std::vector<int> slot_to_expert;
     std::vector<uint64_t> slot_last_use;
     std::vector<uint32_t> expert_hits;
+    std::vector<uint32_t> pp_hits;
     std::vector<uint64_t> profile_hits;
     uint64_t lru_clock = 0;
     uint64_t heat_rows = 0;
@@ -1322,6 +1324,8 @@ struct NcEngine::Impl {
     }
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
+    std::unique_ptr<strata::spec::DraftPolicy>   draft_policy;
+    int gdp_hist_slots = 6;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
@@ -1670,6 +1674,7 @@ struct NcEngine::Impl {
             g.pp_lent.clear();
             for (size_t i = 0; i < g.exp_pool_moes.size(); ++i) {
                 MoeLayerWeights* mp = g.exp_pool_moes[i];
+                mp->pp_hits.assign(mp->slices.size(), 0u);
                 const size_t off_b = g.exp_pool_off[i];
                 const size_t eb = mp->eb.total();
                 total_live_before += mp->vram_slots;
@@ -1751,14 +1756,45 @@ struct NcEngine::Impl {
             g.d_gdp_wy      = g.pp_saved_gdp_wy;
             g.gdp_wy_bytes  = g.pp_saved_gdp_wy_bytes;
 
+            static const int pp_promote_max = []() {
+                const char* e = std::getenv("STRATA_PREFILL_PROMOTE");
+                return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+            }();
+            int pp_promoted = 0;
             for (const auto& lent : g.pp_lent) {
                 MoeLayerWeights* mp = lent.mp;
                 const size_t eb = mp->eb.total();
                 mp->vram_slots = lent.old_vram_slots;
+                std::vector<int> hot_cands;
+                if (pp_promote_max > 0 && !mp->pp_hits.empty() && !lent.slots.empty()) {
+                    std::vector<std::pair<uint32_t, int>> ranked;
+                    ranked.reserve(mp->pp_hits.size());
+                    for (int e = 0; e < (int)mp->pp_hits.size(); ++e) {
+                        if (mp->pp_hits[(size_t)e] > 0 && mp->expert_to_slot[(size_t)e] < 0) {
+                            ranked.emplace_back(mp->pp_hits[(size_t)e], e);
+                        }
+                    }
+                    const size_t want = std::min(ranked.size(), lent.slots.size());
+                    if (want > 0) {
+                        std::partial_sort(ranked.begin(), ranked.begin() + (ptrdiff_t)want, ranked.end(),
+                                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                        hot_cands.reserve(want);
+                        for (size_t i = 0; i < want; ++i) hot_cands.push_back(ranked[i].second);
+                    }
+                }
+                size_t hot_i = 0;
                 for (const auto& ls : lent.slots) {
                     const int s = ls.slot;
-                    const int eid = ls.eid;
+                    int eid = ls.eid;
+                    if (pp_promoted < pp_promote_max && hot_i < hot_cands.size()) {
+                        const int cand = hot_cands[hot_i++];
+                        if (mp->expert_to_slot[(size_t)cand] < 0) {
+                            eid = cand;
+                            ++pp_promoted;
+                        }
+                    }
                     if (eid < 0 || eid >= (int)mp->slices.size() || !mp->host_arena) continue;
+                    if (mp->expert_to_slot[(size_t)eid] >= 0) continue;
                     const auto& sl = mp->slices[(size_t)eid];
                     if (sl.w1_off + eb > mp->host_arena_bytes) continue;
                     uint8_t* dst = mp->gpu_slot_base(s, mp->eb);
@@ -1774,6 +1810,9 @@ struct NcEngine::Impl {
             (void)cudaStreamSynchronize(g.copy_stream);
             g.pp_lent.clear();
             g.pp_borrow_active = false;
+            if (!opts.quiet && pp_promoted > 0) {
+                std::fprintf(stderr, "[nc] prefill promote: placed %d hot prompt experts into restored tail slots\n", pp_promoted);
+            }
         }
         if (!opts.quiet && total_restored > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2932,8 +2971,33 @@ struct NcEngine::Impl {
             x_q8 = g.d_act_q8;
         }
 
+        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+        static const bool gdp_inplace_prefill_on = []() {
+            const char* e = std::getenv("STRATA_GDP_INPLACE_PREFILL");
+            return !(e && *e && std::atoi(e) == 0);
+        }();
+        const bool use_gdp_inplace_prefill =
+            gdp_inplace_prefill_on && T >= 16 && !rec && w.fused_in_mode == 6 &&
+            cfg.gdp_n_v_heads == 24 && cfg.gdp_n_qk_heads == 24 &&
+            cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+            cfg.gdp_num_householder == 3 && cfg.gdp_conv_kernel == 4 &&
+            (dq + dk + dv + dg + dd + db == 18528) && g.d_gdp_k_c != nullptr;
+
         if (w.fused_in_mode == 6) {
             nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            if (use_gdp_inplace_prefill) {
+                nc_gdp_prefill_inplace_fused(g.d_gdp_fused,
+                                             st.q_conv, w.q_conv1d,
+                                             st.k_conv, w.k_conv1d,
+                                             st.v_conv, w.v_conv1d,
+                                             g.d_gdp_k_c,
+                                             w.A_log, w.dt_bias, st.ssm,
+                                             g.d_gdp_o, w.o_norm, g.d_gdp_onorm,
+                                             T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps,
+                                             g.stream, cfg.is_gguf, cfg.gdp_hh_outer);
+                nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                return;
+            }
             if (T == 1) {
                 p_q = g.d_gdp_fused;
                 p_k = p_q + dq;
@@ -2968,8 +3032,6 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, w.w_decay, g.d_gdp_decay, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
-
-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
         static const bool gdp_t1_fused_on = []() {
             const char* e = std::getenv("STRATA_GDP_T1_FUSED");
             return !(e && *e && std::atoi(e) == 0);
@@ -3326,6 +3388,7 @@ struct NcEngine::Impl {
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                    if (g.pp_borrow_active && (size_t)e < m.pp_hits.size()) m.pp_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -3821,15 +3884,25 @@ struct NcEngine::Impl {
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
         if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
+            static const uint64_t adapt_lag = []() -> uint64_t {
+                const char* e = std::getenv("STRATA_ADAPT_LAG");
+                return (e && *e) ? (uint64_t)std::max(0, std::atoi(e)) : 40ULL;
+            }();
+            static const bool adapt_nowait = []() {
+                const char* e = std::getenv("STRATA_ADAPT_NOWAIT");
+                return !(e && *e && std::atoi(e) == 0);
+            }();
             const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
-                                                   : std::min(plan.pre_chunk_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
+                                                   : std::min(plan.pre_chunk_lru, m.lru_clock > adapt_lag ? (m.lru_clock - adapt_lag) : 0);
             int launched = 0;
             for (int ci = 0; ci < max_b; ++ci) {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (g.h_promo_ring[ri] == nullptr) break;
+                if (adapt_nowait && cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (!adapt_nowait) cudaEventSynchronize(g.promo_ring_ev[ri]);
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
@@ -4564,10 +4637,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 if (opts.load_mtp || opts.lookup_min_match > 0) {
-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                    const char* he = std::getenv("STRATA_GDP_HIST_SLOTS");
+                    if (he && *he) {
+                        impl_->gdp_hist_slots = std::clamp(std::atoi(he), 2, 6);
+                    } else if (!opts.load_mtp && opts.lookup_max_t > 0) {
+                        impl_->gdp_hist_slots = std::clamp(opts.lookup_max_t, 2, 6);
+                    }
+                    const int hs = impl_->gdp_hist_slots;
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)hs * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)hs * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)hs * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)hs * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 }
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
@@ -5232,6 +5312,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_drafter->configure_from_env();
         impl_->suffix_synced_len = 0;
     }
+    impl_->draft_policy = std::make_unique<strata::spec::DraftPolicy>(
+        std::clamp(std::max(opts.lookup_max_t, impl_->gdp_hist_slots), 2, strata::spec::DraftPolicy::kMaxT));
     if (!opts.mmproj_path.empty()) {
         if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err, opts.mmproj_cpu, opts.cpu_threads,
                                 opts.mmproj_cpu_explicit)) return false;
@@ -6322,8 +6404,10 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err) {
+    const auto round_t0 = std::chrono::steady_clock::now();
     out_tokens.clear();
-    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
+    const int max_hist_drafts = std::max(1, impl_->gdp_hist_slots - 1);
+    depth = std::min(depth, std::min(max_hist_drafts, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
@@ -6360,16 +6444,32 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     std::vector<int> draft_ids;
     bool used_lookup = false;
+    int lookup_match_len = 0;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
-        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
+        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, max_hist_drafts);
         int32_t lbuf[5] = {};
         const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
-        const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
-        if (ln >= min_accept_len && saved_pos + 1 + ln < opts_.max_ctx) {
-            draft_ids.reserve((size_t)ln);
-            for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
-            used_lookup = true;
+        lookup_match_len = impl_->suffix_drafter->last_match();
+        if (ln > 0 && saved_pos + 1 + ln < opts_.max_ctx) {
+            const int t_mtp = (impl_->mtp.loaded && req_depth > 0) ? (1 + req_depth) : 1;
+            bool take_lookup = false;
+            int take_k = ln;
+            if (impl_->draft_policy) {
+                const auto pick = impl_->draft_policy->choose(t_mtp, ln, lookup_match_len);
+                if (pick.lookup && pick.t > 1) {
+                    take_lookup = true;
+                    take_k = std::min(ln, pick.t - 1);
+                }
+            } else {
+                const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
+                take_lookup = (ln >= min_accept_len);
+            }
+            if (take_lookup && take_k > 0) {
+                draft_ids.reserve((size_t)take_k);
+                for (int i = 0; i < take_k; ++i) draft_ids.push_back((int)lbuf[i]);
+                used_lookup = true;
+            }
         }
     }
 
@@ -6476,6 +6576,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     }
 
+    if (impl_->draft_policy) {
+        const double round_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - round_t0).count();
+        impl_->draft_policy->observe(used_lookup, (int)draft_ids.size() + 1, accepted, lookup_match_len, round_ms);
+    }
     if (used_lookup) {
         impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();

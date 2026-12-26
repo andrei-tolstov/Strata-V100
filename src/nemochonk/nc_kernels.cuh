@@ -227,6 +227,20 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
 
+void nc_gdp_prefill_inplace_fused(__nv_bfloat16* fused,
+                                  __nv_bfloat16* q_conv_st, const __nv_bfloat16* q_conv_w,
+                                  __nv_bfloat16* k_conv_st, const __nv_bfloat16* k_conv_w,
+                                  __nv_bfloat16* v_conv_st, const __nv_bfloat16* v_conv_w,
+                                  __nv_bfloat16* halo_scratch,
+                                  const float* A_log, const float* dt_bias,
+                                  float* ssm_state,
+                                  __nv_bfloat16* o_scratch,
+                                  const __nv_bfloat16* o_norm_w,
+                                  __nv_bfloat16* onorm_out,
+                                  int T, int n_heads, float decay_lower_bound, float eps,
+                                  cudaStream_t stream,
+                                  bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 enum class NcKvType : uint8_t {
     BF16 = 0,
