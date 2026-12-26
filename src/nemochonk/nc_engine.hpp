@@ -303,6 +303,11 @@ public:
     int conv_cache_slots() const { return opts_.conv_cache_slots; }
     int current_vram_experts() const;
 
+    // Temporarily borrow tail of expert VRAM cache for a multi-chunk prefill of `total_tokens` (e.g. --serve).
+    // Returns the active chunk size (>= max_chunk()); call end_prefill_borrow() when prefill finishes.
+    int begin_prefill_borrow(int total_tokens, std::string& err);
+    void end_prefill_borrow();
+
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
@@ -373,6 +378,21 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
+};
+
+struct NcScopedPrefillBorrow {
+    NcEngine& eng;
+    int chunk = 1;
+    bool active = false;
+    NcScopedPrefillBorrow(NcEngine& e, int total_tokens, std::string& err) : eng(e) {
+        chunk = std::max(1, eng.begin_prefill_borrow(total_tokens, err));
+        active = (chunk > eng.max_chunk());
+    }
+    ~NcScopedPrefillBorrow() {
+        if (active) eng.end_prefill_borrow();
+    }
+    NcScopedPrefillBorrow(const NcScopedPrefillBorrow&) = delete;
+    NcScopedPrefillBorrow& operator=(const NcScopedPrefillBorrow&) = delete;
 };
 
 

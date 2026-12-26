@@ -394,7 +394,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
-            const int step_chunk = std::max(1, eng.max_chunk());
+            (void)eng.max_chunk();
             bool prefill_err = false;
             bool stopped_prefill = false;
             int reused = 0;
@@ -528,6 +528,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 eng.reset_stats();
+                int total_op_tokens = 0;
+                for (const auto& op : ops) total_op_tokens += op.len;
+                NcScopedPrefillBorrow pp_borrow(eng, total_op_tokens, err);
+                const int img_step_chunk = pp_borrow.chunk;
                 int forwarded = 0;
                 for (size_t oi = 0; oi < ops.size(); ++oi) {
                     const auto& op = ops[oi];
@@ -537,7 +541,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
+                        const int chunk = std::min(op.len - op_off, img_step_chunk);
                         const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
@@ -584,6 +588,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
                 eng.reset_stats();
+                NcScopedPrefillBorrow pp_borrow(eng, delta, err);
+                const int pp_step_chunk = pp_borrow.chunk;
                 auto t0 = std::chrono::steady_clock::now();
                 int off = 0;
                 while (off < delta) {
@@ -591,7 +597,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    int chunk = std::min(delta - off, step_chunk);
+                    int chunk = std::min(delta - off, pp_step_chunk);
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }

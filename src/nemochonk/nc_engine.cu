@@ -705,6 +705,7 @@ struct NcEngine::Impl {
     uint16_t* h_emb_stage = nullptr;       // pinned
     float*    h_streams_bridge = nullptr;  // pinned
     int       h_stage_cap = 0;
+    int       pp_active_chunk = 0;         // >0 when outer caller (e.g. --serve) holds a prefill borrow
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
@@ -3880,6 +3881,7 @@ void NcEngine::unload() {
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
     impl_->h_stage_cap = 0;
+    impl_->pp_active_chunk = 0;
     impl_->st.close();
     impl_->gguf.close();
     impl_->mtp_gguf.close();
@@ -5818,6 +5820,30 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
     return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
 }
 
+int NcEngine::begin_prefill_borrow(int total_tokens, std::string& err) {
+    if (impl_->pp_active_chunk > 0) return impl_->pp_active_chunk;
+    if (!opts_.prefill_borrow || opts_.prefill_auto_max <= opts_.max_chunk || total_tokens <= opts_.max_chunk) {
+        return opts_.max_chunk;
+    }
+    const int target_kv = std::min(cur_pos_ + total_tokens, opts_.max_ctx);
+    if (!impl_->ensure_kv_mapped(target_kv, cfg_, opts_, stats_, err)) {
+        err.clear();
+        return opts_.max_chunk;
+    }
+    const int c = impl_->pp_borrow_begin(total_tokens, cfg_, opts_, stats_, err);
+    if (c > opts_.max_chunk) {
+        impl_->pp_active_chunk = c;
+    }
+    return c;
+}
+
+void NcEngine::end_prefill_borrow() {
+    if (impl_->pp_active_chunk > 0) {
+        impl_->pp_borrow_end(cfg_, opts_);
+        impl_->pp_active_chunk = 0;
+    }
+}
+
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                                   bool need_full_logits,
                                   std::vector<float>* out_last_logits,
@@ -5835,8 +5861,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     }
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
-    int active_chunk = opts_.max_chunk;
-    if (opts_.prefill_borrow && opts_.prefill_auto_max > opts_.max_chunk && T > opts_.max_chunk) {
+    const bool outer_borrow = (impl_->pp_active_chunk > 0);
+    int active_chunk = outer_borrow ? impl_->pp_active_chunk : opts_.max_chunk;
+    if (!outer_borrow && opts_.prefill_borrow && opts_.prefill_auto_max > opts_.max_chunk && T > opts_.max_chunk) {
         if (!impl_->ensure_kv_mapped(cur_pos_ + T, cfg_, opts_, stats_, err)) return false;
         active_chunk = impl_->pp_borrow_begin(T, cfg_, opts_, stats_, err);
     }
@@ -5848,7 +5875,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         ~PpBorrowGuard() {
             if (active) imp->pp_borrow_end(*cfg, *opts);
         }
-    } pp_guard{impl_.get(), &cfg_, &opts_, active_chunk > opts_.max_chunk};
+    } pp_guard{impl_.get(), &cfg_, &opts_, !outer_borrow && active_chunk > opts_.max_chunk};
 
     int done = 0;
     while (done < T) {
