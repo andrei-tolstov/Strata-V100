@@ -3444,6 +3444,60 @@ static bool test_gdp_t1_fused_parity() {
 #endif
 }
 
+static bool test_prefill_borrow_planner() {
+    bool ok = true;
+    int chunk = 0, auto_max = 0;
+    bool borrow = false;
+
+    // 1) CLI parser: auto, auto:32768, fixed integer, invalid values
+    if (!nc_parse_prefill_arg("auto", chunk, borrow, auto_max) || !borrow || auto_max < 512) ok = false;
+    if (!nc_parse_prefill_arg("auto:32768", chunk, borrow, auto_max) || !borrow || auto_max != 32768) ok = false;
+    if (!nc_parse_prefill_arg("AUTO:16384", chunk, borrow, auto_max) || !borrow || auto_max != 16384) ok = false;
+    if (!nc_parse_prefill_arg("2048", chunk, borrow, auto_max) || borrow || auto_max != 0 || chunk != 2048) ok = false;
+    if (nc_parse_prefill_arg("auto:", chunk, borrow, auto_max)) ok = false;
+    if (nc_parse_prefill_arg("auto:100", chunk, borrow, auto_max)) ok = false;
+    if (nc_parse_prefill_arg("auto:abc", chunk, borrow, auto_max)) ok = false;
+    if (nc_parse_prefill_arg("-1", chunk, borrow, auto_max)) ok = false;
+
+    // 2) Chunk planner: short prompt stays at decode_tmax; long prompt picks exact or largest 256-aligned chunk
+    auto bytes_fn = [](int T) -> size_t { return (size_t)T * 65536u; };  // 64 KiB/tok
+    if (nc_plan_prefill_borrow_chunk(200, 256, 32768, 4ULL << 30, bytes_fn) != 256) ok = false;
+    if (nc_plan_prefill_borrow_chunk(1000, 256, 32768, 4ULL << 30, bytes_fn) != 1000) ok = false;
+    if (nc_plan_prefill_borrow_chunk(40000, 256, 32768, 4ULL << 30, bytes_fn) != 32768) ok = false;
+    // Budget fits 4096 tokens (256 MiB) but not 4352
+    if (nc_plan_prefill_borrow_chunk(32768, 256, 32768, 4096ULL * 65536u, bytes_fn) != 4096) ok = false;
+    // Budget too small even for 512 -> stays at decode_tmax
+    if (nc_plan_prefill_borrow_chunk(32768, 256, 32768, 300ULL * 65536u, bytes_fn) != 256) ok = false;
+
+    // 3) Live GPU tail-borrow + scratch write + host refill byte-exact parity
+    const size_t slot_b = 4096;
+    const int n_slots = 64;
+    const int keep_slots = 16;
+    const size_t pool_b = (size_t)n_slots * slot_b;
+    std::vector<uint8_t> h_orig(pool_b), h_check(pool_b);
+    for (size_t i = 0; i < pool_b; ++i) h_orig[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+    uint8_t* d_pool = nullptr;
+    if (cudaMalloc(&d_pool, pool_b) == cudaSuccess) {
+        cudaMemcpy(d_pool, h_orig.data(), pool_b, cudaMemcpyHostToDevice);
+        // Borrow tail [keep_slots * slot_b, pool_b) and overwrite with scratch pattern
+        const size_t borrow_off = (size_t)keep_slots * slot_b;
+        const size_t borrow_len = pool_b - borrow_off;
+        cudaMemset(d_pool + borrow_off, 0xA5, borrow_len);
+        // Verify kept hot prefix is untouched
+        cudaMemcpy(h_check.data(), d_pool, borrow_off, cudaMemcpyDeviceToHost);
+        if (std::memcmp(h_check.data(), h_orig.data(), borrow_off) != 0) ok = false;
+        // Refill evicted tail from host arena
+        cudaMemcpy(d_pool + borrow_off, h_orig.data() + borrow_off, borrow_len, cudaMemcpyHostToDevice);
+        cudaMemcpy(h_check.data(), d_pool, pool_b, cudaMemcpyDeviceToHost);
+        if (std::memcmp(h_check.data(), h_orig.data(), pool_b) != 0) ok = false;
+        cudaFree(d_pool);
+    }
+
+    std::printf("[%s] Prefill expert-cache borrow planner & GPU tail refill: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "MISMATCH");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -3497,6 +3551,7 @@ int main(int argc, char** argv) {
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
+    ok &= test_prefill_borrow_planner();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -13,7 +13,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
@@ -28,7 +30,9 @@ struct NcEngineOpts {
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
-    int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom, or 256 when prefill_borrow=true)
+    bool prefill_borrow = false;        // --prefill auto[:N]: borrow tail of expert VRAM cache for prefill scratch
+    int prefill_auto_max = 0;           // max borrowed prefill chunk (e.g. 8192 / 16384 / 32768; 0 = off)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -72,12 +76,13 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t prefill_borrows = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
-        elastic_borrows = elastic_returns = 0;
+        elastic_borrows = elastic_returns = prefill_borrows = 0;
     }
 };
 
@@ -433,6 +438,73 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
             peer_slot_to_expert[(size_t)s] = e;
         }
     }
+}
+
+// Parse `--prefill CHUNK|auto|auto:N` (analogous to Qwen4 `--prefill auto:32768`).
+// Returns true on valid syntax; sets `out_borrow` and `out_auto_max` for `auto[:N]`,
+// or sets `out_chunk` and clears `out_borrow` for a fixed integer chunk.
+inline bool nc_parse_prefill_arg(const std::string& raw, int& out_chunk, bool& out_borrow, int& out_auto_max) {
+    std::string v = raw;
+    for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+    if (v == "auto") {
+        out_borrow = true;
+        const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
+        int cap = (env_max && *env_max) ? std::atoi(env_max) : 8192;
+        if (cap < 512) cap = 8192;
+        out_auto_max = std::min(cap, 65536);
+        return true;
+    }
+    if (v.rfind("auto:", 0) == 0) {
+        const std::string rest = v.substr(5);
+        if (rest.empty()) return false;
+        char* endp = nullptr;
+        long val = std::strtol(rest.c_str(), &endp, 10);
+        if (!endp || *endp != '\0' || val < 256 || val > 65536) return false;
+        out_borrow = true;
+        out_auto_max = (int)val;
+        return true;
+    }
+    char* endp = nullptr;
+    long val = std::strtol(v.c_str(), &endp, 10);
+    if (v.empty() || !endp || *endp != '\0' || val < 0 || val > 65536) return false;
+    out_borrow = false;
+    out_auto_max = 0;
+    out_chunk = (int)val;
+    return true;
+}
+
+// Compute the largest borrowed prefill chunk T in (decode_tmax, min(want_tokens, auto_max)]
+// whose required scratch bytes fit within `avail_borrow_bytes`.
+// Searches on a 256-token grid (matching Qwen4 `biggest_lend_chunk`); returns `decode_tmax`
+// when borrowing is unnecessary or no larger chunk fits.
+template <typename BytesFn>
+inline int nc_plan_prefill_borrow_chunk(int want_tokens, int decode_tmax, int auto_max,
+                                        size_t avail_borrow_bytes, BytesFn&& bytes_for_t) {
+    if (want_tokens <= decode_tmax || auto_max <= decode_tmax || avail_borrow_bytes == 0) {
+        return decode_tmax;
+    }
+    const int target = std::min(want_tokens, auto_max);
+    if (bytes_for_t(target) <= avail_borrow_bytes) {
+        return target;
+    }
+    const int min_cand = ((decode_tmax + 256) / 256) * 256;
+    if (min_cand > target || bytes_for_t(min_cand) > avail_borrow_bytes) {
+        return decode_tmax;
+    }
+    int lo = min_cand / 256;
+    int hi = target / 256;
+    int best = min_cand;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        const int cand = mid * 256;
+        if (bytes_for_t(cand) <= avail_borrow_bytes) {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best > decode_tmax ? best : decode_tmax;
 }
 
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).

@@ -4619,6 +4619,7 @@ int main(int argc, char** argv) {
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+    int prefill_pp_override = -1;       // --prefill auto[:N] / --no-prefill-borrow (-1 = default/env)
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
 #if defined(STRATA_USE_HIP)
@@ -4681,6 +4682,33 @@ int main(int argc, char** argv) {
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--ctx") ctx = std::atoi(nx().c_str());
         else if (a == "--tmax") tmax = std::atoi(nx().c_str());
+        else if (a == "--prefill") {
+            std::string val = nx();
+            for (char& ch : val) ch = (char)std::tolower((unsigned char)ch);
+            if (val == "auto") {
+                const char* em = std::getenv("STRATA_PREFILL_AUTO_MAX");
+                int cap = (em && *em) ? std::atoi(em) : 8192;
+                prefill_pp_override = std::clamp(cap < 512 ? 8192 : cap, 512, 65536);
+            } else if (val.rfind("auto:", 0) == 0) {
+                char* endp = nullptr;
+                long v = std::strtol(val.c_str() + 5, &endp, 10);
+                if (!endp || *endp != '\0' || v < 256 || v > 65536) {
+                    std::fprintf(stderr, "Invalid --prefill value '%s' (expected N, auto, or auto:N)\n", val.c_str());
+                    return 2;
+                }
+                prefill_pp_override = (int)v;
+            } else {
+                char* endp = nullptr;
+                long v = std::strtol(val.c_str(), &endp, 10);
+                if (val.empty() || !endp || *endp != '\0' || v < 0 || v > 65536) {
+                    std::fprintf(stderr, "Invalid --prefill value '%s' (expected N, auto, or auto:N)\n", val.c_str());
+                    return 2;
+                }
+                prefill_pp_override = 0;
+                if (v > 0) tmax = (int)v;
+            }
+        }
+        else if (a == "--no-prefill-borrow") prefill_pp_override = 0;
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
@@ -4747,6 +4775,7 @@ int main(int argc, char** argv) {
     }
 #endif
     e.vram_cap_gib = vram_cap;
+    if (prefill_pp_override >= 0) e.pp_max = prefill_pp_override;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
 #if !defined(STRATA_USE_HIP)

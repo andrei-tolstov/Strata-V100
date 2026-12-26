@@ -20,6 +20,7 @@ Both binaries are built automatically when `STRATA_BUILD_NEMOCHONK=ON` (default 
    - Host-RAM conversation cache (`--conversation-cache-mib N`, `--conversation-cache-slots N`, `--conversation-cache-min-tokens N`, or `STRATA_CONV_CACHE_MIB=N` / `NC_CONV_CACHE_MIB=N`): parks full DSA KV + GDP recurrent checkpoints + MTP KV in host RAM when switching chats and restores over PCIe on return.
    - Vision projector on CPU (`--mmproj PATH --mmproj-cpu` / `--vision-mode cpu`, `STRATA_MMPROJ_CPU=1`, or `"vision_device": "cpu"` in serve config): runs Pixtral vision encoding 100% on multi-threaded CPU (0 bytes of VRAM), with automatic CPU fallback if temporary GPU vision allocation fails.
    - Hybrid PCIe + CPU cold-expert prefill (`STRATA_PCIE_COLD_CPU_PCT=0..100`, default `20`): when PCIe cold-expert prefill is active on `sm_70`, offloads the smallest-bucket `N%` of cold experts to the CPU pool in parallel with GPU PCIe streaming (`0` = 100% GPU PCIe, `100` = 100% CPU).
+   - Prefill expert-cache borrowing (`--prefill auto` / `--prefill auto:32768`, `--no-prefill-borrow`, `STRATA_PREFILL_LEND_PCT=85`): analogous to Qwen4, keeps permanently owned decode scratch compact (`256` rows) so maximum VRAM goes to hot experts, borrows the tail of the expert VRAM cache for large prefill chunks (up to `N` tokens), and restores the evicted slots over PCIe immediately after prefill (also supported as `--prefill auto[:N]` in `ncx`).
 
 ## Build (Linux V100 / CUDA 12.x)
 

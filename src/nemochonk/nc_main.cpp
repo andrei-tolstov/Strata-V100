@@ -119,7 +119,9 @@ void print_usage() {
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
-        "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --chunk N|auto[:N]     Prefill chunk size (default: 0 = auto 256..4096; auto[:N] borrows expert VRAM tail)\n"
+        "  --prefill N|auto[:N]   Alias for --chunk with expert-cache borrowing (e.g. --prefill auto:32768)\n"
+        "  --no-prefill-borrow    Disable borrowing expert VRAM cache tail for prefill scratch\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -792,7 +794,17 @@ int main(int argc, char** argv) {
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
-        else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--chunk" || a == "--prefill") {
+            const std::string val = nx();
+            if (!strata::nemochonk::nc_parse_prefill_arg(val, opts.max_chunk, opts.prefill_borrow, opts.prefill_auto_max)) {
+                std::fprintf(stderr, "Invalid %s value '%s' (expected N, auto, or auto:N)\n", a.c_str(), val.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--no-prefill-borrow") {
+            opts.prefill_borrow = false;
+            opts.prefill_auto_max = 0;
+        }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--elastic") {
