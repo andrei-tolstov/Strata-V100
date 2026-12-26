@@ -3741,6 +3741,273 @@ static bool test_kquant_moe_tc_grouped_parity() {
     return all_ok;
 }
 
+static bool test_dsa_cuda_graph_device_pos() {
+    const int n_heads = 16, head_dim = 256, idx_heads = 4, idx_dim = 128, topk = 64;
+    const int max_ctx = 1024, T = 1;
+    std::mt19937 rng(314159);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+    std::vector<uint16_t> h_k((size_t)max_ctx * head_dim), h_v((size_t)max_ctx * head_dim);
+    std::vector<uint16_t> h_ik((size_t)max_ctx * idx_dim);
+    std::vector<uint16_t> h_q((size_t)n_heads * head_dim), h_iq((size_t)idx_heads * idx_dim), h_iw(idx_heads);
+    for (auto& x : h_k) x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_v) x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_q) x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_iq) x = f32_to_bf16(fdist(rng));
+    for (auto& x : h_iw) x = f32_to_bf16(0.5f + 0.5f * std::abs(fdist(rng)));
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    __nv_bfloat16 *d_kc = nullptr, *d_vc = nullptr, *d_ikc = nullptr;
+    __nv_bfloat16 *d_k1 = nullptr, *d_v1 = nullptr, *d_ik1 = nullptr;
+    __nv_bfloat16 *d_q = nullptr, *d_iq = nullptr, *d_iw = nullptr;
+    __nv_bfloat16 *d_out_g = nullptr, *d_out_e = nullptr;
+    float *d_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
+    int32_t *d_topk = nullptr, *d_pos = nullptr;
+    cudaMalloc(&d_kc, (size_t)max_ctx * head_dim * 2);
+    cudaMalloc(&d_vc, (size_t)max_ctx * head_dim * 2);
+    cudaMalloc(&d_ikc, (size_t)max_ctx * idx_dim * 2);
+    cudaMalloc(&d_k1, (size_t)head_dim * 2);
+    cudaMalloc(&d_v1, (size_t)head_dim * 2);
+    cudaMalloc(&d_ik1, (size_t)idx_dim * 2);
+    cudaMalloc(&d_q, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_iq, (size_t)idx_heads * idx_dim * 2);
+    cudaMalloc(&d_iw, (size_t)idx_heads * 2);
+    cudaMalloc(&d_out_g, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_out_e, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_scores, (size_t)max_ctx * sizeof(float));
+    cudaMalloc(&d_split_o, (size_t)n_heads * 32 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)n_heads * 32 * 2 * sizeof(float));
+    cudaMalloc(&d_topk, (size_t)topk * sizeof(int32_t));
+    cudaMalloc(&d_pos, sizeof(int32_t));
+
+    cudaMemcpy(d_kc, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vc, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ikc, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 2, cudaMemcpyHostToDevice);
+
+    // Capture one CUDA graph for sparse DSA step with device-side d_pos and kv_bucket_cap=1024
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    nc_kv_cache_append(d_k1, d_v1, d_kc, d_vc, 0, T, head_dim, stream, NcKvType::BF16, d_pos);
+    nc_idx_k_cache_append(d_ik1, d_ikc, 0, T, idx_dim, stream, d_pos);
+    nc_dsa_indexer_topk(d_iq, d_iw, d_ikc, d_scores, d_topk, 0, T, idx_heads, idx_dim, topk,
+                        stream, nullptr, false, false, d_pos, max_ctx);
+    nc_mqa_attention(d_q, d_kc, d_vc, d_topk, topk, d_out_g, d_split_o, d_split_ml,
+                     0, T, n_heads, head_dim, stream, nullptr, NcKvType::BF16, false, d_pos);
+    cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+    bool ok = (ce == cudaSuccess && graph != nullptr);
+    if (ok) ok = (cudaGraphInstantiateWithFlags(&exec, graph, 0) == cudaSuccess && exec != nullptr);
+    if (graph) cudaGraphDestroy(graph);
+
+    // Replay the SAME captured graph at 3 different positions without re-capturing
+    const int test_positions[3] = {100, 257, 513};
+    double min_cos = 1.0;
+    for (int pi = 0; ok && pi < 3; ++pi) {
+        const int pos = test_positions[pi];
+        cudaMemcpyAsync(d_k1, h_k.data() + (size_t)pos * head_dim, (size_t)head_dim * 2, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_v1, h_v.data() + (size_t)pos * head_dim, (size_t)head_dim * 2, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_ik1, h_ik.data() + (size_t)pos * idx_dim, (size_t)idx_dim * 2, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        if (cudaGraphLaunch(exec, stream) != cudaSuccess) { ok = false; break; }
+
+        // Eager reference at the same position
+        nc_kv_cache_append(d_k1, d_v1, d_kc, d_vc, pos, T, head_dim, stream, NcKvType::BF16);
+        nc_idx_k_cache_append(d_ik1, d_ikc, pos, T, idx_dim, stream);
+        nc_dsa_indexer_topk(d_iq, d_iw, d_ikc, d_scores, d_topk, pos, T, idx_heads, idx_dim, topk, stream);
+        nc_mqa_attention(d_q, d_kc, d_vc, d_topk, topk, d_out_e, d_split_o, d_split_ml,
+                         pos, T, n_heads, head_dim, stream);
+        cudaStreamSynchronize(stream);
+
+        std::vector<uint16_t> og((size_t)n_heads * head_dim), oe((size_t)n_heads * head_dim);
+        cudaMemcpy(og.data(), d_out_g, og.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(oe.data(), d_out_e, oe.size() * 2, cudaMemcpyDeviceToHost);
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < og.size(); ++i) {
+            float a = bf16_to_f32(og[i]), b = bf16_to_f32(oe[i]);
+            dot += (double)a * b; na += (double)a * a; nb += (double)b * b;
+        }
+        double cs = dot / (std::sqrt(na * nb) + 1e-12);
+        min_cos = std::min(min_cos, cs);
+        if (!(std::isfinite(cs) && cs > 0.99999)) ok = false;
+    }
+
+    if (exec) cudaGraphExecDestroy(exec);
+    cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_ikc);
+    cudaFree(d_k1); cudaFree(d_v1); cudaFree(d_ik1);
+    cudaFree(d_q); cudaFree(d_iq); cudaFree(d_iw);
+    cudaFree(d_out_g); cudaFree(d_out_e);
+    cudaFree(d_scores); cudaFree(d_split_o); cudaFree(d_split_ml);
+    cudaFree(d_topk); cudaFree(d_pos);
+    cudaStreamDestroy(stream);
+
+    std::printf("[%s] DSA CUDA Graph with device-side pos_start (3 replays, no recapture): min_cos=%.7f\n",
+                ok ? "PASS/CHECK" : "FAIL", min_cos);
+    return ok;
+}
+
+static bool test_milestone4_fused_and_qil() {
+    std::mt19937 rng(440044);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    bool ok = true;
+
+    // 1. Fused wide_write_read_rmsnorm (use_wstep) vs unfused wide_write + wide_read_rmsnorm (bit-exact)
+    {
+        const int T = 4, H = 3072, R = 3;
+        std::vector<float> h_st((size_t)T * R * H), h_wp(R), h_rp(R), h_rd(R);
+        std::vector<uint16_t> h_upd((size_t)T * H), h_ext((size_t)T * H), h_nw(H);
+        for (auto& x : h_st) x = fdist(rng);
+        for (int r = 0; r < R; ++r) { h_wp[r] = 0.7f + 0.1f * r; h_rp[r] = 0.85f - 0.05f * r; h_rd[r] = 0.4f + 0.2f * r; }
+        for (auto& x : h_upd) x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_ext) x = f32_to_bf16(fdist(rng));
+        for (auto& x : h_nw)  x = f32_to_bf16(0.5f + 0.5f * std::abs(fdist(rng)));
+
+        float *d_st1, *d_st2, *d_wp, *d_rp, *d_rd;
+        __nv_bfloat16 *d_upd, *d_ext, *d_nw, *d_o1, *d_o2;
+        uint8_t *d_q1, *d_q2;
+        const size_t qbytes = (size_t)T * nc_act_img_col_bytes(H);
+        cudaMalloc(&d_st1, h_st.size() * 4); cudaMalloc(&d_st2, h_st.size() * 4);
+        cudaMalloc(&d_wp, R * 4); cudaMalloc(&d_rp, R * 4); cudaMalloc(&d_rd, R * 4);
+        cudaMalloc(&d_upd, h_upd.size() * 2); cudaMalloc(&d_ext, h_ext.size() * 2); cudaMalloc(&d_nw, h_nw.size() * 2);
+        cudaMalloc(&d_o1, h_upd.size() * 2); cudaMalloc(&d_o2, h_upd.size() * 2);
+        cudaMalloc(&d_q1, qbytes); cudaMalloc(&d_q2, qbytes);
+
+        cudaMemcpy(d_st1, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_st2, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wp, h_wp.data(), R * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rp, h_rp.data(), R * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rd, h_rd.data(), R * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_upd, h_upd.data(), h_upd.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ext, h_ext.data(), h_ext.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_wide_write(d_st1, d_upd, d_ext, d_wp, d_rp, 0.5f, T, H, R, nullptr, false);
+        nc_wide_read_rmsnorm(d_st1, d_rd, d_nw, d_o1, T, H, R, 1e-5f, nullptr, false, d_q1);
+        nc_wide_write_read_rmsnorm(d_st2, d_upd, d_ext, d_wp, d_rp, 0.5f, d_rd, d_nw, d_o2, T, H, R, 1e-5f, nullptr, false, d_q2);
+        cudaDeviceSynchronize();
+
+        std::vector<float> s1(h_st.size()), s2(h_st.size());
+        std::vector<uint16_t> o1(h_upd.size()), o2(h_upd.size());
+        std::vector<uint8_t> q1(qbytes), q2(qbytes);
+        cudaMemcpy(s1.data(), d_st1, s1.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s2.data(), d_st2, s2.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o1.data(), d_o1, o1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o2.data(), d_o2, o2.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q1.data(), d_q1, qbytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q2.data(), d_q2, qbytes, cudaMemcpyDeviceToHost);
+
+        int diff_s = 0, diff_o = 0, diff_q = 0;
+        for (size_t i = 0; i < s1.size(); ++i) if (s1[i] != s2[i]) diff_s++;
+        for (size_t i = 0; i < o1.size(); ++i) if (o1[i] != o2[i]) diff_o++;
+        for (size_t i = 0; i < q1.size(); ++i) if (q1[i] != q2[i]) diff_q++;
+        if (diff_s != 0 || diff_o != 0 || diff_q != 0) ok = false;
+        std::printf("[%s] Fused use_wstep (T=%d, H=%d, R=%d): diff_st=%d diff_out=%d diff_q8=%d\n",
+                    (diff_s == 0 && diff_o == 0 && diff_q == 0) ? "PASS/CHECK" : "FAIL", T, H, R, diff_s, diff_o, diff_q);
+
+        cudaFree(d_st1); cudaFree(d_st2); cudaFree(d_wp); cudaFree(d_rp); cudaFree(d_rd);
+        cudaFree(d_upd); cudaFree(d_ext); cudaFree(d_nw); cudaFree(d_o1); cudaFree(d_o2);
+        cudaFree(d_q1); cudaFree(d_q2);
+    }
+
+    // 2. Fused nc_route_down_fused & nc_rmsnorm_f32_up_fused vs unfused
+    {
+        const int H = 3072, R = 3, NG = 128, ND = 768;
+        std::vector<float> h_st(R * H), h_rd(R), h_lat_f32(ND);
+        std::vector<uint16_t> h_nw(H), h_wg((size_t)NG * H), h_wd((size_t)ND * H), h_lnw(ND), h_wu((size_t)H * ND);
+        for (auto& x : h_st) x = fdist(rng);
+        for (int r = 0; r < R; ++r) h_rd[r] = 0.3f + 0.2f * r;
+        for (auto& x : h_lat_f32) x = fdist(rng);
+        for (auto& x : h_nw)  x = f32_to_bf16(0.8f);
+        for (auto& x : h_wg)  x = f32_to_bf16(fdist(rng) * 0.1f);
+        for (auto& x : h_wd)  x = f32_to_bf16(fdist(rng) * 0.1f);
+        for (auto& x : h_lnw) x = f32_to_bf16(1.0f);
+        for (auto& x : h_wu)  x = f32_to_bf16(fdist(rng) * 0.1f);
+
+        float *d_st, *d_rd, *d_r1, *d_r2, *d_lf;
+        __nv_bfloat16 *d_nw, *d_wg, *d_wd, *d_sc, *d_l1, *d_l2, *d_lnw, *d_ln, *d_wu, *d_u1, *d_u2;
+        cudaMalloc(&d_st, h_st.size() * 4); cudaMalloc(&d_rd, R * 4);
+        cudaMalloc(&d_r1, NG * 4); cudaMalloc(&d_r2, NG * 4); cudaMalloc(&d_lf, ND * 4);
+        cudaMalloc(&d_nw, H * 2); cudaMalloc(&d_wg, h_wg.size() * 2); cudaMalloc(&d_wd, h_wd.size() * 2);
+        cudaMalloc(&d_sc, H * 2); cudaMalloc(&d_l1, ND * 2); cudaMalloc(&d_l2, ND * 2);
+        cudaMalloc(&d_lnw, ND * 2); cudaMalloc(&d_ln, ND * 2); cudaMalloc(&d_wu, h_wu.size() * 2);
+        cudaMalloc(&d_u1, H * 2); cudaMalloc(&d_u2, H * 2);
+        cudaMemcpy(d_st, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rd, h_rd.data(), R * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lf, h_lat_f32.data(), ND * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_nw, h_nw.data(), H * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wd, h_wd.data(), h_wd.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lnw, h_lnw.data(), ND * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * 2, cudaMemcpyHostToDevice);
+
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        nc_wide_read_rmsnorm(d_st, d_rd, d_nw, d_sc, 1, H, R, 1e-5f, nullptr, true);
+        nc_bf16_linear_f32(cublas, d_sc, d_wg, d_r1, 1, NG, H, nullptr);
+        nc_bf16_linear(cublas, d_sc, d_wd, d_l1, 1, ND, H, nullptr);
+        nc_route_down_fused(d_st, d_rd, d_nw, d_wg, d_wd, d_r2, d_l2, NG, ND, 1e-5f, nullptr, true);
+
+        nc_rmsnorm_f32_to_bf16(d_lf, d_lnw, d_ln, 1, ND, 1e-5f, nullptr);
+        nc_bf16_linear(cublas, d_ln, d_wu, d_u1, 1, H, ND, nullptr);
+        nc_rmsnorm_f32_up_fused(d_lf, d_lnw, d_wu, d_u2, H, 1e-5f, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<float> r1(NG), r2(NG);
+        std::vector<uint16_t> l1(ND), l2(ND), u1(H), u2(H);
+        cudaMemcpy(r1.data(), d_r1, NG * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(r2.data(), d_r2, NG * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(l1.data(), d_l1, ND * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(l2.data(), d_l2, ND * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(u1.data(), d_u1, H * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(u2.data(), d_u2, H * 2, cudaMemcpyDeviceToHost);
+
+        int rd_mis = 0, up_mis = 0;
+        for (int i = 0; i < NG; ++i) if (std::abs(r1[i] - r2[i]) > 1e-5f) rd_mis++;
+        for (int i = 0; i < ND; ++i) if (l1[i] != l2[i]) rd_mis++;
+        for (int i = 0; i < H; ++i)  if (u1[i] != u2[i]) up_mis++;
+        if (rd_mis != 0 || up_mis != 0) ok = false;
+        std::printf("[%s] Fused trunk (route_down + rmsnorm_f32_up): rd_mis=%d up_mis=%d\n",
+                    (rd_mis == 0 && up_mis == 0) ? "PASS/CHECK" : "FAIL", rd_mis, up_mis);
+
+        cublasDestroy(cublas);
+        cudaFree(d_st); cudaFree(d_rd); cudaFree(d_r1); cudaFree(d_r2); cudaFree(d_lf);
+        cudaFree(d_nw); cudaFree(d_wg); cudaFree(d_wd); cudaFree(d_sc); cudaFree(d_l1); cudaFree(d_l2);
+        cudaFree(d_lnw); cudaFree(d_ln); cudaFree(d_wu); cudaFree(d_u1); cudaFree(d_u2);
+    }
+
+    // 3. Vectorized Volta nc_argmax_f32 (V=262144 and non-multiple V=131075)
+    {
+        const int vs[2] = {262144, 131075};
+        int bad = 0;
+        for (int V : vs) {
+            std::vector<float> h_lg(V);
+            for (auto& x : h_lg) x = fdist(rng);
+            const int peak = V - 3;
+            h_lg[(size_t)peak] = 12.345f;
+            float *d_lg, *d_mv;
+            int32_t *d_id;
+            cudaMalloc(&d_lg, (size_t)V * 4);
+            cudaMalloc(&d_mv, 64 * 4);
+            cudaMalloc(&d_id, 64 * 4);
+            cudaMemcpy(d_lg, h_lg.data(), (size_t)V * 4, cudaMemcpyHostToDevice);
+            nc_argmax_f32(d_lg, V, d_id, d_mv, nullptr);
+            int32_t got = -1;
+            cudaMemcpy(&got, d_id, 4, cudaMemcpyDeviceToHost);
+            if (got != peak) bad++;
+            cudaFree(d_lg); cudaFree(d_mv); cudaFree(d_id);
+        }
+        if (bad != 0) ok = false;
+        std::printf("[%s] Volta float4 nc_argmax_f32 (V=262144 & 131075): bad=%d\n", bad == 0 ? "PASS/CHECK" : "FAIL", bad);
+    }
+
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -3798,6 +4065,8 @@ int main(int argc, char** argv) {
     ok &= test_prefill_borrow_planner();
     ok &= test_global_expert_pool_planner();
     ok &= test_kquant_moe_tc_grouped_parity();
+    ok &= test_dsa_cuda_graph_device_pos();
+    ok &= test_milestone4_fused_and_qil();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

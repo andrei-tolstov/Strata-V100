@@ -790,6 +790,179 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
+// Shared-memory cached K-quant GEMV for M=2..8 verify windows (loads act_img once per block via uint4)
+template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 2)
+k_kquant_gemv_smem(const uint8_t* __restrict__ W,
+                   const uint8_t* __restrict__ act_img,
+                   OutT* __restrict__ C,
+                   int M, int N, int K, size_t col_bytes, size_t dsz) {
+    extern __shared__ uint4 s_act_u4[];
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row0    = (blockIdx.x * WPB + warp_id) * R;
+
+    const size_t total_u4 = ((size_t)M * col_bytes) >> 4;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(act_img);
+    for (size_t i = (size_t)tid; i < total_u4; i += (size_t)(WPB * 32)) {
+        s_act_u4[i] = __ldg(src_u4 + i);
+    }
+    __syncthreads();
+    if (row0 >= N) return;
+
+    const size_t rb = kq_row_bytes_ct<QT>(K);
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        wr[r] = W + (size_t)rr * rb;
+    }
+
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+
+    warp_dot_dispatch<QT, NC, R, true>(wr, K, dsz, reinterpret_cast<const uint8_t*>(s_act_u4), col_bytes, M, lane, acc);
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < M) {
+                        if constexpr (sizeof(OutT) == 4) C[(int64_t)j * N + row] = acc[r][j];
+                        else                             C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Interleaved Q8_1 (Q81Il) in-SMEM GEMV for Q8_0 weights, M=2..8 verify windows:
+// Packs act_img into s_q[K/4][CP] + s_d[K/32][CP] once per CTA so each warp reads all NC columns via 1-2 LDS.64/128!
+template <int NC, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 2)
+k_q8_0_gemv_il(const uint8_t* __restrict__ W,
+               const uint8_t* __restrict__ act_img,
+               OutT* __restrict__ C,
+               int M, int N, int K, size_t col_bytes) {
+    constexpr int CP = (NC <= 2) ? 2 : ((NC <= 4) ? 4 : 8);
+    extern __shared__ int32_t s_buf[];
+    const int nb = K >> 5;
+    const int n_words = nb * 8;
+    int32_t* s_q = s_buf;
+    float*   s_d = reinterpret_cast<float*>(s_buf + (size_t)n_words * CP);
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = blockIdx.x * WPB + warp_id;
+
+    // Cooperative pack: int32 q words -> s_q[w * CP + j], scales -> s_d[b * CP + j]
+    for (int idx = tid; idx < n_words * CP; idx += WPB * 32) {
+        const int w = idx / CP;
+        const int j = idx - w * CP;
+        if (j < M) {
+            s_q[idx] = (int32_t)__ldg(reinterpret_cast<const uint32_t*>(act_img + (size_t)j * col_bytes) + w);
+        } else {
+            s_q[idx] = 0;
+        }
+    }
+    for (int idx = tid; idx < nb * CP; idx += WPB * 32) {
+        const int b = idx / CP;
+        const int j = idx - b * CP;
+        if (j < M) {
+            s_d[idx] = __ldg(reinterpret_cast<const float*>(act_img + (size_t)j * col_bytes + K) + b);
+        } else {
+            s_d[idx] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (row >= N) return;
+
+    const uint8_t* wr = W + (size_t)row * (size_t)nb * 34u;
+    const int ib_off = lane >> 2;  // 0..7
+    const int p      = (lane & 3) * 2;  // 0, 2, 4, 6 (two int32 words = 8 int8s per lane)
+
+    float acc[NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+
+    for (int blk = ib_off; blk < nb; blk += 8) {
+        const uint8_t* bp = wr + (size_t)blk * 34u;
+        const float dw = ld_f16_f32(bp);
+        const int w0 = (int)ld_u32_a2(bp + 2u + (size_t)p * 4u);
+        const int w1 = (int)ld_u32_a2(bp + 2u + (size_t)(p + 1) * 4u);
+
+        const int* q0_ptr = s_q + (size_t)(blk * 8 + p) * CP;
+        const int* q1_ptr = s_q + (size_t)(blk * 8 + p + 1) * CP;
+        const float* d_ptr = s_d + (size_t)blk * CP;
+
+        int a0[NC], a1[NC];
+        float da[NC];
+        if constexpr (CP == 2) {
+            const int2 v0 = *reinterpret_cast<const int2*>(q0_ptr);
+            const int2 v1 = *reinterpret_cast<const int2*>(q1_ptr);
+            const float2 vd = *reinterpret_cast<const float2*>(d_ptr);
+            a0[0] = v0.x; a0[1] = v0.y;
+            a1[0] = v1.x; a1[1] = v1.y;
+            da[0] = vd.x; da[1] = vd.y;
+        } else {
+            const int4 v0 = *reinterpret_cast<const int4*>(q0_ptr);
+            const int4 v1 = *reinterpret_cast<const int4*>(q1_ptr);
+            const float4 vd = *reinterpret_cast<const float4*>(d_ptr);
+            a0[0] = v0.x; a1[0] = v1.x; da[0] = vd.x;
+            if constexpr (NC > 1) { a0[1] = v0.y; a1[1] = v1.y; da[1] = vd.y; }
+            if constexpr (NC > 2) { a0[2] = v0.z; a1[2] = v1.z; da[2] = vd.z; }
+            if constexpr (NC > 3) { a0[3] = v0.w; a1[3] = v1.w; da[3] = vd.w; }
+            if constexpr (NC > 4) {
+                const int4 e0 = *reinterpret_cast<const int4*>(q0_ptr + 4);
+                const int4 e1 = *reinterpret_cast<const int4*>(q1_ptr + 4);
+                const float4 ed = *reinterpret_cast<const float4*>(d_ptr + 4);
+                a0[4] = e0.x; a1[4] = e1.x; da[4] = ed.x;
+                if constexpr (NC > 5) { a0[5] = e0.y; a1[5] = e1.y; da[5] = ed.y; }
+                if constexpr (NC > 6) { a0[6] = e0.z; a1[6] = e1.z; da[6] = ed.z; }
+                if constexpr (NC > 7) { a0[7] = e0.w; a1[7] = e1.w; da[7] = ed.w; }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                int s = STRATA_DP4A(w0, a0[j], 0);
+                s = STRATA_DP4A(w1, a1[j], s);
+                acc[j] = fmaf(dw * da[j], (float)s, acc[j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (j < M) acc[j] = kq_warp_sum(acc[j]);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                if constexpr (sizeof(OutT) == 4) C[(int64_t)j * N + row] = acc[j];
+                else                             C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[j]);
+            }
+        }
+    }
+}
+
 // Vectorized F16 / F32 GEMV for M <= 4 (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
 template <typename OutT>
 __global__ void __launch_bounds__(128, 4)
@@ -1770,6 +1943,10 @@ static inline bool kq_tc_supported_qt(NcQuantType qt, int dim) {
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
+    static const bool qil_on = []() {
+        const char* e = std::getenv("STRATA_QIL");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs  = nc_act_img_col_bytes(K);
     if (M == 1) {
@@ -1780,14 +1957,34 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
             const int blocks = (N + 1) / 2;
             k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
         }
+        return;
+    }
+    if constexpr (QT == NcQuantType::Q8_0) {
+        if (qil_on && M >= 2 && M <= 8 && (K & 31) == 0) {
+            const int cp = (M <= 2) ? 2 : ((M <= 4) ? 4 : 8);
+            const size_t smem = ((size_t)(K >> 2) + (size_t)(K >> 5)) * (size_t)cp * sizeof(int32_t);
+            if (smem <= 32768u) {
+                const int blocks = (N + 3) / 4;
+                if (M <= 2)      k_q8_0_gemv_il<2, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs);
+                else if (M <= 4) k_q8_0_gemv_il<4, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs);
+                else if (M <= 6) k_q8_0_gemv_il<6, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs);
+                else             k_q8_0_gemv_il<8, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs);
+                return;
+            }
+        }
+    }
+    const bool use_smem = (qil_on && M >= 2 && M <= 8 && ((size_t)M * cs <= 32768u) && ((cs & 15u) == 0u));
+    const int blocks = (N + 3) / 4;
+    if (use_smem) {
+        const size_t smem = (size_t)M * cs;
+        if (M <= 4)      k_kquant_gemv_smem<QT, 4, 1, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        else if (M <= 6) k_kquant_gemv_smem<QT, 6, 1, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        else             k_kquant_gemv_smem<QT, 8, 1, OutT, 4><<<blocks, 128, smem, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else if (M <= 4) {
-        const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else if (M <= 6) {
-        const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else {
-        const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     }
 }

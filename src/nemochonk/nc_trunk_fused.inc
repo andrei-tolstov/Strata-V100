@@ -11,7 +11,7 @@
 __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restrict__ streams, const float* __restrict__ read_param,
                                                           const __nv_bfloat16* __restrict__ norm_w, const __nv_bfloat16* __restrict__ Wg,
                                                           const __nv_bfloat16* __restrict__ Wd, float* __restrict__ router,
-                                                          __nv_bfloat16* __restrict__ latent, int NG, int ND, float eps) {
+                                                          __nv_bfloat16* __restrict__ latent, int NG, int ND, float eps, bool prebaked) {
     constexpr int H = 3072, H4 = H / 4, K8 = H / 8;
     __shared__ __align__(16) __nv_bfloat16 s_a[H];
     __shared__ float s_warp[8];
@@ -28,9 +28,9 @@ __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restric
     ncpdl::wait();
     // ---- identical to k_wide_read_rmsnorm_v4 (T = 1) ----
     {
-        const float f0 = d_sigmoid(read_param[0]);
-        const float f1 = d_sigmoid(read_param[1]);
-        const float f2 = d_sigmoid(read_param[2]);
+        const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+        const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+        const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
         const float4* st0 = reinterpret_cast<const float4*>(streams);
         const float4* st1 = st0 + H4;
         const float4* st2 = st1 + H4;
@@ -100,11 +100,12 @@ __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restric
 }
 
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
-                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream) {
-    ncpdl::launch(k_route_down_fused, dim3((NG + ND + 7) / 8), dim3(256), 0, stream, streams, read_param, norm_w, Wg, Wd, router, latent, NG, ND, eps);
+                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream, bool prebaked) {
+    ncpdl::launch(k_route_down_fused, dim3((NG + ND + 7) / 8), dim3(256), 0, stream, streams, read_param, norm_w, Wg, Wd, router, latent, NG, ND, eps, prebaked);
 }
 
-__global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
+template <typename InT>
+__global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const InT* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
                                                           const __nv_bfloat16* __restrict__ Wu, __nv_bfloat16* __restrict__ out, int N, float eps) {
     constexpr int H = 768, K8 = H / 8;
     __shared__ __align__(16) __nv_bfloat16 s_n[H];
@@ -120,10 +121,10 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
     }
     ncpdl::trigger();
     ncpdl::wait();
-    // ---- identical to k_rmsnorm_tmpl<__nv_bfloat16> (T = 1, 256 threads) ----
+    // ---- identical to k_rmsnorm_tmpl<InT> (T = 1, 256 threads) ----
     float sumsq = 0.0f;
     for (int h = tid; h < H; h += 256) {
-        const float x = nc_bf16_to_f32_dev(in[h]);
+        const float x = (sizeof(InT) == 4) ? static_cast<float>(in[h]) : nc_bf16_to_f32_dev(*reinterpret_cast<const __nv_bfloat16*>(&in[h]));
         sumsq = fmaf(x, x, sumsq);
     }
     sumsq = warp_reduce_sum(sumsq);
@@ -135,7 +136,7 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
     __syncthreads();
     const float inv_rms = s_warp[0];
     for (int h = tid; h < H; h += 256) {
-        const float x = nc_bf16_to_f32_dev(in[h]);
+        const float x = (sizeof(InT) == 4) ? static_cast<float>(in[h]) : nc_bf16_to_f32_dev(*reinterpret_cast<const __nv_bfloat16*>(&in[h]));
         s_n[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(nw[h]));
     }
     __syncthreads();
@@ -157,5 +158,9 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
 }
 
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream) {
-    ncpdl::launch(k_rmsnorm_up_fused, dim3((N + 7) / 8), dim3(256), 0, stream, in, nw, Wu, out, N, eps);
+    ncpdl::launch(k_rmsnorm_up_fused<__nv_bfloat16>, dim3((N + 7) / 8), dim3(256), 0, stream, in, nw, Wu, out, N, eps);
+}
+
+void nc_rmsnorm_f32_up_fused(const float* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream) {
+    ncpdl::launch(k_rmsnorm_up_fused<float>, dim3((N + 7) / 8), dim3(256), 0, stream, in, nw, Wu, out, N, eps);
 }

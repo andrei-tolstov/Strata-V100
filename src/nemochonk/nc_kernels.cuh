@@ -51,6 +51,13 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
 
+// Fused wide_write + next wide_read_rmsnorm (use_wstep): updates streams in-place and computes next RMSNorm from regs.
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
+                                const float* d_write_param, const float* d_ret_param, float max_forget,
+                                const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream, bool prebaked = false,
+                                uint8_t* out_act_q8 = nullptr);
+
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
@@ -248,17 +255,21 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16);
+                        NcKvType kv_type = NcKvType::BF16,
+                        const int32_t* d_pos_start = nullptr);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+                           int pos_start, int T, int idx_dim, cudaStream_t stream,
+                           const int32_t* d_pos_start = nullptr);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false,
+                         const int32_t* d_pos_start = nullptr,
+                         int kv_bucket_cap = 0);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -269,7 +280,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false,
+                      const int32_t* d_pos_start = nullptr);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
@@ -388,7 +400,8 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
 
 // sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
-                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
+                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream, bool prebaked = false);
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+void nc_rmsnorm_f32_up_fused(const float* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
 
 }  // namespace strata::nemochonk
