@@ -108,6 +108,17 @@ class Structured(unittest.TestCase):
         # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
+        # Review finding 2: brackets in the surrounding prose are not the JSON root; the earliest
+        # bracket is no longer blindly chosen as one.
+        for script in ('prefix [not json] {"answer":4}',
+                       'prefix [a link](https://example.test) {"answer":4}',
+                       'see [ref] and {"answer":4}'):
+            self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
+        # An object-rooted schema still rejects an answer whose only JSON is an array in the prose.
+        for script in ('[1, 2, 3] and nothing else', 'the array [1,2] is all'):
+            self.assertEqual(self.chat(script, response_format=fmt)[0], 502, script)
+        # A duplicate key inside the chosen object still fails (extraction must not hide it).
+        self.assertEqual(self.chat('prose [x] {"answer":4,"answer":5}', response_format=fmt)[0], 502)
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
@@ -208,6 +219,68 @@ class Structured(unittest.TestCase):
                 "sys.exit(1 if any(m == 'jsonschema' or m.startswith('jsonschema.') for m in sys.modules) else 0)")
         r = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parents[1]))
         self.assertEqual(r.returncode, 0)
+
+    def test_native_json_object_extracts_arrays_and_code_fences(self):
+        from serve import structured
+        _, validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=False)
+        for raw, want in (
+            ("[1, 2]", "[1,2]"),
+            ('[{"a": 1}, {"b": 2}]', '[{"a":1},{"b":2}]'),
+            ('```json\n[{"a": 1}, {"b": {"c": [3, 4]}}]\n```', '[{"a":1},{"b":{"c":[3,4]}}]'),
+            ('Here is the JSON: {"nested": [{"x": 1}]} trailing', '{"nested":[{"x":1}]}'),
+            ('[Note] {"a": 1}', '{"a":1}'),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(structured.validated_json(raw, validator, "stop"), want)
+
+        _, obj_validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        self.assertEqual(structured.validated_json('[1] {"a": 2}', obj_validator, "stop"), '{"a":2}')
+        self.assertEqual(structured.validated_json('x [9] {"answer":4}', obj_validator, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('[Note] {"a": 2}', obj_validator, "stop"), '{"a":2}')
+
+    def test_invalid_outer_json_is_not_bypassed_to_nested_child(self):
+        from serve import structured
+        _, obj_v = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        _, any_v = structured.prepare_format({"type": "json_object"}, [], inject_prompt=False)
+        for raw in (
+            '{"answer": 4, "answer": 5, "nested": {"x": 1}}',
+            '{"bad": NaN, "ok": {"x": 1}}',
+            '{"bad": tru, "ok": {"x": 1}}',
+            '{"bad": [}], "ok": {"x": 1}}',
+            '[1}, {"x": 1}]',
+            '[{"x": 1}]',
+            '[{"x": 1}',
+            '[1}, {"x": 1}',
+            '[{"x": 1}, [2]',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(structured.StructuredOutputError):
+                    structured.validated_json(raw, obj_v, "stop")
+        for raw in (
+            '{"bad": NaN, "items": [1, 2]}',
+            '{"bad": [}], "ok": {"x": 1}}',
+            '[{"bad": [}], {"x": 1}]',
+            '[1}, {"x": 1}]',
+            '[{"x": 1}',
+            '[1}, {"x": 1}',
+            '[{"x": 1}, [2]',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(structured.StructuredOutputError):
+                    structured.validated_json(raw, any_v, "stop")
+        # Valid prose with brackets/unclosed brackets/stray brace before a valid object still works
+        self.assertEqual(structured.validated_json('[Note: {x}] {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('[unbalanced {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', obj_v, "stop"), '{"answer":4}')
+        self.assertEqual(
+            structured.validated_json('note [ one [ two [ three [ four {"answer": 4}', obj_v, "stop"),
+            '{"answer":4}',
+        )
+        self.assertEqual(
+            structured.validated_json('note [ one [ two [ three [ four {"answer": 4}', any_v, "stop"),
+            '{"answer":4}',
+        )
 
 
 if __name__ == "__main__":

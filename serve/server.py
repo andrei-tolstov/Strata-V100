@@ -60,9 +60,10 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            strip_reasoning, tool_choice_of, unmark_think_literals)
+from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, NemochonkOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
+                            forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages,
+                            strip_reasoning, tool_choice_of, unmark_think_literals, use_family)
+from serve import nemochonk_dialect, nemochonk_images, nemochonk_kind  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -72,7 +73,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+from serve.structured import StructuredOutputError, format_schema, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -1010,7 +1011,7 @@ def done_fields(line) -> dict:
     uses this and keeps it as the engine's `last`)."""
     f = line.split()
     out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-           "decode_ms": float(f[4]), "finish": f[5]}
+           "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}
     if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
         out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
     if len(f) >= 11:                                  # decode hit rate fields
@@ -1166,9 +1167,11 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)
+        self.stat = {}
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
-        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or (self.nemochonk_engine and k == "--model")}
+        self.model_path = paths.get("--native") or paths.get("--pack") or paths.get("--model", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
@@ -1258,6 +1261,8 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                if self.info.get("arch") == nemochonk_kind.ARCH:
+                    self.nemochonk_engine = True
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1527,7 +1532,12 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
-        self.last = done_fields(line)
+        f = line.split()
+        out = done_fields(line)
+        if getattr(self, "nemochonk_engine", False) and len(f) >= 13:
+            out.update(reused=int(f[8]), hits=int(f[9]), lookups=int(f[10]),
+                       pred_drafted=int(f[11]), pred_accepted=int(f[12]))
+        self.last = out
 
     def vram(self, reserve_mib: int | list | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
@@ -1575,7 +1585,31 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, *, nemochonk: bool = False, **_ignored) -> str:
+        if nemochonk:
+            keys = ""
+            t = sampling.get("temperature")
+            if isinstance(t, (int, float)) and float(t) > 0.0:
+                keys += f" temperature={float(t)!r}"
+            tp = sampling.get("top_p")
+            if isinstance(tp, (int, float)) and float(tp) < 1.0:
+                keys += f" top_p={float(tp)!r}"
+            tk = sampling.get("top_k")
+            if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
+                keys += f" top_k={tk}"
+            mp = sampling.get("min_p")
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
+                keys += f" min_p={float(mp)!r}"
+            seed = sampling.get("seed")
+            if isinstance(seed, int) and seed > 0:
+                keys += f" seed={seed}"
+            pred = sampling.get("strata_predict")
+            if isinstance(pred, (list, tuple)) and pred and not (isinstance(t, (int, float)) and float(t) > 0.0):
+                if all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in pred):
+                    keys += " predict=" + ",".join(str(x) for x in pred)
+            for p in (sampling.get("image_paths") or ()):
+                keys += " image=" + nemochonk_kind.encode_path(p)
+            return keys
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1708,6 +1742,9 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("STAT "):
+                if getattr(self, "nemochonk_engine", False):
+                    self.stat = nemochonk_kind.parse_stat(line)
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
@@ -1969,7 +2006,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}, nemochonk=getattr(self, "nemochonk_engine", False))
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -2404,8 +2441,9 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        _nemo = getattr(self, "nemochonk_engine", False)
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, nemochonk=_nemo)} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, nemochonk=_nemo)}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -2476,6 +2514,9 @@ class StrataEngine:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith("STAT "):
+                    if getattr(self, "nemochonk_engine", False):
+                        self.stat = nemochonk_kind.parse_stat(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -2522,8 +2563,9 @@ class StrataEngine:
         shared queue clean for the next request."""
         if not self.prefill_only or len(ids) < 2 or not self.alive():
             return None
-        head = f"GENI 0{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN 0{self.sampling_keys(sampling or {})}"
+        _nemo = getattr(self, "nemochonk_engine", False)
+        head = f"GENI 0{self.sampling_keys(sampling or {}, nemochonk=_nemo)} {embeddings}" if embeddings else \
+            f"GEN 0{self.sampling_keys(sampling or {}, nemochonk=_nemo)}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -3204,13 +3246,107 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
-def engine_args(cfg: dict) -> list[str]:
+def mtp_retry_args(cfg: dict, exe: str | None = None, extra: list[str] | None = None) -> list[str] | None:
+    """Fallback engine args when Auto DFlash2 fails to start; None for NemoChonk and other custom shape engines."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return None
+    return None
+
+
+def nodraft_retry_args(cfg: dict, exe: str | None = None, extra: list[str] | None = None) -> list[str] | None:
+    """Fallback engine args when Auto drafting fails to start; None for NemoChonk and other custom shape engines."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return None
+    return None
+
+
+def _autocorrect_shape_config(cfg: dict) -> dict:
+    """Fix arch/exe on a run config whose model path clearly names a NemoChonk model."""
+    if not isinstance(cfg, dict):
+        return cfg
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    model_val = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    if model_val and nemochonk_kind.is_nemochonk_model_path(model_val):
+        if cfg.get("arch") != nemochonk_kind.ARCH:
+            cfg["arch"] = nemochonk_kind.ARCH
+        if cfg.get("exe") in (None, "", "component:strata-engine"):
+            cfg["exe"] = nemochonk_kind.REFERENCE
+    return cfg
+
+
+def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
+    """Auto-generate missing vocab.json locally for NemoChonk (.strata / tokenizer.json / tekken.json)."""
+    if (tpath / "vocab.json").exists():
+        return True
+    if not isinstance(cfg, dict):
+        return False
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    is_nemo = nemochonk_kind.is_nemochonk(cfg) or (bool(model_raw) and nemochonk_kind.is_nemochonk_model_path(model_raw))
+    if not is_nemo:
+        return False
+    cwd = Path(str(cfg.get("cwd") or "."))
+    model_path = None
+    if model_raw:
+        p = Path(model_raw)
+        model_path = p if p.is_absolute() else (cwd / p)
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import nemochonk_tokenizer as tok_mod
+    except Exception:  # noqa: BLE001
+        return False
+    search_dirs: list[Path] = []
+    if model_path is not None:
+        home = model_path if model_path.is_dir() else model_path.parent
+        if home.name.lower() != "tokenizer":
+            search_dirs.append(home / "tokenizer")
+        search_dirs.append(home)
+    for d in (tpath, tpath.parent, tpath.parent / "tokenizer"):
+        if d not in search_dirs:
+            search_dirs.append(d)
+    bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"
+    for base in search_dirs:
+        if not base.is_dir():
+            continue
+        for tok_name in ("tokenizer.json", "tokenizer.hf.json"):
+            tj = base / tok_name
+            ct = base / "chat_template.jinja"
+            if not ct.is_file() and bundled.is_file():
+                ct = bundled
+            if tj.is_file() and ct.is_file():
+                try:
+                    tok_mod.convert_files(tj, ct, tpath)
+                    if (tpath / "vocab.json").exists():
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+    for base in search_dirs:
+        tk = base / "tekken.json"
+        if not tk.is_file():
+            continue
+        try:
+            ct = base / "chat_template.jinja"
+            tok_mod.convert_tekken(tk, tpath, ct.read_text(encoding="utf-8") if ct.is_file() else None)
+            if (tpath / "vocab.json").exists():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def engine_args(cfg: dict, exe: str | None = None) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        return nemochonk_kind.engine_args(cfg, exe or str(cfg.get("exe") or ""))
     args = list(cfg["args"])
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
@@ -3860,6 +3996,9 @@ class Service:
             self.stop_ids = {special[m] for m in ("<|content_model_end_sampling|>", "<|endoftext|>") if m in special}
         elif getattr(tokenizer, "pre", None) == "hy_v4":
             self.stop_ids = {tokenizer.special_ids["eos"]}
+        elif getattr(template, "nemochonk", False) or getattr(tokenizer, "pre", None) == "nemochonk":
+            special = getattr(tokenizer, "special_tokens", {})
+            self.stop_ids = {special[m] for m in ("</s>",) if m in special} or {2}
         else:
             self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
                                 tokenizer.encode("<|endoftext|>", parse_special=True))
@@ -4651,6 +4790,11 @@ class Service:
             live["replicas"] = self.engine.replica_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {})}
+        if getattr(self.engine, "nemochonk_engine", False) is True:
+            _nargs = getattr(self.engine, "spawn", (None, []))[1]
+            engine["nemochonk"] = nemochonk_kind.stats_view(
+                getattr(self.engine, "info", None), getattr(self.engine, "last", None),
+                getattr(self.engine, "stat", None), totals, _nargs)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         disk = getattr(self.engine, "disk", None)
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -4735,6 +4879,11 @@ class Service:
             "last_timings": last_t,
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
+            **({"nemochonk": nemochonk_kind.stats_view(
+                    getattr(self.engine, "info", None), getattr(self.engine, "last", None),
+                    getattr(self.engine, "stat", None), totals,
+                    getattr(self.engine, "spawn", (None, []))[1])}
+               if getattr(self.engine, "nemochonk_engine", False) is True else {}),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
@@ -4748,7 +4897,7 @@ class Service:
         for it back (`preserve_thinking` true - the Responses API, which replays what it was given).  The caller's own
         messages are never changed (a copy only of the assistant turns that carried thinking)."""
         kwargs = dict(kwargs)
-        if kwargs.get("preserve_thinking") is not True:
+        if kwargs.get("preserve_thinking") is not True and not getattr(self.template, "nemochonk", False):
             kwargs["preserve_thinking"] = False
             messages = strip_reasoning(messages)
         return messages, kwargs
@@ -4789,6 +4938,15 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if getattr(self.template, "nemochonk", False):
+            if marked_tools is not None:
+                marked_tools, tc = mark_json_literals(marked_tools, self.literals)
+                changed = changed or tc
+            if isinstance(kwargs, dict) and kwargs.get("json_schema") is not None:
+                ms, sc = mark_json_literals(kwargs["json_schema"], self.literals)
+                if sc:
+                    kwargs = {**kwargs, "json_schema": ms}
+                    changed = True
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         return self._encode_rendered(prompt, changed, store)
 
@@ -4891,15 +5049,61 @@ class Service:
         self.req_ctx.pending = None
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        _nemo_no_think = getattr(self.template, "nemochonk", False) and kwargs.get("reasoning_effort") in ("none", "off", "no_think")
+        if force and (kwargs.get("enable_thinking", True) is False or _nemo_no_think):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
         image_counts = None
+        nemo_image_paths = None
         images = images_of(messages)
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+            if getattr(self.engine, "nemochonk_engine", False):
+                _ninfo = getattr(self.engine, "info", {}) or {}
+                if not (_ninfo.get("images") or _ninfo.get("vision")):
+                    raise ValueError("this server was started without the vision encoder (--vision), so it cannot read images")
+                staged: list[str] = []
+                temp_staged: list[str] = []
+                try:
+                    for src in images:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        if src.startswith("data:"):
+                            _, sep, b64 = src.partition(",")
+                            if not sep:
+                                raise ValueError("the image's data: URL is missing a comma")
+                            if len(b64) > (IMAGE_URL_MAX * 4) // 3 + 16:
+                                raise ValueError(f"the image data: URL is over {IMAGE_URL_MAX >> 20} MiB")
+                            raw = Vision.load(src)
+                        else:
+                            raw = Vision.load(src)
+                        if len(raw) > IMAGE_URL_MAX:
+                            raise ValueError(f"the image is over {IMAGE_URL_MAX >> 20} MiB")
+                        raw = Vision.normalize(raw)
+                        if len(raw) > IMAGE_URL_MAX:
+                            raise ValueError(f"the normalized image is over {IMAGE_URL_MAX >> 20} MiB")
+                        ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png"
+                        tf = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+                        try:
+                            tf.write(raw)
+                        finally:
+                            tf.close()
+                        staged.append(tf.name)
+                        temp_staged.append(tf.name)
+                    if nemochonk_images.expands_in_serve(getattr(self.engine, "info", {}) or {}):
+                        ids = nemochonk_images.expand(ids, staged)
+                        nemo_image_paths = list(staged)
+                    self.embeddings.nemo_temp = temp_staged
+                    if isinstance(req, dict):
+                        req["image_paths"] = staged
+                    images = []
+                except Exception:
+                    for p in temp_staged:
+                        Path(p).unlink(missing_ok=True)
+                    raise
+        if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
@@ -4970,11 +5174,11 @@ class Service:
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
         self.req_ctx.pending = {"messages": messages, "tools": tools, "kwargs": dict(kwargs),
-                                "image_counts": image_counts}
+                                "image_counts": image_counts, "nemo_image_paths": nemo_image_paths}
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         thinking = kwargs.get("enable_thinking", True) is not False
-        if self.template.hy4 and kwargs.get("reasoning_effort") in ("none", "off", "no_think"):
+        if (self.template.hy4 or getattr(self.template, "nemochonk", False)) and kwargs.get("reasoning_effort") in ("none", "off", "no_think"):
             thinking = False
         return ids, thinking, max_new
 
@@ -5059,6 +5263,9 @@ class Service:
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
             Path(path).unlink(missing_ok=True)
+        nemo_temp, self.embeddings.nemo_temp = getattr(self.embeddings, "nemo_temp", None), None
+        for p in (nemo_temp or ()):
+            Path(p).unlink(missing_ok=True)
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -5139,7 +5346,10 @@ class Service:
         """A job that will not run: its image embeddings file goes (a job the worker took is dropped by its own
         finally)."""
         if job and job.get("unlink"):
-            Path(job["unlink"]).unlink(missing_ok=True)
+            u = job["unlink"]
+            for p in (u if isinstance(u, (list, tuple)) else (u,)):
+                if p:
+                    Path(p).unlink(missing_ok=True)
 
     def schedule_warm(self, ids, sampling, embeddings=None, unlink=None):
         """Hand the idle prefill worker the canonical next-turn prefix (the tokens the next request will start with).
@@ -5244,13 +5454,29 @@ class Service:
         dummy = {"role": "tool", "content": "\u0000warm"} if reply.get("tool_calls") else \
             {"role": "user", "content": "\u0000warm"}
         marked, marked_tools, changed = mark_think_literals(messages + [dummy], ctx["tools"], self.literals)
-        prompt = self.render_history(marked, marked_tools, ctx["kwargs"])
-        marker = ("<|message_tool|>" if reply.get("tool_calls") else "<|message_user|>") \
-            if getattr(self.template, "inkling", False) else "<|im_start|>"
+        kw = ctx["kwargs"]
+        if getattr(self.template, "nemochonk", False):
+            if marked_tools is not None:
+                marked_tools, tc = mark_json_literals(marked_tools, self.literals)
+                changed = changed or tc
+            if isinstance(kw, dict) and kw.get("json_schema") is not None:
+                ms, sc = mark_json_literals(kw["json_schema"], self.literals)
+                if sc:
+                    kw = {**kw, "json_schema": ms}
+                    changed = True
+        prompt = self.render_history(marked, marked_tools, kw)
+        if getattr(self.template, "inkling", False):
+            marker = "<|message_tool|>" if reply.get("tool_calls") else "<|message_user|>"
+        elif getattr(self.template, "nemochonk", False):
+            marker = "[TOOL_RESULTS]" if reply.get("tool_calls") else "[INST]"
+        else:
+            marker = "<|im_start|>"
         prompt = prompt[:prompt.rindex(marker)]             # drop the last dummy turn
         ids = self._encode_rendered(prompt, changed)
         if ctx.get("image_counts") is not None:              # the history's images, as the request expanded them
             ids = self._expand_images(ids, ctx["image_counts"])
+        elif ctx.get("nemo_image_paths"):
+            ids = nemochonk_images.expand(ids, ctx["nemo_image_paths"])
         return ids
 
     @staticmethod
@@ -5260,7 +5486,7 @@ class Service:
         n = min(len(held), len(canonical))
         return held[:n] != canonical[:n]
 
-    def _schedule_warm(self, ctx, ids, held, answer, calls, truncated, finish, cancel, sampling, emb) -> bool:
+    def _schedule_warm(self, ctx, ids, held, answer, calls, truncated, finish, cancel, sampling, emb, unlink_extra=None) -> bool:
         """Hand the idle prefill the canonical next-turn prefix for this reply, or do nothing.  -> whether it took the
         request's image embeddings file (the worker unlinks it then, this request must not).  Only a completed, clean
         answer is warmed: no cancel, disconnect, error, or tool call the output ended inside.  Called under the FIFO."""
@@ -5280,11 +5506,12 @@ class Service:
             return False
         if not self._warm_differs(held, canonical):
             return False                                     # the engine already holds this prefix
-        if not self.schedule_warm(canonical, sampling, embeddings=emb, unlink=emb):
+        unlink_all = ([emb] if emb else []) + list(unlink_extra or ())
+        if not self.schedule_warm(canonical, sampling, embeddings=emb, unlink=unlink_all or None):
             return False
         print(f"[strata] idle prefill: the next turn's {len(canonical)}-token prefix will be read while idle",
               flush=True)
-        return bool(emb)
+        return bool(unlink_all)
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -5329,6 +5556,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = (InklingOutputParser(tools=tools)
                   if getattr(self.template, "inkling", False)
+                  else NemochonkOutputParser(tools=tools)
+                  if getattr(self.template, "nemochonk", False)
                   else OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
@@ -5366,6 +5595,7 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        nemo_temp, self.embeddings.nemo_temp = getattr(self.embeddings, "nemo_temp", None), None
         answer, calls, announced = [], [], set()        # this reply's content and its completed tool calls
         held = list(ids)                                # the tokens the engine holds after this request
         tail_events, warm_emb = [], False               # parser.finish()'s events; whether the warm owns the .sve
@@ -5515,8 +5745,9 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
-                                        opens = True    # #537: the held </think> was the end: the call opens there
+                                    if force and ((parser.state == "reasoning" and parser.buf == THINK_END)
+                                                  or (getattr(self.template, "nemochonk", False) and not getattr(parser, "reasoning_now", False))):
+                                        opens = True    # #537: the held </think> / [/THINK] was the end: the call opens there
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -5550,7 +5781,7 @@ class Service:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
+                                        and n >= next_loop_check and parser.clean and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
@@ -5565,12 +5796,16 @@ class Service:
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and not parser.buf and not detok.pending():
+                                    if thought >= budget and parser.clean and not detok.pending():
                                         wrap = True
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
+                                    elif getattr(self.template, "nemochonk", False):
+                                        if not getattr(parser, "reasoning_now", False) and getattr(parser, "clean", False) and not detok.pending() and any(ev.kind == "content" for ev in evs):
+                                            opens = True
+                                            break
                                     elif parser.state == "content" and not parser.buf and not detok.pending():
                                         opens = True
                                         break
@@ -5706,6 +5941,8 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             text = REASONING_WRAP_UP + (force or "")
+                        elif getattr(self.template, "nemochonk", False):
+                            text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -5771,6 +6008,11 @@ class Service:
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                **({"nemochonk": nemochonk_kind.stats_view(
+                                        getattr(self.engine, "info", None), last,
+                                        getattr(self.engine, "stat", None), None,
+                                        getattr(self.engine, "spawn", (None, []))[1])}
+                                   if getattr(self.engine, "nemochonk_engine", False) is True else {}),
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
@@ -5837,6 +6079,7 @@ class Service:
                     if not par:
                         warm_emb = self._schedule_warm(
                             ctx, ids, held, answer, calls, finish=finish, cancel=cancel, sampling=sampling, emb=emb,
+                            unlink_extra=nemo_temp,
                             truncated=bool(announced) or (open_call and not any(ev.kind == "tool_call"
                                                                                  for ev in tail_events)))
         except QueueCancelled:
@@ -5860,8 +6103,11 @@ class Service:
                 event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
-            if emb and not warm_emb:                # a scheduled idle prefill owns the file now (it unlinks it)
-                Path(emb).unlink(missing_ok=True)
+            if not warm_emb:                        # a scheduled idle prefill owns the files now (it unlinks them)
+                if emb:
+                    Path(emb).unlink(missing_ok=True)
+                for p in (nemo_temp or ()):
+                    Path(p).unlink(missing_ok=True)
         for ev in cut(tail_events):
             yield "event", ev
         with self.status_lock:
@@ -5877,9 +6123,11 @@ class Service:
                   f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
+        _last_done = getattr(self.engine, "last", None) or {}
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
-                "reasoning_recoveries": recovery_count}
+                "reasoning_recoveries": recovery_count,
+                "pred_drafted": _last_done.get("pred_drafted"), "pred_accepted": _last_done.get("pred_accepted")}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
@@ -6228,10 +6476,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+            _ctd = {"reasoning_tokens": x.get("reasoning_tokens") or 0}
+            _pd, _pa = x.get("pred_drafted"), x.get("pred_accepted")
+            if isinstance(_pd, int) and _pd > 0 and isinstance(_pa, int):
+                _ctd["accepted_prediction_tokens"] = _pa
+                _ctd["rejected_prediction_tokens"] = max(0, _pd - _pa)
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
+                             "service_tier": "standard",
                              # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                             "completion_tokens_details": _ctd}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
@@ -6295,6 +6550,10 @@ def structured_chunks(chunks, validator):
                 yield chunk if progress else None
         result = openai_collect(buffered)
         choice = result["choices"][0]
+        if choice["finish_reason"] == "tool_calls" or choice["message"].get("tool_calls"):
+            for c in buffered:
+                yield c
+            return
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         yield buffered[0]
         delta = {"content": content}
@@ -6373,7 +6632,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": stop,
                                                                        "stop_sequence": x.get("stop_sequence")},
                                     "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
-                                              "output_tokens": x["completion_tokens"]}}
+                                              "output_tokens": x["completion_tokens"], "service_tier": "standard"}}
             yield "message_stop", {"type": "message_stop"}
 
 
@@ -7477,14 +7736,30 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            if "service_tier" in req and req["service_tier"] not in (None, "auto", "default", "standard", "standard_only", "priority", "flex"):
+                raise ValueError(f"unsupported service_tier {req['service_tier']!r}")
+            if "prompt_cache_key" in req and req["prompt_cache_key"] is not None and not isinstance(req["prompt_cache_key"], str):
+                raise ValueError("prompt_cache_key must be a string")
+            if getattr(svc.engine, "nemochonk_engine", False):
+                nemochonk_kind.refuse(svc.engine, req)
+                pred_ids = nemochonk_kind.predict_ids(svc.tok, req)
+                if pred_ids:
+                    req["strata_predict"] = pred_ids
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages)
-            if validator is not None and (tools or req.get("strata_mcp")):
+            if force and getattr(svc.template, "nemochonk", False):
+                force = nemochonk_dialect.force_text(force)
+            native_schema = getattr(svc.template, "native_json_schema", False)
+            messages, validator = prepare_format(req.get("response_format"), messages, inject_prompt=not native_schema)
+            if native_schema and req.get("response_format"):
+                js = format_schema(req.get("response_format"))
+                if js is not None:
+                    kw["json_schema"] = js
+            if validator is not None and (tools or req.get("strata_mcp")) and not native_schema:
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -7660,6 +7935,11 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            if getattr(svc.engine, "nemochonk_engine", False):
+                try:
+                    nemochonk_kind.refuse(svc.engine, req)
+                except ValueError as e:
+                    raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             # the Responses API is the one client that gets its thinking back and replays it, so it is part of the
@@ -7670,7 +7950,13 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                _rf = responses_api.text_format(req)
+                _native_schema = getattr(svc.template, "native_json_schema", False)
+                messages, validator = prepare_format(_rf, messages, with_tools=bool(tools), inject_prompt=not _native_schema)
+                if _native_schema and _rf:
+                    _js = format_schema(_rf)
+                    if _js is not None:
+                        kw["json_schema"] = _js
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -7732,11 +8018,15 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            if getattr(svc.engine, "nemochonk_engine", False):
+                nemochonk_kind.refuse(svc.engine, req)
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            if force and getattr(svc.template, "nemochonk", False):
+                force = nemochonk_dialect.force_text(force)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
@@ -8096,8 +8386,10 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
+            if value in ("xhigh", "max"):
+                value = "max"
+            elif value not in ("none", "low", "medium", "high"):
+                raise ValueError("reasoning_effort: none, low, medium, high or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -8383,7 +8675,11 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {
+    "qwen4exp": "qwen3.8-flash-next",
+    "qwen35moe": "qwen3.6-35b-a3b",
+    "nemochonk": "nemochonk-nano-95b-a7b",
+}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -8396,6 +8692,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Mistral 5 Nano NemoChonk-Nano-95B-A7B: temperature 1.0, top_p 1.0, min_p 0.005 (no repetition penalty)
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
 }
 
 
@@ -8497,6 +8796,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
+    ap.add_argument("--no-api-key", action="store_true",
+                    help="allow non-loopback bind without an API key")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
@@ -8620,6 +8921,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
+        _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -8633,7 +8936,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
         pre = meta.get("pre", "qwen35")
         aliases = ({int(i): text for i, text in meta.get("aliases", {}).items()} if pre == "hy_v4" else None)
-        tok = ST.Tokenizer(tokens, merges, types, pre=pre, special_ids=meta.get("special_ids"), aliases=aliases)
+        tok = ST.Tokenizer(tokens, merges, types, pre=pre, special_ids=meta.get("special_ids"),
+                           aliases=aliases, normalizer=meta.get("normalizer"))
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -8751,8 +9055,13 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
+    # the model's own chat template (exported with its tokenizer), else the family/default template
     tpl = tpath / "chat_template.jinja"
+    if not tpl.exists() and nemochonk_kind.is_nemochonk(cfg):
+        tpl = ROOT / "data/nemochonk-chat_template.jinja"
+    if nemochonk_kind.is_nemochonk(cfg):
+        use_family("nemochonk")
+        nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
