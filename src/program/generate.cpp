@@ -1321,6 +1321,7 @@ struct Options {
     int dflash2_block = 0;
     /// --hybrid-mode auto|dflash2|mtp|long-ctx: primary drafter arbitration when both --dflash2 and --mtp are set.
     std::string hybrid_mode = "auto";
+    bool hybrid_mode_set = false;
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -3436,6 +3437,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-block") o.dflash2_block = std::atoi(next("--dflash2-block"));
         else if (a == "--hybrid-mode") {
             o.hybrid_mode = next("--hybrid-mode");
+            o.hybrid_mode_set = true;
             if (o.hybrid_mode != "auto" && o.hybrid_mode != "dflash2" &&
                 o.hybrid_mode != "mtp" && o.hybrid_mode != "long-ctx") {
                 std::fprintf(stderr, "strata generate: --hybrid-mode takes auto, dflash2, mtp or long-ctx\n");
@@ -5252,6 +5254,14 @@ int main(int argc, char** argv) {
                                  "only %d of %d draft proposals will be verified per window (recommend --spec %d)\n",
                          o.spec, o.dflash2_block, o.spec - 1, o.dflash2_block - 1, o.dflash2_block);
         }
+    }
+    if (o.hybrid_mode_set && (o.dflash2.empty() || o.mtp.empty())) {
+        std::fprintf(stderr, "strata generate: --hybrid-mode requires both --dflash2 and --mtp\n");
+        return 2;
+    }
+    if (!o.dflash2.empty() && !o.mtp.empty() && o.hybrid_mode == "long-ctx" && o.spec_long_ctx == 0) {
+        std::fprintf(stderr, "strata generate: --hybrid-mode long-ctx: --spec-long-ctx not set; "
+                             "defaulting switch threshold to 2048 tokens\n");
     }
     if (o.spec_long_ctx > 0 && o.batch > 0) {
         std::fprintf(stderr, "strata generate: --spec-long-ctx cannot be combined with --batch "
@@ -18072,6 +18082,8 @@ int main(int argc, char** argv) {
                     if (chain_n > 0 && !chain_fixed) {
                         double p_prim = 1.0;
                         if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
+                            // Greedy DFlash2 fills dprob with 1.0 (point mass); approximate full-block pass
+                            // probability from EMA mean acceptance (sampled mode uses per-slot dprob[i] below).
                             const double mean_acc = std::clamp(
                                 (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
                                     (double) std::max(1, T - 1),
@@ -19905,6 +19917,8 @@ int main(int argc, char** argv) {
                 if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
                     double p_prim = 1.0;
                     if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
+                        // Greedy DFlash2 fills dprob with 1.0 (point mass); approximate full-block pass
+                        // probability from EMA mean acceptance (sampled mode uses per-slot dprob[i] below).
                         const double mean_acc = std::clamp(
                             (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
                                 (double) std::max(1, T - 1),
