@@ -120,17 +120,21 @@ The multi-token prediction (MTP) draft layer proposes the tokens of a verify win
 | Flag | Value | Default | Description |
 |---|---|---|---|
 | `--mtp` | `DIR` | none | runtime directory of the MTP draft layer |
+| `--dflash2` | `DIR` | none | checkpoint directory (`config.json` + `model.safetensors`) of the DFlash2 block drafter; can run standalone or in hybrid mode with `--mtp` (see [DFLASH2.md](DFLASH2.md)) |
+| `--dflash2-block` | `N` | `0` (checkpoint default, `8`) | DFlash2 block size (`2..8`; proposes `N - 1` draft tokens) |
+| `--hybrid-mode` | `auto\|dflash2\|mtp\|long-ctx` | `auto` | primary drafter selection when both `--dflash2` and `--mtp` are loaded (`auto` = online `tok/ms` arbitration via `DraftPolicy`; `long-ctx` = DFlash2 below `--spec-long-ctx` / 2048, MTP at or above) |
 | `--spec` | `N` | `0` (plain decode; `2` on Metal) | verify window size: the last accepted token plus `N-1` drafts |
 | `--spec-min-p` | `P` | `0` (always `--spec-1` drafts) | the draft layer's probability floor for another guess; setup writes `0.5` |
+| `--spec-long-ctx` | `N` | `0` (off) | with MTP only: drop to window size 2 when prompt >= `N`; with `--hybrid-mode long-ctx`: position threshold to switch primary drafter from DFlash2 to MTP |
 | `--spec-split` | no value | off | opt-in split verify window; exact, and slower (comment in `generate.cpp`) |
 | `--no-spec-split` | no value | off | turn the split verify window off; the same as the default |
-| `--suffix-draft` | `N` | `3` | draft from an earlier repeat of the last N+ tokens when the draft policy expects a gain; `0` = MTP only |
+| `--suffix-draft` | `N` | `3` | draft from an earlier repeat of the last N+ tokens when the draft policy expects a gain over the active primary drafter (MTP or DFlash2); `0` = neural drafter only |
 | `--mtp-window` | `N` | `32768` | the draft layer attends to the last N cells; `0` = every cell |
 | `--mtp-max-t` | `M` | `0` (= `--spec`) | cap the MTP's windows at M tokens; longer windows come from suffix matches |
 | `--mtp-hnorm` | `pooled\|stream` | `pooled` | one RMS over all four streams, or one per stream (llama.cpp's graph) |
 | `--mtp-q4` | `all\|proj\|head` | none (off) | 4-bit copies of the draft projections and/or the draft head |
 | `--mtp-draft-vocab` | `PATH` | `<mtp>/draft_vocab.bin` | the draft head's token subset file |
-| `--lookup-chain` | `K` | `0` (off) | append up to K prompt-lookup drafts after the MTP's drafts; the window grows to at most 8 |
+| `--lookup-chain` | `K` | `0` (off) | append up to K prompt-lookup drafts after the active primary drafter's (MTP or DFlash2) drafts; the window grows to at most 8 |
 | `--lookup-chain-min` | `M` | `3` | the shortest context match that `--lookup-chain` extends on |
 | `--coupled-draft` | no value | off | the draft layer samples with the target's chain instead of proposing the argmax; `STRATA_SPEC_COUPLED=1` also turns it on |
 | `--no-coupled-draft` | no value | off | propose argmax drafts; turns coupled sampling off |

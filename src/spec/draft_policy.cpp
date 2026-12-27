@@ -21,6 +21,8 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
 // one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
 constexpr double kStaleRounds = 300.0;
+constexpr int kDrafterProbes = 4;           // each primary drafter is tried this often before arbitration decides
+constexpr double kDrafterStaleRounds = 64.0; // re-probe the inactive primary drafter after this many rounds
 
 }  // namespace
 
@@ -36,39 +38,102 @@ double DraftPolicy::lookup_rate(int match) const {
     return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
 }
 
-double DraftPolicy::cost_ms(int t) const {
+double DraftPolicy::scaled_cost(const std::array<double, kMaxT + 1>& c,
+                                const std::array<double, kMaxT + 1>& n, int t) {
     t = std::clamp(t, 1, kMaxT);
-    if (cost_n_[t] > 0) return cost_[t];
+    if (n[t] > 0) return c[t];
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
     for (int u = 1; u <= kMaxT; ++u)
-        if (cost_n_[u] > 0) {
-            const double w = std::min(cost_n_[u], 20.0);
-            num += w * cost_[u] * kShape[t] / kShape[u];
+        if (n[u] > 0) {
+            const double w = std::min(n[u], 20.0);
+            num += w * c[u] * kShape[t] / kShape[u];
             den += w;
         }
-    return den > 0 ? num / den : kShape[t];
+    return den > 0 ? num / den : -1.0;
+}
+
+double DraftPolicy::cost_ms(int t) const {
+    const double s = scaled_cost(cost_, cost_n_, t);
+    return s > 0.0 ? s : kShape[std::clamp(t, 1, kMaxT)];
+}
+
+double DraftPolicy::cost_ms(Drafter src, int t) const {
+    if (src == Drafter::DFlash2) {
+        const double s = scaled_cost(d2_cost_, d2_cost_n_, t);
+        if (s > 0.0) return s;
+    } else if (src == Drafter::Mtp) {
+        const double s = scaled_cost(mtp_cost_, mtp_cost_n_, t);
+        if (s > 0.0) return s;
+    }
+    return cost_ms(t);
 }
 
 bool DraftPolicy::stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[t] > kStaleRounds; }
 
+bool DraftPolicy::stale_for(Drafter src, int t) const {
+    if (src == Drafter::DFlash2) return d2_cost_n_[t] > 0 && rounds_ - d2_last_[t] > kStaleRounds;
+    if (src == Drafter::Mtp) return mtp_cost_n_[t] > 0 && rounds_ - mtp_last_[t] > kStaleRounds;
+    return stale(t);
+}
+
+double DraftPolicy::cost_n_for(Drafter src, int t) const {
+    if (src == Drafter::DFlash2) return d2_cost_n_[t];
+    if (src == Drafter::Mtp) return mtp_cost_n_[t];
+    return cost_n_[t];
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
+    t = std::clamp(t, 1, kMaxT);
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
-DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
+double DraftPolicy::dflash2_tokens(int t) const {
+    t = std::clamp(t, 1, kMaxT);
+    if (d2_n_[t] > 0) return d2_tok_[t];
+    return 1.0 + 0.7 * (t - 1);
+}
+
+double DraftPolicy::primary_tokens(Drafter primary, int t) const {
+    return primary == Drafter::DFlash2 ? dflash2_tokens(t) : mtp_tokens(t);
+}
+
+Drafter DraftPolicy::choose_primary(int t_d2, int t_mtp, bool d2_avail, bool mtp_avail) const {
+    if (d2_avail && !mtp_avail) return Drafter::DFlash2;
+    if (!d2_avail && mtp_avail) return Drafter::Mtp;
+    if (!d2_avail && !mtp_avail) return Drafter::Mtp;
+
+    if (d2_rounds_ < kDrafterProbes) return Drafter::DFlash2;
+    if (mtp_rounds_ < kDrafterProbes) return Drafter::Mtp;
+
+    const bool d2_stale = (rounds_ - d2_last_used_) >= kDrafterStaleRounds;
+    const bool mtp_stale = (rounds_ - mtp_last_used_) >= kDrafterStaleRounds;
+    if (d2_stale && mtp_stale) return d2_last_used_ <= mtp_last_used_ ? Drafter::DFlash2 : Drafter::Mtp;
+    if (d2_stale) return Drafter::DFlash2;
+    if (mtp_stale) return Drafter::Mtp;
+
+    t_d2 = std::clamp(t_d2, 1, max_t_);
+    t_mtp = std::clamp(t_mtp, 1, max_t_);
+    const double rate_d2 = dflash2_tokens(t_d2) / cost_ms(Drafter::DFlash2, t_d2);
+    const double rate_mtp = mtp_tokens(t_mtp) / cost_ms(Drafter::Mtp, t_mtp);
+    if (last_primary_ == Drafter::DFlash2)
+        return rate_mtp > rate_d2 * (1.0 + margin_) ? Drafter::Mtp : Drafter::DFlash2;
+    return rate_d2 > rate_mtp * (1.0 + margin_) ? Drafter::DFlash2 : Drafter::Mtp;
+}
+
+DraftPolicy::Pick DraftPolicy::choose_with(Drafter primary, int t_primary, int lookup_k, int match) const {
     Pick p;
-    p.t = std::clamp(t_mtp, 1, max_t_);
+    p.t = std::clamp(t_primary, 1, max_t_);
     if (lookup_k <= 0) return p;
-    const double base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double base = primary_tokens(primary, p.t) / cost_ms(primary, p.t);
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
         qi *= q;
         e += qi;
-        const double r = e / cost_ms(k + 1);
+        const double r = e / cost_ms(Drafter::Lookup, k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
@@ -89,75 +154,133 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     return p;
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
+    return choose_with(Drafter::Mtp, t_mtp, lookup_k, match);
+}
+
+void DraftPolicy::observe(Drafter src, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     if (round_ms > 0) {
         cost_[t] = cost_n_[t] > 0 ? (1.0 - kCostAlpha) * cost_[t] + kCostAlpha * round_ms : round_ms;
         cost_n_[t] += 1.0;
         last_[t] = rounds_;
+        if (src == Drafter::DFlash2) {
+            d2_cost_[t] = d2_cost_n_[t] > 0 ? (1.0 - kCostAlpha) * d2_cost_[t] + kCostAlpha * round_ms : round_ms;
+            d2_cost_n_[t] += 1.0;
+            d2_last_[t] = rounds_;
+        } else if (src == Drafter::Mtp) {
+            mtp_cost_[t] = mtp_cost_n_[t] > 0 ? (1.0 - kCostAlpha) * mtp_cost_[t] + kCostAlpha * round_ms : round_ms;
+            mtp_cost_n_[t] += 1.0;
+            mtp_last_[t] = rounds_;
+        }
     }
     rounds_ += 1.0;
-    if (lookup) {
+    if (src == Drafter::Lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
+    } else if (src == Drafter::DFlash2) {
+        const double got = accepted + 1.0;
+        d2_tok_[t] = d2_n_[t] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t] + kTokAlpha * got : got;
+        d2_n_[t] += 1.0;
+        d2_rounds_ += 1.0;
+        d2_last_used_ = rounds_;
+        last_primary_ = Drafter::DFlash2;
     } else {
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
+        mtp_rounds_ += 1.0;
+        mtp_last_used_ = rounds_;
+        last_primary_ = Drafter::Mtp;
     }
 }
 
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    observe(lookup ? Drafter::Lookup : Drafter::Mtp, t, accepted, match, round_ms);
+}
+
 double DraftPolicy::chain_rate(int match) const {
-    // prior: a chained draft is a lookup continuing the MTP's drafts - weaker evidence than a plain match of that length
+    // prior: a chained draft is a lookup continuing the primary drafter's drafts - weaker evidence than a plain match of that length
     constexpr double kChainPrior[kBuckets] = {0.45, 0.65, 0.8, 0.9};
     const int b = bucket(match);
     return (cok_[b] + kPriorN * kChainPrior[b]) / (cok_[b] + cbad_[b] + kPriorN);
 }
 
-int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
-    t_mtp = std::clamp(t_mtp, 1, max_t_);
-    const int kmax = std::min(k_avail, max_t_ - t_mtp);
+int DraftPolicy::chain_with(Drafter primary, int t_primary, double p_primary, int k_avail, int match) const {
+    t_primary = std::clamp(t_primary, 1, max_t_);
+    const int kmax = std::min(k_avail, max_t_ - t_primary);
     if (kmax <= 0) return 0;
-    const double e0 = mtp_tokens(t_mtp), base = e0 / cost_ms(t_mtp), c = chain_rate(match);
-    p_mtp = std::clamp(p_mtp, 0.0, 1.0);
+    const double e0 = primary_tokens(primary, t_primary);
+    const double base = e0 / cost_ms(primary, t_primary);
+    const double c = chain_rate(match);
+    p_primary = std::clamp(p_primary, 0.0, 1.0);
     double gain = 0.0, ci = 1.0, best = 0.0;
     int best_k = 0;
     for (int k = 1; k <= kmax; ++k) {
         ci *= c;
         gain += ci;
-        const double r = (e0 + p_mtp * gain) / cost_ms(t_mtp + k);
+        const double r = (e0 + p_primary * gain) / cost_ms(primary, t_primary + k);
         if (r > best) { best = r; best_k = k; }
     }
-    const int t_full = t_mtp + kmax;
-    const bool need_probe = cost_n_[t_full] < kProbes || stale(t_full);
+    const int t_full = t_primary + kmax;
+    const bool need_probe = cost_n_for(primary, t_full) < kProbes || stale_for(primary, t_full);
     if (best_k > 0 && best > base * (1.0 + margin_)) {
         // As choose(): a profitable shorter chain must not keep an unmeasured or stale full size from being measured.
-        if (best_k < kmax && p_mtp * c >= 0.6 && need_probe) return kmax;
+        if (best_k < kmax && p_primary * c >= 0.6 && need_probe) return kmax;
         return best_k;
     }
     // as choose(): a size whose cost is only guessed is tried a few times when the continuation looks likely
-    if (need_probe && p_mtp * c >= 0.6) return kmax;
+    if (need_probe && p_primary * c >= 0.6) return kmax;
     return 0;
 }
 
-void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
-    const int t = std::clamp(t_mtp + k, 1, kMaxT);
+int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
+    return chain_with(Drafter::Mtp, t_mtp, p_mtp, k_avail, match);
+}
+
+void DraftPolicy::observe_chain(Drafter primary, int t_primary, int k, int accepted, int match, double round_ms) {
+    t_primary = std::clamp(t_primary, 1, kMaxT);
+    const int t = std::clamp(t_primary + k, 1, kMaxT);
     if (round_ms > 0) {
         cost_[t] = cost_n_[t] > 0 ? (1.0 - kCostAlpha) * cost_[t] + kCostAlpha * round_ms : round_ms;
         cost_n_[t] += 1.0;
         last_[t] = rounds_;
+        if (primary == Drafter::DFlash2) {
+            d2_cost_[t] = d2_cost_n_[t] > 0 ? (1.0 - kCostAlpha) * d2_cost_[t] + kCostAlpha * round_ms : round_ms;
+            d2_cost_n_[t] += 1.0;
+            d2_last_[t] = rounds_;
+        } else {
+            mtp_cost_[t] = mtp_cost_n_[t] > 0 ? (1.0 - kCostAlpha) * mtp_cost_[t] + kCostAlpha * round_ms : round_ms;
+            mtp_cost_n_[t] += 1.0;
+            mtp_last_[t] = rounds_;
+        }
     }
     rounds_ += 1.0;
-    // the MTP part is an ordinary MTP window as far as its own drafts go
-    const int mtp_acc = std::min(accepted, t_mtp - 1);
-    const double got = mtp_acc + 1.0;
-    mtp_tok_[t_mtp] = mtp_n_[t_mtp] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_mtp] + kTokAlpha * got : got;
-    mtp_n_[t_mtp] += 1.0;
-    if (accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
-    const int b = bucket(match), ok = accepted - (t_mtp - 1);
+    // the primary part is an ordinary primary window as far as its own drafts go
+    const int prim_acc = std::min(accepted, t_primary - 1);
+    const double got = prim_acc + 1.0;
+    if (primary == Drafter::DFlash2) {
+        d2_tok_[t_primary] = d2_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t_primary] + kTokAlpha * got : got;
+        d2_n_[t_primary] += 1.0;
+        d2_rounds_ += 1.0;
+        d2_last_used_ = rounds_;
+        last_primary_ = Drafter::DFlash2;
+    } else {
+        mtp_tok_[t_primary] = mtp_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_primary] + kTokAlpha * got : got;
+        mtp_n_[t_primary] += 1.0;
+        mtp_rounds_ += 1.0;
+        mtp_last_used_ = rounds_;
+        last_primary_ = Drafter::Mtp;
+    }
+    if (accepted < t_primary - 1) return;   // the chain was never reached: it says nothing about the lookup
+    const int b = bucket(match), ok = accepted - (t_primary - 1);
     cok_[b] = kDecay * cok_[b] + ok;
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
+}
+
+void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
+    observe_chain(Drafter::Mtp, t_mtp, k, accepted, match, round_ms);
 }
 
 }  // namespace strata::spec

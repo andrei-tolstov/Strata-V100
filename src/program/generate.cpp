@@ -797,6 +797,16 @@ struct Dflash2Driver {
     }
 };
 
+// STRATA_HYBRID_ALTERNATE=1 (diagnostic / stress test): in hybrid DFlash2 + MTP mode, alternate primary drafter
+// every decode round to verify K/V and tap synchronization under constant switching.
+bool hybrid_alternate_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HYBRID_ALTERNATE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
 // loop is dropped without draining the groups first.  A pipelined read never gives way (batch_read_piece), so the
 // BYIELD is for a read that has ended, and the drain (and the refill after it) did nothing for it
@@ -1309,6 +1319,8 @@ struct Options {
     /// --dflash2-block N: the block size (0 = the checkpoint's, 8).  The block proposes N - 1 slots, so --spec must
     /// be N or more for every slot to be verified.
     int dflash2_block = 0;
+    /// --hybrid-mode auto|dflash2|mtp|long-ctx: primary drafter arbitration when both --dflash2 and --mtp are set.
+    std::string hybrid_mode = "auto";
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -1622,6 +1634,8 @@ void usage() {
                  "                       proposes up to 7 tokens per window; the verify window still decides every token.\n"
                  "                       Needs --spec 2 or more, the native head, and --pipeline-windows 0 or 1.\n"
                  "  --dflash2-block N    the block size (default: the checkpoint's, 8): it proposes N - 1 tokens\n"
+                 "  --hybrid-mode auto|dflash2|mtp|long-ctx  primary drafter selection when both --dflash2 and --mtp\n"
+                 "                       are loaded (default: auto, online tok/ms arbitration via DraftPolicy)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -2565,6 +2579,7 @@ std::string conversation_disk_identity_key(const Options& o, const strata::core:
     put_path("dflash2", o.dflash2);
     putn("dflash2_on", o.dflash2.empty() ? 0 : 1);
     putn("dflash2_block", (long long) o.dflash2_block);
+    if (!o.dflash2.empty() && !o.mtp.empty()) put("hybrid_mode", o.hybrid_mode);
     put("kv", o.kv);
     const char* kv_rot = std::getenv("STRATA_KV_ROT");   // the opt-in Hadamard rotation over int8 K/V
     putn("kv_rot", kv_rot != nullptr && kv_rot[0] == '1' ? 1 : 0);
@@ -3419,6 +3434,14 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-block") o.dflash2_block = std::atoi(next("--dflash2-block"));
+        else if (a == "--hybrid-mode") {
+            o.hybrid_mode = next("--hybrid-mode");
+            if (o.hybrid_mode != "auto" && o.hybrid_mode != "dflash2" &&
+                o.hybrid_mode != "mtp" && o.hybrid_mode != "long-ctx") {
+                std::fprintf(stderr, "strata generate: --hybrid-mode takes auto, dflash2, mtp or long-ctx\n");
+                return 2;
+            }
+        }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -4051,6 +4074,10 @@ int main(int argc, char** argv) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         const int chain_base = o.spec;
         o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyMaxT
+    }
+    if (!o.dflash2.empty() && !o.mtp.empty() && o.spec >= 2) {
+        const int need = std::min(std::max(o.dflash2_block, o.mtp_max_t), 8);   // kVerifyMaxT
+        if (need > o.spec) o.spec = need;
     }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -5166,7 +5193,8 @@ int main(int argc, char** argv) {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
             const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
-            const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + 1000 + 96) << 20);   // + drafter/head, windows
+            const int64_t drafter_mib = (!o.dflash2.empty() && !o.mtp.empty()) ? 2300 : 1000;
+            const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + drafter_mib + 96) << 20);   // + drafter(s)/head, windows
             const int64_t room = (int64_t) fb - held_back;
             cudaDeviceProp dp{};
             cudaGetDeviceProperties(&dp, 0);
@@ -5191,8 +5219,8 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // --dflash2's OWN CONTRACT, BEFORE ANY NORMALIZATION.  The DFlash2 block drafter is a SECOND drafter (never a
-    // complement of the MTP), it needs the window path, and its block is bounded by the verify window.  Every one of
+    // --dflash2's OWN CONTRACT, BEFORE ANY NORMALIZATION.  The DFlash2 block drafter can run standalone or in hybrid
+    // mode alongside --mtp; it needs the window path, and its block is bounded by the verify window.  Every one of
     // these is a hard start-up refusal (exit 2), and it is checked on the RAW flags: the pipeline normalization below
     // (and every later one) would otherwise turn the offending option off first and leave a run that looks like a
     // DFlash2 run and is not one.  The checkpoint/config/backend checks stay with the load.
@@ -5203,7 +5231,6 @@ int main(int argc, char** argv) {
                                     batch_mtp_raw_env[0] != '0');
         const char* why = o.spec < 2
                               ? "it needs --spec T (T >= 2): a window of one token is not speculation"
-                              : !o.mtp.empty() ? "it and --mtp are two drafters for one window"
                               : batch_mtp_raw ? "it and --batch-mtp are two drafters for one window"
                               : o.batch >= 2 ? "it needs serial requests; --batch 2 or more is not supported"
                               : !o.loop_adapter.empty() ? "it cannot be combined with --loop-adapter"
@@ -17206,6 +17233,11 @@ int main(int argc, char** argv) {
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
+            int64_t d2_windows = 0, d2_drafts = 0, d2_ok = 0;
+            int64_t mtp_windows = 0, mtp_drafts = 0, mtp_ok = 0;
+            const bool hybrid_on = d2.on && use_mtp;
+            const bool has_primary = d2.on || use_mtp;
+            strata::spec::Drafter active_primary = d2.on ? strata::spec::Drafter::DFlash2 : strata::spec::Drafter::Mtp;
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
@@ -17973,6 +18005,19 @@ int main(int argc, char** argv) {
             // drafts.  Greedy unless this request's coupled / probabilistic mode asked for a sampled path.
             const bool d2_sampled = strata::core::coupled_draft_env() && !req_sp.greedy && req_sp.temperature > 0.0f &&
                                     req_sp.temperature >= strata::core::spec_min_temp();
+            const int t_d2_nom = d2.on ? 1 + std::min(d2.slots, o.spec - 1) : 1;
+            auto pick_next_primary = [&](int64_t next_pos) -> strata::spec::Drafter {
+                using strata::spec::Drafter;
+                if (!hybrid_on) return d2.on ? Drafter::DFlash2 : Drafter::Mtp;
+                if (hybrid_alternate_env()) return (rounds % 2 == 0) ? Drafter::DFlash2 : Drafter::Mtp;
+                if (o.hybrid_mode == "dflash2") return Drafter::DFlash2;
+                if (o.hybrid_mode == "mtp") return Drafter::Mtp;
+                if (o.hybrid_mode == "long-ctx") {
+                    const int64_t thresh = o.spec_long_ctx > 0 ? o.spec_long_ctx : 2048;
+                    return next_pos >= thresh ? Drafter::Mtp : Drafter::DFlash2;
+                }
+                return policy.choose_primary(t_d2_nom, S_mtp, true, true);
+            };
             auto d2_block = [&](int32_t anchor, int64_t pos) -> bool {
                 if (!d2.propose(anchor, pos, d2_sampled ? req_sp.temperature : 0.0f, !d2_sampled, req_sp.seed, err))
                     return false;
@@ -17983,8 +18028,9 @@ int main(int argc, char** argv) {
                 return true;
             };
             while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (d2.on) {   // DFlash2: the slots one block proposes, and --spec-min-p's early stop over their q
+                int T = 1;   // no drafter: one token a round unless a lookup draft fires
+                if (active_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                    // DFlash2: the slots one block proposes, and --spec-min-p's early stop over their q
                     T = 1 + std::min(d2.slots, o.spec - 1);
                     if (req_spec_min_p > 0.0) {
                         int k = 0;
@@ -17993,27 +18039,30 @@ int main(int argc, char** argv) {
                             ++k;
                         T = 1 + k;
                     }
-                } else if (use_mtp && req_spec_min_p > 0.0) {
-                    T = 1;
-                    while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                } else if (use_mtp) {
+                    T = S_mtp;
+                    if (req_spec_min_p > 0.0) {
+                        T = 1;
+                        while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                    }
                 }
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
-                // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
-                // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
+                // a repeat of earlier context (prompt lookup) where the active primary drafter's first guess agrees:
+                // the policy takes it when its expected tokens per ms beat the primary window's
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (o.suffix_draft > 0 && !first_window) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
-                        const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
+                    if (k > 0 && (!has_primary || sbuf[0] == drafts[0])) {
+                        const strata::spec::DraftPolicy::Pick pk = policy.choose_with(active_primary, T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
                 }
-                // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+                // --lookup-chain: what followed an earlier occurrence of the context + the primary drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && has_primary && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -18021,9 +18070,17 @@ int main(int argc, char** argv) {
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
-                        double p_mtp = 1.0;
-                        for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
-                        chain_n = policy.chain(T, p_mtp, chain_n, cm);
+                        double p_prim = 1.0;
+                        if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
+                            const double mean_acc = std::clamp(
+                                (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
+                                    (double) std::max(1, T - 1),
+                                0.0, 1.0);
+                            p_prim = std::pow(mean_acc, T - 1);
+                        } else {
+                            for (int i = 0; i < T - 1; ++i) p_prim *= dprob[(size_t) i];
+                        }
+                        chain_n = policy.chain_with(active_primary, T, p_prim, chain_n, cm);
                     }
                 }
                 const int T_mtp = T;
@@ -18213,13 +18270,14 @@ int main(int argc, char** argv) {
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 const double budget_gate_start = abudget.on ? ver.ms_gate : 0.0;
-                // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
-                // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
-                // (never on a first window: a merged one holds prompt tokens, not drafts)
-                if (use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
-                // DFlash2 under STRATA_SPEC_PROB: the block's per-slot conditional q, judged by rejection sampling
-                // (a point-mass block, the greedy case, sets no q and keeps the exact-match rule)
-                if (d2.on && d2.n_q > 0 && !from_sfx && !first_window && T_mtp > 1 && strata::core::spec_prob_env())
+                // STRATA_SPEC_PROB: the active primary drafter's distributions q, judged by rejection sampling
+                // (core/spec_prob.hpp); a suffix window and the lookup chain's tail are point masses and keep the
+                // exact-match rule (never on a first window: a merged one holds prompt tokens, not drafts)
+                if (active_primary == strata::spec::Drafter::Mtp && use_mtp && mtp.prob() &&
+                    !from_sfx && !first_window && T_mtp > 1)
+                    ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                else if (active_primary == strata::spec::Drafter::DFlash2 && d2.on && d2.n_q > 0 &&
+                         !from_sfx && !first_window && T_mtp > 1 && strata::core::spec_prob_env())
                     ver.set_spec_q(d2.q_rows.data(), std::min(d2.n_q, T_mtp - 1));
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -18258,9 +18316,16 @@ int main(int argc, char** argv) {
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
-                if (!from_sfx && !first_window)
+                if (!from_sfx && !first_window) {
+                    if (active_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                        ++d2_windows; d2_drafts += T_mtp - 1; d2_ok += std::min(a, T_mtp - 1);
+                    } else if (use_mtp) {
+                        ++mtp_windows; mtp_drafts += T_mtp - 1; mtp_ok += std::min(a, T_mtp - 1);
+                    }
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
-                if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
+                }
+                if (active_primary == strata::spec::Drafter::Mtp && use_mtp && strata::core::MtpDrafter::top2_env() &&
+                    !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
@@ -18323,22 +18388,33 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
-                // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
-                // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
-                    mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
+                const strata::spec::Drafter next_primary = pick_next_primary(p + a + 1);
+                const bool done_after_round = eos || produced_n >= max_new;
                 bool drafted = true;
-                if (d2.on) {
-                    drafted = eos || produced_n >= max_new || d2_block(outv[(size_t) a], p + a + 1);
-                } else if (use_mtp) {
-                    if (!eos && produced_n < max_new) {
-                        drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                            (float) req_spec_min_p);
-                    } else {
+                if (done_after_round) {
+                    if (use_mtp) {
                         drafted = strata::program::draft_kv::finish_serial_window(
                             req_ckpt && (o.prompt_cache > 0 || disk_enabled), merged, a + 1,
                             [&](int kept) { return mtp.prefill(ver.final_R_all(), outv.data(), kept, p, err); });
                     }
+                } else if (next_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                    // Hybrid sync invariant: keep MTP K/V cells [p, p + a] up to date asynchronously while DFlash2
+                    // proposes the next block; for a merged first window, rows 0..T-2 were already prefilled above.
+                    if (use_mtp) {
+                        drafted = merged
+                                      ? mtp.prefill(ver.final_R(a), &outv[(size_t) a], 1, p + a, err, /*sync=*/false)
+                                      : mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                    }
+                    if (drafted) drafted = d2_block(outv[(size_t) a], p + a + 1);
+                    // Wait for MTP's async prefill before the next ver.run() overwrites ver.final_R_all().
+                    if (use_mtp && drafted) drafted = mtp.idle(err);
+                } else if (use_mtp) {
+                    // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
+                    // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
+                    if (hist_n > 0 && mtp.coupled())
+                        mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
+                    drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                        (float) req_spec_min_p);
                 }
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -18361,11 +18437,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
+                    policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
-                    policy.observe_chain(T_mtp, chain_n, a, cm,
+                else if (timed_round && !eos)   // a chained window: its primary part, its chain, its cost
+                    policy.observe_chain(active_primary, T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                active_primary = next_primary;
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
@@ -18910,6 +18987,15 @@ int main(int argc, char** argv) {
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
+            if (hybrid_on)
+                std::fprintf(stderr, "strata serve: hybrid draft (%s): dflash2 %lld windows (%lld/%lld accepted), "
+                                     "mtp %lld windows (%lld/%lld accepted), suffix %lld windows (%lld/%lld), "
+                                     "lookup chain %lld windows (%lld/%lld)\n",
+                             o.hybrid_mode.c_str(),
+                             (long long) d2_windows, (long long) d2_ok, (long long) d2_drafts,
+                             (long long) mtp_windows, (long long) mtp_ok, (long long) mtp_drafts,
+                             (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts,
+                             (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
@@ -19098,13 +19184,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
-            prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-                // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
-                std::vector<int32_t> nxt((size_t) T);
-                for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
-                if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;   // E-9
-                return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
-            };
         }
         if (d2.on) {
             // --dflash2: the BATCHED prompt path's own taps (Prefill::set_dflash2_taps): every chunk feeds the
@@ -19114,9 +19193,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+        }
+        if (!o.mtp.empty() || d2.on) {
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-                (void) R_rows;
-                return d2.append_chunk(T, p0, prefill.dflash2_tap_ordinal(), e);
+                bool batched = false;
+                std::vector<int32_t> nxt;
+                if (!o.mtp.empty()) {
+                    // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
+                    nxt.resize((size_t) T);
+                    for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
+                    batched = prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);   // E-9
+                }
+                if (d2.on && e.empty() && !d2.append_chunk(T, p0, prefill.dflash2_tap_ordinal(), e)) return false;
+                if (!e.empty()) return false;
+                if (!o.mtp.empty() && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e)) return false;
+                return true;
             };
         }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
@@ -19714,6 +19805,13 @@ int main(int argc, char** argv) {
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
+        int64_t d2_windows = 0, d2_drafts = 0, d2_ok = 0;
+        int64_t mtp_windows = 0, mtp_drafts = 0, mtp_ok = 0;
+        const bool hybrid_on = d2.on && use_mtp;
+        const bool has_primary = d2.on || use_mtp;
+        strata::spec::Drafter active_primary = (use_mtp && !first_window) ? strata::spec::Drafter::Mtp
+                                             : d2.on ? strata::spec::Drafter::DFlash2
+                                                     : strata::spec::Drafter::Mtp;
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
@@ -19735,6 +19833,19 @@ int main(int argc, char** argv) {
         // draw, one per slot position).
         const bool d2_sampled = strata::core::coupled_draft_env() && !sp.greedy && sp.temperature > 0.0f &&
                                 sp.temperature >= strata::core::spec_min_temp();
+        const int t_d2_nom = d2.on ? 1 + std::min(d2.slots, o.spec - 1) : 1;
+        auto pick_next_primary = [&](int64_t next_pos) -> strata::spec::Drafter {
+            using strata::spec::Drafter;
+            if (!hybrid_on) return d2.on ? Drafter::DFlash2 : Drafter::Mtp;
+            if (hybrid_alternate_env()) return (rounds % 2 == 0) ? Drafter::DFlash2 : Drafter::Mtp;
+            if (o.hybrid_mode == "dflash2") return Drafter::DFlash2;
+            if (o.hybrid_mode == "mtp") return Drafter::Mtp;
+            if (o.hybrid_mode == "long-ctx") {
+                const int64_t thresh = o.spec_long_ctx > 0 ? o.spec_long_ctx : 2048;
+                return next_pos >= thresh ? Drafter::Mtp : Drafter::DFlash2;
+            }
+            return policy.choose_primary(t_d2_nom, S_mtp, true, true);
+        };
         auto d2_block = [&](int32_t anchor, int64_t pos) -> bool {
             if (!d2.propose(anchor, pos, d2_sampled ? sp.temperature : 0.0f, !d2_sampled, sp.seed, err)) return false;
             for (size_t j = 0; j < d2.tokens.size() && j < drafts.size(); ++j) {
@@ -19746,7 +19857,8 @@ int main(int argc, char** argv) {
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
-            if (d2.on) {   // DFlash2: the slots one block proposes, and --spec-min-p's early stop over their q
+            if (active_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                // DFlash2: the slots one block proposes, and --spec-min-p's early stop over their q
                 T = 1 + std::min(d2.slots, o.spec - 1);
                 if (o.spec_min_p > 0.0) {
                     int k = 0;
@@ -19760,20 +19872,20 @@ int main(int argc, char** argv) {
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
 #ifdef STRATA_Q4_OPT   // upstream a389331b9: no drafter on the q4_lite shape means one-token windows
-            if (first_window || (strata::core::q4_no_draft_t1() && !use_mtp)) T = 1;
+            if (first_window || (strata::core::q4_no_draft_t1() && !use_mtp && !d2.on)) T = 1;
 #else
             if (first_window) T = 1;
 #endif
             // DFlash2: no block has been proposed before the first window, so it holds one row (the token the prompt
             // path left); the block for the window after it is proposed at the end of this round.
-            if (d2.on && rounds == 0) T = 1;
+            if (active_primary == strata::spec::Drafter::DFlash2 && rounds == 0) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
-                if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
-                    const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
+                if (k > 0 && (!has_primary || sbuf[0] == drafts[0])) {
+                    const strata::spec::DraftPolicy::Pick pk = policy.choose_with(active_primary, T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
             }
@@ -19782,18 +19894,26 @@ int main(int argc, char** argv) {
             // full window can overrun)
             const int room = (int) std::min<int64_t>(o.spec, o.max_context - p);
             T = std::min(T, room);
-            // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+            // --lookup-chain: what followed an earlier occurrence of the context + the primary drafts, after them
             int chain_n = 0, cm = 0;
-            if (o.lookup_chain > 0 && use_mtp && !first_window && !from_sfx && T < room) {
+            if (o.lookup_chain > 0 && has_primary && !first_window && !from_sfx && T < room) {
                 int csrc = -1;
                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
                                                              std::min(o.lookup_chain, room - T), o.lookup_chain_min,
                                                              cbuf.data(), &cm, &csrc);
                 if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
-                    double p_mtp = 1.0;
-                    for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
-                    chain_n = policy.chain(T, p_mtp, chain_n, cm);
+                    double p_prim = 1.0;
+                    if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
+                        const double mean_acc = std::clamp(
+                            (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
+                                (double) std::max(1, T - 1),
+                            0.0, 1.0);
+                        p_prim = std::pow(mean_acc, T - 1);
+                    } else {
+                        for (int i = 0; i < T - 1; ++i) p_prim *= dprob[(size_t) i];
+                    }
+                    chain_n = policy.chain_with(active_primary, T, p_prim, chain_n, cm);
                 }
             }
             const int T_mtp = T;
@@ -19821,11 +19941,11 @@ int main(int argc, char** argv) {
             // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
-            if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
-            // DFlash2 under STRATA_SPEC_PROB: the block's per-slot conditional q, judged by rejection sampling (a
-            // point-mass block, the greedy case, sets no q and keeps the exact-match rule)
-            if (d2.on && d2.n_q > 0 && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0 &&
-                strata::core::spec_prob_env())
+            if (active_primary == strata::spec::Drafter::Mtp && use_mtp && mtp.prob() &&
+                !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0)
+                ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+            else if (active_primary == strata::spec::Drafter::DFlash2 && d2.on && d2.n_q > 0 &&
+                     !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0 && strata::core::spec_prob_env())
                 ver.set_spec_q(d2.q_rows.data(), std::min(d2.n_q, T_mtp - 1));
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -19894,6 +20014,13 @@ int main(int argc, char** argv) {
             ++accepted_hist[(size_t) a];
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+            if (!from_sfx && timed_round) {
+                if (active_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                    ++d2_windows; d2_drafts += T_mtp - 1; d2_ok += std::min(a, T_mtp - 1);
+                } else if (use_mtp) {
+                    ++mtp_windows; mtp_drafts += T_mtp - 1; mtp_ok += std::min(a, T_mtp - 1);
+                }
+            }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
@@ -19907,11 +20034,19 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = d2.on
-                                     ? ((int64_t) produced.size() >= max_new || d2_block(outv[(size_t) a], p + a + 1))
-                                     : (!use_mtp || (int64_t) produced.size() >= max_new ||
-                                        mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                  (float) o.spec_min_p));
+            const strata::spec::Drafter next_primary = pick_next_primary(p + a + 1);
+            bool drafted = true;
+            if ((int64_t) produced.size() < max_new) {
+                if (next_primary == strata::spec::Drafter::DFlash2 && d2.on) {
+                    if (use_mtp)
+                        drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                    if (drafted) drafted = d2_block(outv[(size_t) a], p + a + 1);
+                    if (use_mtp && drafted) drafted = mtp.idle(err);
+                } else if (use_mtp) {
+                    drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                        (float) o.spec_min_p);
+                }
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -19922,8 +20057,11 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
-            else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            if (timed_round && chain_n == 0)
+                policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match, round_ms);
+            else if (timed_round)
+                policy.observe_chain(active_primary, T_mtp, chain_n, a, cm, round_ms);
+            active_primary = next_primary;
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
@@ -20022,10 +20160,19 @@ int main(int argc, char** argv) {
                         1000 * pm.g0, 1000 * pm.g);
         }
         (void) pool_ms0;
-        if (use_mtp && rounds > 0)
+        if (use_mtp && mtp.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                         (double) mtp.vram_bytes() / 1048576.0);
+        if (hybrid_on)
+            std::fprintf(stderr, "strata generate: hybrid draft (%s): dflash2 %lld windows (%lld/%lld accepted), "
+                                 "mtp %lld windows (%lld/%lld accepted), suffix %lld windows (%lld/%lld), "
+                                 "lookup chain %lld windows (%lld/%lld)\n",
+                         o.hybrid_mode.c_str(),
+                         (long long) d2_windows, (long long) d2_ok, (long long) d2_drafts,
+                         (long long) mtp_windows, (long long) mtp_ok, (long long) mtp_drafts,
+                         (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts,
+                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {

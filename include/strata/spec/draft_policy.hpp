@@ -16,8 +16,11 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace strata::spec {
+
+enum class Drafter : uint8_t { Mtp = 0, DFlash2 = 1, Lookup = 2 };
 
 class DraftPolicy {
 public:
@@ -30,35 +33,59 @@ public:
         bool lookup = false;
         int t = 1;                      // window size (1 + drafts)
     };
+    /// Hybrid primary arbitration: choose between DFlash2 and MTP based on measured expected tokens/ms, with initial
+    /// probing and periodic re-probing when the inactive drafter goes stale.
+    Drafter choose_primary(int t_d2, int t_mtp, bool d2_avail, bool mtp_avail) const;
+    /// Compare the chosen primary drafter's window against a lookup (suffix) proposal.
+    Pick choose_with(Drafter primary, int t_primary, int lookup_k, int match) const;
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
     Pick choose(int t_mtp, int lookup_k, int match) const;
-    /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
+    /// After the round: the drafter used, its window size, drafts accepted, match length, and round time (ms).
+    void observe(Drafter src, int t, int accepted, int match, double round_ms);
+    /// Legacy overload: `lookup == true` -> Drafter::Lookup, `false` -> Drafter::Mtp.
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
-    /// --lookup-chain: how many of `k_avail` lookup tokens to append after an MTP window of `t_mtp` tokens whose
-    /// drafts all hold with probability `p_mtp` (estimated from the draft layer's own probabilities): the k with the
-    /// best expected tokens per ms, E(t_mtp) + p_mtp (c + c^2 + .. + c^k) at the cost of t_mtp + k, if it beats the MTP
-    /// window alone by `margin`; c = the acceptance of chained drafts by match length (their own counts). 0 = none.
+    /// --lookup-chain: how many of `k_avail` lookup tokens to append after a primary drafter's window of `t_primary`
+    /// tokens whose drafts all hold with probability `p_primary`.
+    int chain_with(Drafter primary, int t_primary, double p_primary, int k_avail, int match) const;
+    /// Legacy overload for MTP.
     int chain(int t_mtp, double p_mtp, int k_avail, int match) const;
-    /// After a chained round: the MTP window's size, the chained tokens, the window's accepted drafts, its time.
+    /// After a chained round: the primary drafter, its window size, chained tokens, accepted drafts, match, round time.
+    void observe_chain(Drafter primary, int t_primary, int k, int accepted, int match, double round_ms);
+    /// Legacy overload for MTP.
     void observe_chain(int t_mtp, int k, int accepted, int match, double round_ms);
     double chain_rate(int match) const;
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
+    double cost_ms(Drafter src, int t) const;
+    double primary_tokens(Drafter primary, int t) const;
 
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
+    double dflash2_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
+    bool stale_for(Drafter src, int t) const;
+    double cost_n_for(Drafter src, int t) const;
+    static double scaled_cost(const std::array<double, kMaxT + 1>& c,
+                              const std::array<double, kMaxT + 1>& n, int t);
 
     int max_t_;
     double margin_;
-    std::array<double, kMaxT + 1> cost_{}, cost_n_{};      // round ms by window size
-    std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
-    std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
-    std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
-    double rounds_ = 0;                                    // rounds observed so far
-    std::array<double, kMaxT + 1> last_{};                 // the round at which each size was last measured
+    std::array<double, kMaxT + 1> cost_{}, cost_n_{};            // shared / lookup round ms by window size
+    std::array<double, kMaxT + 1> mtp_cost_{}, mtp_cost_n_{};    // MTP round ms by window size
+    std::array<double, kMaxT + 1> d2_cost_{}, d2_cost_n_{};      // DFlash2 round ms by window size
+    std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};          // tokens committed by MTP windows of that size
+    std::array<double, kMaxT + 1> d2_tok_{}, d2_n_{};            // tokens committed by DFlash2 windows of that size
+    std::array<double, kBuckets> ok_{}, bad_{};                  // lookup drafts accepted / windows cut short, decayed
+    std::array<double, kBuckets> cok_{}, cbad_{};                // chained lookup drafts, the same (reached rounds only)
+    double rounds_ = 0;                                          // rounds observed so far
+    double mtp_rounds_ = 0, d2_rounds_ = 0;                      // rounds observed per primary drafter
+    double mtp_last_used_ = 0, d2_last_used_ = 0;                // round at which each primary drafter was last used
+    Drafter last_primary_ = Drafter::DFlash2;
+    std::array<double, kMaxT + 1> last_{};                       // round at which each size was last measured (shared)
+    std::array<double, kMaxT + 1> mtp_last_{};                   // round at which each MTP size was last measured
+    std::array<double, kMaxT + 1> d2_last_{};                    // round at which each DFlash2 size was last measured
 };
 
 }  // namespace strata::spec
