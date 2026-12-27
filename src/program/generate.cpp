@@ -9574,6 +9574,104 @@ int main(int argc, char** argv) {
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
+#if defined(__linux__)
+    // Opt-in STRATA_EVICT_VRAM_PAGE_CACHE=1|auto (#9059): after GPU expert caches finish uploading, evict
+    // the Linux host page-cache pages backing VRAM-resident GGUF/pack byte ranges via madvise(MADV_DONTNEED)
+    // + posix_fadvise(POSIX_FADV_DONTNEED). Frees 15-30+ GiB of host page cache on 32 GiB V100 Q8_0 runs
+    // with zero impact on GPU VRAM contents (0-ULP).
+    if (const char* ev_env = std::getenv("STRATA_EVICT_VRAM_PAGE_CACHE");
+        ev_env != nullptr && ev_env[0] != '\0' && std::strcmp(ev_env, "0") != 0 && srcp != nullptr) {
+        const bool is_auto = std::strcmp(ev_env, "auto") == 0;
+        const auto mem_before = strata::core::sample_host_memory();
+        auto read_meminfo_kb = [](const char* key) -> uint64_t {
+            std::ifstream mf("/proc/meminfo");
+            std::string line;
+            const size_t klen = std::strlen(key);
+            while (std::getline(mf, line)) {
+                if (line.compare(0, klen, key) == 0 && line.size() > klen && line[klen] == ':') {
+                    return std::strtoull(line.c_str() + klen + 1, nullptr, 10) * 1024ull;
+                }
+            }
+            return 0;
+        };
+        const uint64_t cached_before = read_meminfo_kb("Cached");
+        const uint64_t avail_before = read_meminfo_kb("MemAvailable");
+        const uint64_t auto_thresh = 48ull << 30;
+        const bool cgroup_bounded = mem_before.has_value() && mem_before->source == strata::core::MemorySource::cgroup;
+        const bool should_evict = !is_auto || cgroup_bounded ||
+                                  (mem_before.has_value() && mem_before->available < auto_thresh) ||
+                                  (avail_before > 0 && avail_before < auto_thresh);
+        if (should_evict) {
+            const auto ev_t0 = Clock::now();
+            auto in_vram = [&](int64_t l, int64_t e) -> bool {
+                if (xcache.slot_of(l, e) != strata::core::kNotResident) return true;
+                for (const auto& st : stages) {
+                    if (st->cache.slot_of(l, e) != strata::core::kNotResident) return true;
+                }
+                return false;
+            };
+            bool all_in_vram = true;
+            for (int64_t l = 0; l < g.n_layers && all_in_vram; ++l)
+                for (int64_t e = 0; e < g.n_expert && all_in_vram; ++e)
+                    if (!in_vram(l, e)) all_in_vram = false;
+
+            uint64_t n_ranges = 0;
+            uint64_t evicted = 0;
+            if (srcp == &src) {
+                evicted += src.evict_vram_resident_page_cache(
+                    [&](int64_t l, int64_t e) -> bool { return !in_vram(l, e); },
+                    &n_ranges);
+            }
+            auto evict_whole_file = [&](const std::string& p) {
+                if (p.empty()) return;
+                const int dfd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+                if (dfd >= 0) {
+                    struct stat dst{};
+                    if (::fstat(dfd, &dst) == 0 && dst.st_size > 0) {
+                        (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+                        evicted += (uint64_t) dst.st_size;
+                        ++n_ranges;
+                    }
+                    ::close(dfd);
+                }
+            };
+            if (!o.pack.empty()) evict_whole_file(o.pack + "/dense.bin");
+            if (all_in_vram) {
+                for (const std::string& ndp : o.native_dense_gguf) {
+                    if (ndp.empty()) continue;
+                    const int dfd = ::open(ndp.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+                        ::close(dfd);
+                        ++n_ranges;
+                    }
+                }
+            }
+            const double ev_ms = std::chrono::duration<double, std::milli>(Clock::now() - ev_t0).count();
+            const uint64_t cached_after = read_meminfo_kb("Cached");
+            const uint64_t avail_after = read_meminfo_kb("MemAvailable");
+            const auto mem_after = strata::core::sample_host_memory();
+            constexpr double GiB = 1073741824.0;
+            std::fprintf(stderr,
+                         "strata generate: STRATA_EVICT_VRAM_PAGE_CACHE=%s: evicted %.2f GiB across %llu coalesced ranges "
+                         "in %.1f ms (/proc/meminfo Cached %.2f -> %.2f GiB, MemAvailable %.2f -> %.2f GiB",
+                         ev_env, (double) evicted / GiB, (unsigned long long) n_ranges, ev_ms,
+                         (double) cached_before / GiB, (double) cached_after / GiB,
+                         (double) avail_before / GiB, (double) avail_after / GiB);
+            if (mem_before.has_value() && mem_after.has_value()) {
+                std::fprintf(stderr, ", %s avail %.2f -> %.2f GiB",
+                             strata::core::memory_source_name(mem_after->source),
+                             (double) mem_before->available / GiB, (double) mem_after->available / GiB);
+            }
+            std::fprintf(stderr, ")\n");
+        } else {
+            constexpr double GiB = 1073741824.0;
+            std::fprintf(stderr,
+                         "strata generate: STRATA_EVICT_VRAM_PAGE_CACHE=auto: skipped (MemAvailable %.1f GiB >= %.1f GiB threshold, unbounded cgroup)\n",
+                         (double) avail_before / GiB, (double) auto_thresh / GiB);
+        }
+    }
+#endif
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {

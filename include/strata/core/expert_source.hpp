@@ -868,6 +868,13 @@ public:
     /// 32 measured 2.35 GB/s with experts.bin mapped and 3.57 GB/s without.  After this every file read goes through
     /// read_direct (mapped_blob answers nullptr).  Returns whether the view was closed; `why` says why not.
     bool drop_mapping(std::string& why);
+    /// Opt-in host page-cache eviction (STRATA_EVICT_VRAM_PAGE_CACHE=1|auto) for VRAM-resident expert
+    /// byte ranges after GPU upload completes. Coalesces contiguous dropped byte spans per mapped file
+    /// descriptor before inward page-alignment, then issues madvise(MADV_DONTNEED) + posix_fadvise(DONTNEED)
+    /// so clean page-cache pages are immediately returned to the OS without disturbing any kept (non-VRAM)
+    /// neighbor pages. Returns bytes evicted (0 when nothing evicted or not Linux).
+    uint64_t evict_vram_resident_page_cache(const std::function<bool(int64_t, int64_t)>& keep,
+                                            uint64_t* coalesced_ranges_out = nullptr);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the

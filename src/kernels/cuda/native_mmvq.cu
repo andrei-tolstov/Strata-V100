@@ -781,12 +781,15 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
-template<typename Weight, int Qi, bool SmallK>
+// Rows = WARPS for small K, 2 for sm_70/default single-stream decode (reuses each Q8_1
+// activation block across 2 output rows, bitwise identical to Rows=1), or 1 when
+// STRATA_NO_MMVQ_ROWS2=1 or on architectures where 1 row/block is faster.
+template<typename Weight, int Qi, int Rows>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
-    constexpr int ROWS = SmallK ? WARPS : 1;
+    constexpr int ROWS = Rows;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -1906,9 +1909,18 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        static const bool rows1 = [] {
+            const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (rows1 || q8_0_rows1<SmallTraits<Weight, Qi>>(n_in, n_out)) {
+            native_small_mmvq_kernel<Weight, Qi, 1><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
+            native_small_mmvq_kernel<Weight, Qi, 2><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        }
     }
     launch_check();
 }
