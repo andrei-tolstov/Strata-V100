@@ -1151,6 +1151,9 @@ void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     stats_ = PrefillStats{};
+    hand_device_ready_ = false;
+    last_chunk_ = false;
+    split_p2p_state_ = -1;
 }
 
 void Prefill::release() {
@@ -2227,6 +2230,32 @@ bool split_help_env() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
+// STRATA_PREFILL_HELP_P2P=1 (opt-in, with STRATA_PREFILL_HELP=1): the helped stage sends the chunk's activations to the
+// helper card and takes its rows back with peer copies (NVLink or another direct path) instead of mapped host memory,
+// leaving both cards' PCIe links to the streamed experts.  Used only when the pair passes core::enable_p2p_pair's
+// copy test; otherwise help stays off with one line saying why (upstream #6001/#7203/#7843).
+bool split_help_p2p_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_P2P"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+// STRATA_PREFILL_HELP_FIRST=1 / STRATA_PREFILL_HELP_LAST=1 (opt-in, with STRATA_PREFILL_HELP=1): help the first
+// stage's first chunk (by the next stage, idle until its hand-off) and the last stage's last chunk (by the first
+// stage, which has handed every chunk on and waits in drain_pipeline) of a prompt read in several chunks.
+bool split_help_first_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_FIRST"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+bool split_help_last_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_LAST"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+// STRATA_SPLIT_P2P=1 (opt-in): layer-split hand-offs copy the chunk's residual rows directly from one stage's GPU
+// to the next stage's GPU instead of bouncing through pinned host memory.  Falls back per chunk to the host route
+// when the pair fails the copy probe or the chunk does not fit the next stage's buffers.
+bool split_p2p_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_SPLIT_P2P"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
 // The share of a stage's streamed experts the idle stage's GPU takes for a one-chunk prompt of T tokens (0: none).
 // The streamed bytes are the same at any T; the hand-over (the activations there, the rows back) grows with T and is
 // paid per layer whatever the share.  Measured on 2x RTX 3090 (UD-Q4_K_XL, PCIe 4.0 x16 each, no P2P), fixed shares
@@ -2313,6 +2342,17 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
     pp->peer = nullptr;   // stream-only: it holds no experts, it streams a share of this stage's
     pp->compact = true;
     pp->p2p = false;      // the mapped host route, whether or not the cards could reach each other (measured there)
+    if (split_help_p2p_env()) {   // opt-in: card-to-card copies (NVLink); no working direct path -> no help
+        std::string why;
+        if (!core::enable_p2p_pair(m.device, h.device, why)) {
+            std::fprintf(stderr, "strata prefill: layer-split prompt help, CUDA%d -> CUDA%d: off (STRATA_PREFILL_HELP_P2P: %s)\n",
+                         h.device, m.device, why.c_str());
+            return true;
+        }
+        pp->p2p = true;
+        std::fprintf(stderr, "strata prefill: layer-split prompt help, CUDA%d -> CUDA%d: peer copies (STRATA_PREFILL_HELP_P2P)\n",
+                     h.device, m.device);
+    }
     pp->out_pipe = true;
     bool ok;
     {
@@ -3137,20 +3177,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned || chunked : planned_C > 0 && chunked)
                                                   : pipe_chunked_;
-    const bool helped = single_chunk && bind_stage_helper(n);
+    // only the last stage: its helper is the first stage (set_stage_helper pairs stage i with i + 1, wrapping), which
+    // has handed everything on; a middle stage's helper may still be reading that stage's previous chunk
+    const bool last_of_many = hand_in_ != nullptr && next_ == nullptr && !single_chunk && last_chunk_ && split_help_last_env();
+    // the first stage's first chunk: its helper is the next stage (set_stage_helper pairs i with i + 1), idle until then
+    const bool first_of_many = hand_in_ == nullptr && next_ != nullptr && helper_ == next_ && !single_chunk &&
+                               split_help_first_env();
+    const bool helped = ((single_chunk || last_of_many) && bind_stage_helper(n)) ||
+                        (first_of_many && bind_stage_helper(std::min(C, n)));
     if (helped) std::swap(m.pp, m.help_pp);
     struct HelpScope {
         Impl& m;
         bool on;
-        ~HelpScope() {
+        void end() {
             if (!on) return;
+            on = false;
             const core::OnDevice d(m.pp->dev);   // its work is done before the stage hands over; settle its streams
             cudaStreamSynchronize(m.pp->s_cp);
             cudaStreamSynchronize(m.pp->s_out);
             cudaStreamSynchronize(m.pp->s);
             std::swap(m.pp, m.help_pp);
         }
+        ~HelpScope() { end(); }
     } help_scope{m, helped};
+    bool first_helped = helped && first_of_many;   // ended before the first hand-off (below)
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -3211,7 +3261,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
-        if (hand_in_ != nullptr && hand_ev_ != nullptr) {
+        if (hand_in_ != nullptr && hand_device_ready_) {
+            // STRATA_SPLIT_P2P: the previous stage copied its residual directly into m.R over peer access; no H2D.
+            hand_device_ready_ = false;
+        } else if (hand_in_ != nullptr && hand_ev_ != nullptr) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
             // chunk here) every piece is waited for before the one copy.
@@ -5848,39 +5901,90 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
+            if (first_helped) {   // STRATA_PREFILL_HELP_FIRST: next stage gets its own buffers back before hand-off
+                if (pe.on) {
+                    int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+                    pe.on = false;
+                }
+                help_scope.end();
+                first_helped = false;
+            }
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
-            if (hp > 0) {
-                // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
-                // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
-                bool ok = cudaEventRecord(m.hand_done[hand_buf_], m.cs) == cudaSuccess;
-                for (int i = 0; ok && i < hp; ++i) {
-                    int64_t r0 = 0, nr = 0;
-                    handoff_piece(T, hp, i, r0, nr);
-                    if (nr > 0)
-                        ok = cudaMemcpyAsync(h + (size_t) r0 * D, m.R + (size_t) r0 * D, (size_t) nr * D * 4,
-                                             cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
-                    ok = ok && cudaEventRecord(m.hand_ev[hand_buf_][i], m.cs) == cudaSuccess;
+            bool hook_done = false;
+            bool direct = false;
+            if (split_p2p_env()) {   // STRATA_SPLIT_P2P: direct GPU-to-GPU residual hand-off (NVLink/P2P)
+                Impl& nm = *next_->impl_;
+                if (nm.device >= 0 && nm.device != m.device && nm.R != nullptr && m.R != nullptr &&
+                    T <= nm.T && (next_->force_chunk_ == 0 || T <= next_->force_chunk_)) {
+                    if (split_p2p_state_ < 0) {
+                        std::string why;
+                        split_p2p_state_ = core::enable_p2p_pair(m.device, nm.device, why) ? 1 : 0;
+                        if (split_p2p_state_ == 1)
+                            std::fprintf(stderr, "strata prefill: layer-split hand-off CUDA%d -> CUDA%d: peer copies (STRATA_SPLIT_P2P)\n",
+                                         m.device, nm.device);
+                        else
+                            std::fprintf(stderr, "strata prefill: layer-split hand-off CUDA%d -> CUDA%d: mapped host route "
+                                                 "(STRATA_SPLIT_P2P: %s)\n", m.device, nm.device, why.c_str());
+                    }
+                    if (split_p2p_state_ == 1) {
+                        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                            err = std::string("prefill: the layer split's P2P hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                        hook_done = true;
+                        // next_->m.R must be free before the direct copy overwrites it
+                        if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                        next_err_.clear();
+                        if (cudaMemcpyPeer(nm.R, nm.device, m.R, m.device, (size_t) T * D * 4) == cudaSuccess) {
+                            direct = true;
+                        } else {
+                            cudaGetLastError();
+                            split_p2p_state_ = 0;
+                            std::fprintf(stderr, "strata prefill: layer-split P2P hand-off CUDA%d -> CUDA%d failed; "
+                                                 "using the host route from here\n", m.device, nm.device);
+                        }
+                    }
                 }
-                if (!ok || cudaEventSynchronize(m.hand_done[hand_buf_]) != cudaSuccess) {
+            }
+            if (!direct) {
+                if (hp > 0) {
+                    // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
+                    // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
+                    bool ok = cudaEventRecord(m.hand_done[hand_buf_], m.cs) == cudaSuccess;
+                    for (int i = 0; ok && i < hp; ++i) {
+                        int64_t r0 = 0, nr = 0;
+                        handoff_piece(T, hp, i, r0, nr);
+                        if (nr > 0)
+                            ok = cudaMemcpyAsync(h + (size_t) r0 * D, m.R + (size_t) r0 * D, (size_t) nr * D * 4,
+                                                 cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
+                        ok = ok && cudaEventRecord(m.hand_ev[hand_buf_][i], m.cs) == cudaSuccess;
+                    }
+                    if (!ok || cudaEventSynchronize(m.hand_done[hand_buf_]) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                           cudaStreamSynchronize(m.cs) != cudaSuccess) {
                     err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-            } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-                       cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
             }
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
-            if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
-            if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
-            next_err_.clear();
+            if (!hook_done && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+            if (!direct) {
+                if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                next_err_.clear();
+            }
             next_->hand_in_ = h;
-            next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
-            next_->hand_pieces_ = hp;
+            next_->hand_ev_ = !direct && hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
+            next_->hand_pieces_ = direct ? 0 : hp;
+            next_->hand_device_ready_ = direct;
             next_->single_chunk_ = single_chunk;
+            next_->last_chunk_ = (hand_in_ == nullptr || last_chunk_) && (c0 + T >= n);
             next_->pipe_chunked_ = pipe_chunked;
             next_->tap_ordinal_ = tap_ordinal_;   // --dflash2: the chunk's capture slot (set_dflash2_taps)
             if (handoff_pipe_worker()) {

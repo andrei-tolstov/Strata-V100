@@ -81,6 +81,10 @@ public:
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
     int num_threads() const { return num_threads_; }
+    // Dynamically adjust active worker count [1..num_threads()]; inactive workers sleep immediately
+    // without spinning so prefill can leave cores free for PCIe/CUDA while decode wakes all threads.
+    void set_active_threads(int n);
+    int active_threads() const { return max_active_threads_.load(std::memory_order_acquire); }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
@@ -123,6 +127,7 @@ private:
     uint64_t epoch_seq_ = 0;
 
     int num_threads_ = 1;
+    std::atomic<int> max_active_threads_{1};
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};

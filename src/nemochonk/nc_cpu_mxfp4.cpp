@@ -679,6 +679,7 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     } else {
         num_threads_ = std::max(1, num_threads);
     }
+    max_active_threads_.store(num_threads_, std::memory_order_relaxed);
     workers_.reserve(static_cast<size_t>(num_threads_ - 1));
     worker_nodes_.assign(static_cast<size_t>(num_threads_), -1);
     for (int t = 1; t < num_threads_; ++t) {
@@ -782,41 +783,73 @@ void CpuMxfp4Pool::wait_groups_async() {
     }
 }
 
+void CpuMxfp4Pool::set_active_threads(int n) {
+    const int v = std::max(1, std::min(num_threads_, n));
+    if (max_active_threads_.load(std::memory_order_acquire) == v) return;
+    wait_groups_async();
+    const int prev = max_active_threads_.exchange(v, std::memory_order_seq_cst);
+    if (v > prev && sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(worker_mu_);
+        worker_cv_.notify_all();
+    }
+}
+
 void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
+        if (tid >= max_active_threads_.load(std::memory_order_acquire)) {
+            if (stop_.load(std::memory_order_acquire)) break;
+            std::unique_lock<std::mutex> lk(worker_mu_);
+            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+            worker_cv_.wait(lk, [&]() {
+                return tid < max_active_threads_.load(std::memory_order_seq_cst) ||
+                       stop_.load(std::memory_order_seq_cst);
+            });
+            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+            if (stop_.load(std::memory_order_acquire)) break;
+            // Do not overwrite `seen` with the current epoch here: the caller may already have
+            // published a new decode epoch requiring this worker, while any older prefill epoch
+            // has `active_t <= tid` and will be safely skipped by `if (tid < active_t)` below.
+            continue;
+        }
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
             bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur != seen) { woke = true; break; }
+                if (tid >= max_active_threads_.load(std::memory_order_acquire)) break;
                 cpu_relax();
             }
+            if (tid >= max_active_threads_.load(std::memory_order_acquire)) continue;
             if (!woke && !stop_.load(std::memory_order_acquire)) {
                 const auto yield_start = std::chrono::steady_clock::now();
                 for (int y = 0; ; ++y) {
                     std::this_thread::yield();
                     cur = epoch_.load(std::memory_order_acquire);
                     if (cur != seen) { woke = true; break; }
-                    if (stop_.load(std::memory_order_acquire)) break;
+                    if (stop_.load(std::memory_order_acquire) ||
+                        tid >= max_active_threads_.load(std::memory_order_acquire)) break;
                     if ((y & 63) == 63 &&
                         std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
                         break;
                     }
                 }
             }
+            if (tid >= max_active_threads_.load(std::memory_order_acquire)) continue;
             if (!woke) {
                 if (stop_.load(std::memory_order_acquire)) break;
                 std::unique_lock<std::mutex> lk(worker_mu_);
                 sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
                 worker_cv_.wait(lk, [&]() {
                     return epoch_.load(std::memory_order_seq_cst) != seen ||
+                           tid >= max_active_threads_.load(std::memory_order_seq_cst) ||
                            stop_.load(std::memory_order_seq_cst);
                 });
                 sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur == seen && stop_.load(std::memory_order_acquire)) break;
+                if (cur == seen) continue;
             }
         }
         seen = cur;
@@ -1196,11 +1229,12 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
-    // Dynamic active thread count: for 1-2 cold experts in decode (tiny tile count), stay on
-    // primary NUMA node 0 to avoid cross-socket barrier/atomic contention; use all threads on >=3 experts.
-    int act_threads = num_threads_;
-    if (n_groups <= 2 && total_toks <= 2 && num_threads_ > 1) {
-        if (primary_node_threads_ >= 4 && primary_node_threads_ < num_threads_) {
+    // Dynamic active thread count: respect prefill/decode cap (set_active_threads) and for 1-2 cold
+    // experts in decode (tiny tile count), stay on primary NUMA node 0 to avoid cross-socket contention.
+    const int cap_threads = std::max(1, std::min(num_threads_, max_active_threads_.load(std::memory_order_acquire)));
+    int act_threads = cap_threads;
+    if (n_groups <= 2 && total_toks <= 2 && act_threads > 1) {
+        if (primary_node_threads_ >= 4 && primary_node_threads_ < act_threads) {
             act_threads = primary_node_threads_;
         }
         act_threads = std::min(act_threads, std::max(1, n_groups * 8));

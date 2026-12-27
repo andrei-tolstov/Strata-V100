@@ -266,7 +266,9 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
-            k.source = "Tesla V100-SXM2 16 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K) & grouped experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
+            k.reserve_gib = 0.0625;  // V100 fork: 64 MiB reserve (was 0.375) gives ~+500 extra hot expert slots
+            k.grouped_dp4a = 2;      // V100 fork: INT8 DP4A x16 grouped expert prefill beats FP16 WMMA on Volta; NCX_GROUPED_DP4A=0 restores FP16
+            k.source = "Tesla V100-SXM2/PCIE 16/32 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K), grouped dp4a x16 experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;

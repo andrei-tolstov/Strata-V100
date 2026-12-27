@@ -32,6 +32,13 @@ namespace strata::core {
 void set_peer_portable(bool on);
 bool peer_portable();
 
+/// NVLink/P2P detection: verifies both directions, enables peer access between CUDA devices `a` and `b`, and
+/// checks a copy each way with a data pattern.  Returns true when the direct path works; on failure `why` says
+/// which check failed and any access enabled by this call is rolled back (access already enabled is left alone).
+/// The copies are ordered synchronously: an NVLink pair busy filling experts at startup must not look broken
+/// because a memset raced a copy or a timing threshold expired (upstream #7203/#7843).
+bool enable_p2p_pair(int a, int b, std::string& why);
+
 class PeerExperts {
 public:
     PeerExperts() = default;

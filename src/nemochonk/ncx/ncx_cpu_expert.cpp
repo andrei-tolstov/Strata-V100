@@ -32,14 +32,21 @@
 #endif
 
 namespace ncx {
-// sp-itl: bounded spin -> yield -> short sleeps. The pool's waits (phase-1 -> phase-2 of a unit, the caller waiting for the last item) used to spin on
+// sp-itl: bounded spin -> yield -> short sleeps (POSIX). The pool's waits (phase-1 -> phase-2 of a unit, the caller waiting for the last item) used to spin on
 // _mm_pause forever: when other processes use the cores the thread that owns the awaited item can be descheduled while 15 spinners burn the cores
 // (near-livelock seen on boxia). Uncontended waits last a few microseconds and never leave the first stage.
+// On Windows (#11072), sleep_for(30 us) rounds up to the ~10-15.6 ms system clock tick and stalls CPU-expert decode nearly 2x: spin briefly, then yield without
+// entering the OS timer sleep so ready workers run immediately without multi-millisecond stalls.
 static inline void wait_backoff(unsigned& n) {
     ++n;
+#if defined(_WIN32)
+    if (n < 4096) NCX_CPU_PAUSE();
+    else std::this_thread::yield();
+#else
     if (n < 256) NCX_CPU_PAUSE();
     else if (n < 1024) std::this_thread::yield();
     else std::this_thread::sleep_for(std::chrono::microseconds(30));
+#endif
 }
 }  // namespace ncx
 
@@ -197,6 +204,7 @@ struct NcxCpuExpertPool::Impl {
     RowsDotFn dot = rows_dot_scalar;
     const char* isa_name = "scalar";
     int nthreads = 1;
+    std::atomic<int> active_workers{1};
     int spin_us = 200;
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
     std::vector<std::thread> workers;
@@ -373,6 +381,21 @@ struct NcxCpuExpertPool::Impl {
     void worker_main(int tidx) {
         uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
+            // Workers beyond the active count sleep immediately (no spin), so shrinking the pool
+            // during prefill costs zero CPU while decode can wake all workers instantly.
+            if (tidx >= active_workers.load(std::memory_order_acquire)) {
+                sleepers.fetch_add(1, std::memory_order_seq_cst);
+                if (wake_gen.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_seq_cst))
+                    wake_gen.wait(seen, std::memory_order_seq_cst);
+                sleepers.fetch_sub(1, std::memory_order_seq_cst);
+                if (stop.load(std::memory_order_acquire)) return;
+                // Do not fast-forward `seen` if we are now active: a concurrent submit() may have
+                // already opened a batch with a newer wake_gen that this worker can help drain.
+                if (tidx >= active_workers.load(std::memory_order_acquire)) {
+                    seen = wake_gen.load(std::memory_order_acquire);
+                    continue;
+                }
+            }
             // spin, then sleep on wake_gen
             auto t0 = std::chrono::steady_clock::now();
             uint32_t g = seen;
@@ -380,6 +403,7 @@ struct NcxCpuExpertPool::Impl {
                 if (stop.load(std::memory_order_acquire)) return;
                 g = wake_gen.load(std::memory_order_acquire);
                 if (g != seen) break;
+                if (tidx >= active_workers.load(std::memory_order_acquire)) break;
                 if ((it & 63) == 63 &&
                     std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us)) {
                     sleepers.fetch_add(1, std::memory_order_seq_cst);
@@ -392,7 +416,7 @@ struct NcxCpuExpertPool::Impl {
                 NCX_CPU_PAUSE();
             }
             seen = g;
-            work(tidx);
+            if (tidx < active_workers.load(std::memory_order_acquire)) work(tidx);
         }
     }
 
@@ -409,6 +433,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     Impl& I = *p_;
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
+    I.active_workers.store(I.nthreads, std::memory_order_relaxed);
     I.worker_nodes.assign((size_t)I.nthreads, -1);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
@@ -431,6 +456,14 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
 }
 
 int NcxCpuExpertPool::threads() const { return p_->nthreads; }
+void NcxCpuExpertPool::set_active(int n) {
+    Impl& I = *p_;
+    const int v = std::max(1, std::min(I.nthreads, n));
+    if (I.active_workers.exchange(v, std::memory_order_acq_rel) == v) return;
+    I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
+    if (I.sleepers.load(std::memory_order_seq_cst) > 0) I.wake_gen.notify_all();
+}
+int NcxCpuExpertPool::active() const { return p_->active_workers.load(std::memory_order_acquire); }
 const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
@@ -529,7 +562,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.nu = nu;
     // Item layout. Many units: one item = one whole unit (long sequential slab streams, no phase wait). Few units:
     // row-split items, sized for ~4 items per thread in each phase.
-    const int nt = I.nthreads;
+    const int nt = std::max(1, I.active_workers.load(std::memory_order_acquire));
     I.whole = (nt == 1) || (nu >= 2 * nt);
     I.m1 = 1;
     I.m2 = 1;
