@@ -696,7 +696,7 @@ struct Engine {
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
-    int cpu_threads = -1, cpu_admit = 3;
+    int cpu_threads = -1, cpu_threads_prefill = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
@@ -1993,7 +1993,10 @@ void Engine::setup_experts() {
             base_reserve_gib = std::max(base_reserve_gib, std::atof(wr) / 1024.0);
         } else {
             const double tb_gib = (double)tb / 1073741824.0;
-            const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+            // V100 fork: dedicated 16/32 GB Volta cards (no display output) can keep 128 MiB free and give the rest
+            // to the expert pool (+~600 hot slots vs 1.15 GiB WDDM floor). NCX_WDDM_RESERVE_MIB raises it if needed.
+            const bool volta_dedicated = arch.sm == 70 && tb_gib >= 11.0 && tb_gib <= 34.0;
+            const double wddm_floor = volta_dedicated ? 0.125 : (tb_gib >= 11.0 ? 1.15 : 0.75);
             base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
         }
     }
@@ -2239,9 +2242,8 @@ void Engine::setup_experts() {
             (void)cudaGetLastError();
         }
 #endif
-        // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (cpu_threads < 0 && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
-        if (cpu_threads < 0 && thr > 0 && link_gbs <= 0.0 && !std::getenv("NCX_CPU_EXPERTS")) {
+        const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
+        if (cpu_threads < 0 && thr > 0 && link_gbs <= 0.0 && !cpu_env) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
             void* dp = nullptr;
@@ -2270,19 +2272,33 @@ void Engine::setup_experts() {
             if (hp) cudaFreeHost(hp);
             (void)cudaGetLastError();
         }
-        if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
+        // Ampere/Volta class: only turn off CPU experts at high pool coverage when host link is fast (>= 8 GB/s).
+        const bool copy_link_ok = link_gbs <= 0.0 || link_gbs >= 8.0;
+        if (cpu_threads < 0 && !cpu_env && copy_link_ok && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
+            cpu_threads_prefill = thr;
+            if (cpu_threads < 0 && !cpu_env && arch.cls == ncx::ArchClass::VOLTA) {
+                // Spawn +2 extra workers for decode on Volta while keeping prefill at hc/2 (leaving cores for PCIe read-ahead).
+                const int hc = (int)std::thread::hardware_concurrency();
+                if (hc > 0 && thr < hc) {
+                    cpu_threads_prefill = thr;
+                    thr = std::min(hc, thr + 2);
+                } else {
+                    cpu_threads_prefill = std::max(1, thr - 2);
+                }
+            }
+            if (const char* v = std::getenv("NCX_CPU_THREADS_PREFILL"))
+                cpu_threads_prefill = std::max(1, std::min(thr, std::atoi(v)));
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
-#if defined(STRATA_USE_HIP)
-            // pageable cudaMemcpyAsync is synchronous on HIP: the host would drain the stream at every CPU-expert copy. Pin the vectors (they are never resized).
+            // P13: pin h_lat and h_ycpu on both CUDA and HIP so async CPU-expert copies never fall back to synchronous bounce buffers.
             (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
             (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
-#endif
             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
             d_cpidx = dalloc<int>(cpu_t * TOPK);
             if (cpu_mapped) {
@@ -2320,7 +2336,7 @@ void Engine::setup_experts() {
             // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
             // else cap at 14 GiB and let auto pageable overflow hold the rest.
             else {
-                const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
+                const double win_pin_cap = avail_gib >= 64.0 ? 34.0 : avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
 #elif defined(STRATA_USE_HIP)
@@ -2756,6 +2772,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
+    if (cpool) cpool->set_active(cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads());
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
@@ -4042,6 +4059,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (cpool) cpool->set_active(T <= 8 ? cpool->threads() : (cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads()));
     ++promo_gen;
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();

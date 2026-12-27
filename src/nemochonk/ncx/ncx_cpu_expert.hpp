@@ -41,6 +41,9 @@ public:
     void submit(const NcxCpuExpertJob* jobs, int n);
     void wait();
     int threads() const;
+    // Dynamically adjust active worker count [1..threads()]; inactive workers sleep without spinning.
+    void set_active(int n);
+    int active() const;
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
     bool force_isa(const char* name);

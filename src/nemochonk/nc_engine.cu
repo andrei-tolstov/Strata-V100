@@ -3730,6 +3730,20 @@ struct NcEngine::Impl {
 
         plan.cpu_async_started = false;
         if (!plan.cpu_groups.empty()) {
+            // Dynamic CPU worker count (Volta prefill/decode): during prefill (T > 8), keep 2 cores
+            // free for PCIe read-ahead/CUDA orchestration unless overridden by NC_CPU_THREADS_PREFILL.
+            const int max_t = cpu_pool->num_threads();
+            if (T <= 8) {
+                cpu_pool->set_active_threads(max_t);
+            } else {
+                static const int env_pf_t = []() {
+                    const char* v = std::getenv("NC_CPU_THREADS_PREFILL");
+                    return (v && v[0]) ? std::atoi(v) : -1;
+                }();
+                const int pf_t = (env_pf_t > 0) ? std::min(max_t, env_pf_t)
+                                                : (max_t > 4 ? max_t - 2 : max_t);
+                cpu_pool->set_active_threads(pf_t);
+            }
             const int cslot = g.cpu_ring_cur;
             g.cpu_ring_cur = (cslot + 1) % GpuCtx::CPU_OUT_RING;
             if (g.cpu_ring_busy[cslot]) {
