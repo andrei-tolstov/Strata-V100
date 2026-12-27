@@ -597,7 +597,7 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
@@ -2768,9 +2768,9 @@ bool Engine::ensure_kv_for(int tokens) {
     return true;
 }
 
-// sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
+// sp-pp-pool + Milestone 1 + P07: borrow the row scratch + (when allow_super) layer-major super-batch buffers
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
     if (cpool) cpool->set_active(cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads());
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
@@ -2810,6 +2810,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
+    // P07: only reserve/evict super_T and ExpDesc buffers when allow_super is true (prefill_prompt).
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
     const size_t n_moe = pack.moe_ids.size();
     const int nscr_total = tier.nscratch + std::max(0, stage_n);
@@ -2820,7 +2821,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
 
     int super_T = T;
-    if (lm_env && n_tokens > T) {
+    if (allow_super && lm_env && n_tokens > T) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
         if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
@@ -2834,8 +2835,8 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         }
     }
     const bool use_multi = (super_T > T);
-    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
-    const size_t need = row_need + extra + tab_need + lm_need;
+    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
+    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -2872,86 +2873,91 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_aliasing = true;
     alloc_row_scratch((size_t)T);
     pp_aliasing = false;
-    // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
-    d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
-    // Build static resident & off-card staging plan for ALL MoE layers ONCE (zero host sync during prefill!)
-    const int pf_half = std::max(1, tier.nscratch / 2);
-    const int pf_sbase = tier.nslots - tier.nscratch;
-    std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
+    d_pp_res_tab = nullptr;
+    d_pp_stg_tabs = nullptr;
+    d_lm_streams = d_streams;
+    d_lm_latent = d_latent;
+    d_lm_zacc = nullptr;
+    d_lm_ids = d_topk_ids;
+    d_lm_wts = d_topk_wts;
     pp_stg_groups.clear();
-    pp_layer_g0.assign(n_moe, 0);
-    pp_layer_gn.assign(n_moe, 0);
-    for (size_t m = 0; m < n_moe; ++m) {
-        std::vector<int> off_e;
-        off_e.reserve(NEXP);
-        for (int e = 0; e < NEXP; ++e) {
-            const size_t g = m * NEXP + (size_t)e;
-            ncx::ExpDesc d = h_tab_meta[g];
-            const int r = tier.res[g];
-            if (r >= 0 && r < tier.nhot_active) {
-                d.base = tier.d_pool + tier.slot_off[(size_t)r];
-            } else {
-                d.base = nullptr;
-                off_e.push_back(e);
+    pp_layer_g0.clear();
+    pp_layer_gn.clear();
+    if (allow_super && lm_env) {
+        // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
+        d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
+        const int pf_half = std::max(1, tier.nscratch / 2);
+        const int pf_sbase = tier.nslots - tier.nscratch;
+        std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
+        pp_layer_g0.assign(n_moe, 0);
+        pp_layer_gn.assign(n_moe, 0);
+        for (size_t m = 0; m < n_moe; ++m) {
+            std::vector<int> off_e;
+            off_e.reserve(NEXP);
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t g = m * NEXP + (size_t)e;
+                ncx::ExpDesc d = h_tab_meta[g];
+                const int r = tier.res[g];
+                if (r >= 0 && r < tier.nhot_active) {
+                    d.base = tier.d_pool + tier.slot_off[(size_t)r];
+                } else {
+                    d.base = nullptr;
+                    off_e.push_back(e);
+                }
+                h_res[g] = d;
             }
-            h_res[g] = d;
-        }
-        pp_layer_g0[m] = (int)pp_stg_groups.size();
-        for (size_t idx = 0; idx < off_e.size(); idx += (size_t)pf_half) {
-            const int gi = (int)pp_stg_groups.size();
-            const int half = gi & 1;
-            PPStgGroup grp;
-            grp.moe_slot = (int)m;
-            grp.half = half;
-            const size_t cnt = std::min((size_t)pf_half, off_e.size() - idx);
-            grp.gs.reserve(cnt);
-            grp.slots.reserve(cnt);
-            for (size_t j = 0; j < cnt; ++j) {
-                const int e = off_e[idx + j];
-                grp.gs.push_back((int)(m * NEXP) + e);
-                grp.slots.push_back(pf_sbase + half * pf_half + (int)j);
+            pp_layer_g0[m] = (int)pp_stg_groups.size();
+            for (size_t idx = 0; idx < off_e.size(); idx += (size_t)pf_half) {
+                const int gi = (int)pp_stg_groups.size();
+                const int half = gi & 1;
+                PPStgGroup grp;
+                grp.moe_slot = (int)m;
+                grp.half = half;
+                const size_t cnt = std::min((size_t)pf_half, off_e.size() - idx);
+                grp.gs.reserve(cnt);
+                grp.slots.reserve(cnt);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const int e = off_e[idx + j];
+                    grp.gs.push_back((int)(m * NEXP) + e);
+                    grp.slots.push_back(pf_sbase + half * pf_half + (int)j);
+                }
+                pp_stg_groups.push_back(std::move(grp));
             }
-            pp_stg_groups.push_back(std::move(grp));
+            pp_layer_gn[m] = (int)pp_stg_groups.size() - pp_layer_g0[m];
         }
-        pp_layer_gn[m] = (int)pp_stg_groups.size() - pp_layer_g0[m];
-    }
-    const size_t n_stg = pp_stg_groups.size();
-    d_pp_stg_tabs = n_stg ? dalloc<ncx::ExpDesc>(n_stg * NEXP) : nullptr;
-    if (use_multi) {
-        d_lm_streams = dalloc<float>((size_t)super_T * R * H);
-        d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
-        d_lm_zacc = dalloc<float>((size_t)super_T * LAT);
-        d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
-        d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
-    } else {
-        d_lm_streams = d_streams;
-        d_lm_latent = d_latent;
-        d_lm_zacc = dalloc<float>((size_t)T * LAT);
-        d_lm_ids = d_topk_ids;
-        d_lm_wts = d_topk_wts;
+        const size_t n_stg = pp_stg_groups.size();
+        d_pp_stg_tabs = n_stg ? dalloc<ncx::ExpDesc>(n_stg * NEXP) : nullptr;
+        if (use_multi) {
+            d_lm_streams = dalloc<float>((size_t)super_T * R * H);
+            d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
+            d_lm_zacc = dalloc<float>((size_t)super_T * LAT);
+            d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
+            d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
+        } else {
+            d_lm_zacc = dalloc<float>((size_t)T * LAT);
+        }
+        CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        if (n_stg > 0) {
+            std::vector<ncx::ExpDesc> h_stg(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+            for (size_t gi = 0; gi < n_stg; ++gi) {
+                const PPStgGroup& grp = pp_stg_groups[gi];
+                for (size_t j = 0; j < grp.gs.size(); ++j) {
+                    const int g = grp.gs[j];
+                    const int e = g % NEXP;
+                    ncx::ExpDesc d = h_tab_meta[(size_t)g];
+                    d.base = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                    h_stg[gi * NEXP + (size_t)e] = d;
+                }
+            }
+            CK(cudaMemcpy(d_pp_stg_tabs, h_stg.data(), h_stg.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        }
     }
     dmode = 0;
     pp_arena_lo = start + extra;
     pp_arena_hi = start + extra + arena_used;
     pp_arena_bytes = arena_used;
-    // Upload static resident + staging ExpDesc tables ONCE (sync memcpy from local stack vectors)
-    CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
-    if (n_stg > 0) {
-        std::vector<ncx::ExpDesc> h_stg(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
-        for (size_t gi = 0; gi < n_stg; ++gi) {
-            const PPStgGroup& grp = pp_stg_groups[gi];
-            for (size_t j = 0; j < grp.gs.size(); ++j) {
-                const int g = grp.gs[j];
-                const int e = g % NEXP;
-                ncx::ExpDesc d = h_tab_meta[(size_t)g];
-                d.base = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
-                h_stg[gi * NEXP + (size_t)e] = d;
-            }
-        }
-        CK(cudaMemcpy(d_pp_stg_tabs, h_stg.data(), h_stg.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
-    }
     pp_on = true;
-    pp_lm_on = lm_env && (tier.nscratch >= 2);
+    pp_lm_on = allow_super && lm_env && (tier.nscratch >= 2);
     pp_super_had_prev = false;
     pp_T = T;
     pp_super_T = super_T;
@@ -3247,7 +3253,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
-    const int ppc = pp_begin(n_tokens, tmax);
+    const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/true);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
         for (int o = 0; o < n_tokens; o += step_cap) {

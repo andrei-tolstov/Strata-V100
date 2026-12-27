@@ -710,9 +710,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        // Speculative decode (greedy by default; opt-in temp > 0 via NCX_SPEC_SAMPLED=1 Target Direct Sample #11111).
+        // Lossless: the output is what plain decoding gives (row-invariant kernels; RNG consumption matches plain decode).
+        static const bool spec_sampled_on = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
+        if ((temp <= 0.f || spec_sampled_on) && g_serve_spec) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
@@ -743,11 +744,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             ++gen_cnt;
             if (y == 2) finish = "stop";
+            std::function<int(int)> row_sampler;
+            if (temp > 0.f) {
+                row_sampler = [&](int r) -> int {
+                    CK(cudaMemcpy(row.data(), e.d_logits + (size_t)r * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+                };
+            }
             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, row_sampler);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }

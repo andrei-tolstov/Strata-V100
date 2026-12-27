@@ -303,10 +303,12 @@ public:
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
-    /// them back - the --peer-device peer's streaming, without P2P (activations and rows through mapped host memory,
-    /// read by copy kernels).  Only on the MMQ prompt path, only for chunks of stream_all_min() tokens and more, up to
-    /// the size where the measured share stops paying.  Opt-in: STRATA_PREFILL_HELP=1 (not bit-identical to the default).  Both stages must have
-    /// run `init`.
+    /// them back - the --peer-device peer's streaming, through mapped host memory by default, or direct peer copies
+    /// with STRATA_PREFILL_HELP_P2P=1 when the pair passes the copy test.  Only on the MMQ prompt path, only for
+    /// chunks of stream_all_min() tokens and more, up to the size where the measured share stops paying.
+    /// Opt-in: STRATA_PREFILL_HELP=1 (not bit-identical to the default).  STRATA_PREFILL_HELP_FIRST=1 and
+    /// STRATA_PREFILL_HELP_LAST=1 extend help to the first and last chunks of multi-chunk split prompts.
+    /// Both stages must have run `init`.
     bool set_stage_helper(Prefill* helper, std::string& err);
 
     /// The CPU expert pool (decode's, idle while a prompt is read). With STRATA_PREFILL_CPU_SHARE set, a chunk below
@@ -341,6 +343,9 @@ private:
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
+    bool last_chunk_ = false;           ///< a later stage: this chunk is the run's last (set likewise; see split_help_last_env)
+    bool hand_device_ready_ = false;    ///< STRATA_SPLIT_P2P: the previous stage copied this chunk straight into m.R
+    int split_p2p_state_ = -1;          ///< STRATA_SPLIT_P2P: -1 unchecked, 0 off/fallback, 1 peer copies to next_
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
