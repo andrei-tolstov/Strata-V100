@@ -82,6 +82,8 @@ private:
     double rounds_ = 0;                                          // rounds observed so far
     double mtp_rounds_ = 0, d2_rounds_ = 0;                      // rounds observed per primary drafter
     double mtp_last_used_ = 0, d2_last_used_ = 0;                // round at which each primary drafter was last used
+    double mtp_avg_tok_ = 0, mtp_avg_ms_ = 0, mtp_avg_ms_n_ = 0; // aggregate EMA across all window sizes (for --spec-min-p)
+    double d2_avg_tok_ = 0, d2_avg_ms_ = 0, d2_avg_ms_n_ = 0;    // aggregate EMA across all window sizes (for --spec-min-p)
     Drafter last_primary_ = Drafter::DFlash2;
     std::array<double, kMaxT + 1> last_{};                       // round at which each size was last measured (shared)
     std::array<double, kMaxT + 1> mtp_last_{};                   // round at which each MTP size was last measured

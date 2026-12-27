@@ -198,6 +198,25 @@ int main() {
         check(pc.chain_with(Drafter::DFlash2, 5, 0.85, 3, 30) == 3,
               "hybrid: lookup-chain extends DFlash2 when chained drafts pay");
     }
+    {
+        // Regression (P1-2): --spec-min-p shortens MTP windows to T=2..3 while S_mtp=8; choose_primary must use
+        // aggregate measured tok/ms instead of falling back to the unmeasured T=8 prior.
+        using strata::spec::Drafter;
+        DraftPolicy p(8);
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::DFlash2, 8, 4, 0, 25.0);  // 5 tok / 25 ms = 0.20 tok/ms
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::Mtp, 2, 0, 0, 15.0);      // 1 tok / 15 ms = 0.067 tok/ms (never T=8!)
+        check(p.choose_primary(8, 8, true, true) == Drafter::DFlash2,
+              "hybrid: variable T < S_mtp (--spec-min-p) uses aggregate EMA, not T=8 prior");
+    }
+    {
+        // Regression (P3-2): choose_primary interacts properly with observe_chain (updates rounds/last_used/aggregate EMA).
+        using strata::spec::Drafter;
+        DraftPolicy p(8);
+        for (int i = 0; i < 4; ++i) p.observe_chain(Drafter::DFlash2, 5, 3, 7, 30, 25.0);  // 8 tok / 25 ms = 0.32
+        for (int i = 0; i < 4; ++i) p.observe_chain(Drafter::Mtp, 4, 2, 2, 10, 25.0);      // 3 tok / 25 ms = 0.12
+        check(p.choose_primary(5, 4, true, true) == Drafter::DFlash2,
+              "hybrid: observe_chain satisfies initial probing and picks faster primary");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

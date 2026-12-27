@@ -115,8 +115,12 @@ Drafter DraftPolicy::choose_primary(int t_d2, int t_mtp, bool d2_avail, bool mtp
 
     t_d2 = std::clamp(t_d2, 1, max_t_);
     t_mtp = std::clamp(t_mtp, 1, max_t_);
-    const double rate_d2 = dflash2_tokens(t_d2) / cost_ms(Drafter::DFlash2, t_d2);
-    const double rate_mtp = mtp_tokens(t_mtp) / cost_ms(Drafter::Mtp, t_mtp);
+    const double rate_d2 = (d2_avg_ms_n_ > 0 && d2_avg_ms_ > 0.0)
+                               ? (d2_avg_tok_ / d2_avg_ms_)
+                               : (dflash2_tokens(t_d2) / cost_ms(Drafter::DFlash2, t_d2));
+    const double rate_mtp = (mtp_avg_ms_n_ > 0 && mtp_avg_ms_ > 0.0)
+                                ? (mtp_avg_tok_ / mtp_avg_ms_)
+                                : (mtp_tokens(t_mtp) / cost_ms(Drafter::Mtp, t_mtp));
     if (last_primary_ == Drafter::DFlash2)
         return rate_mtp > rate_d2 * (1.0 + margin_) ? Drafter::Mtp : Drafter::DFlash2;
     return rate_d2 > rate_mtp * (1.0 + margin_) ? Drafter::DFlash2 : Drafter::Mtp;
@@ -183,6 +187,11 @@ void DraftPolicy::observe(Drafter src, int t, int accepted, int match, double ro
         const double got = accepted + 1.0;
         d2_tok_[t] = d2_n_[t] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t] + kTokAlpha * got : got;
         d2_n_[t] += 1.0;
+        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - kTokAlpha) * d2_avg_tok_ + kTokAlpha * got : got;
+        if (round_ms > 0) {
+            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * d2_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            d2_avg_ms_n_ += 1.0;
+        }
         d2_rounds_ += 1.0;
         d2_last_used_ = rounds_;
         last_primary_ = Drafter::DFlash2;
@@ -190,6 +199,11 @@ void DraftPolicy::observe(Drafter src, int t, int accepted, int match, double ro
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
+        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - kTokAlpha) * mtp_avg_tok_ + kTokAlpha * got : got;
+        if (round_ms > 0) {
+            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * mtp_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            mtp_avg_ms_n_ += 1.0;
+        }
         mtp_rounds_ += 1.0;
         mtp_last_used_ = rounds_;
         last_primary_ = Drafter::Mtp;
@@ -260,15 +274,26 @@ void DraftPolicy::observe_chain(Drafter primary, int t_primary, int k, int accep
     // the primary part is an ordinary primary window as far as its own drafts go
     const int prim_acc = std::min(accepted, t_primary - 1);
     const double got = prim_acc + 1.0;
+    const double full_got = accepted + 1.0;
     if (primary == Drafter::DFlash2) {
         d2_tok_[t_primary] = d2_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t_primary] + kTokAlpha * got : got;
         d2_n_[t_primary] += 1.0;
+        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - kTokAlpha) * d2_avg_tok_ + kTokAlpha * full_got : full_got;
+        if (round_ms > 0) {
+            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * d2_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            d2_avg_ms_n_ += 1.0;
+        }
         d2_rounds_ += 1.0;
         d2_last_used_ = rounds_;
         last_primary_ = Drafter::DFlash2;
     } else {
         mtp_tok_[t_primary] = mtp_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_primary] + kTokAlpha * got : got;
         mtp_n_[t_primary] += 1.0;
+        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - kTokAlpha) * mtp_avg_tok_ + kTokAlpha * full_got : full_got;
+        if (round_ms > 0) {
+            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * mtp_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            mtp_avg_ms_n_ += 1.0;
+        }
         mtp_rounds_ += 1.0;
         mtp_last_used_ = rounds_;
         last_primary_ = Drafter::Mtp;

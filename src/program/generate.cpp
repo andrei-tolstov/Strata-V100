@@ -4077,10 +4077,6 @@ int main(int argc, char** argv) {
         const int chain_base = o.spec;
         o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyMaxT
     }
-    if (!o.dflash2.empty() && !o.mtp.empty() && o.spec >= 2) {
-        const int need = std::min(std::max(o.dflash2_block, o.mtp_max_t), 8);   // kVerifyMaxT
-        if (need > o.spec) o.spec = need;
-    }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         try {
@@ -5262,6 +5258,11 @@ int main(int argc, char** argv) {
     if (!o.dflash2.empty() && !o.mtp.empty() && o.hybrid_mode == "long-ctx" && o.spec_long_ctx == 0) {
         std::fprintf(stderr, "strata generate: --hybrid-mode long-ctx: --spec-long-ctx not set; "
                              "defaulting switch threshold to 2048 tokens\n");
+    }
+    if (!o.dflash2.empty() && !o.mtp.empty() && o.spec_long_ctx > 0 && o.hybrid_mode != "long-ctx") {
+        std::fprintf(stderr, "strata generate: WARNING: --spec-long-ctx %lld is ignored with --hybrid-mode %s "
+                             "(use --hybrid-mode long-ctx to switch from DFlash2 to MTP at that position)\n",
+                     (long long) o.spec_long_ctx, o.hybrid_mode.c_str());
     }
     if (o.spec_long_ctx > 0 && o.batch > 0) {
         std::fprintf(stderr, "strata generate: --spec-long-ctx cannot be combined with --batch "
@@ -17248,6 +17249,7 @@ int main(int argc, char** argv) {
             const bool hybrid_on = d2.on && use_mtp;
             const bool has_primary = d2.on || use_mtp;
             strata::spec::Drafter active_primary = d2.on ? strata::spec::Drafter::DFlash2 : strata::spec::Drafter::Mtp;
+            double prev_draft_ms = 0.0;
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
@@ -18333,8 +18335,8 @@ int main(int argc, char** argv) {
                         ++d2_windows; d2_drafts += T_mtp - 1; d2_ok += std::min(a, T_mtp - 1);
                     } else if (use_mtp) {
                         ++mtp_windows; mtp_drafts += T_mtp - 1; mtp_ok += std::min(a, T_mtp - 1);
+                        for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                     }
-                    for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }
                 if (active_primary == strata::spec::Drafter::Mtp && use_mtp && strata::core::MtpDrafter::top2_env() &&
                     !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
@@ -18400,6 +18402,18 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
+                // Observe the completed round BEFORE choosing next_primary: each drafter's round_ms pairs its own
+                // draft time (from the previous round) with this round's verify + commit time, avoiding cross-drafter
+                // timing contamination and off-by-one probe/stale counts.
+                if (timed_round && !eos) {
+                    const double owned_round_ms =
+                        prev_draft_ms + std::chrono::duration<double, std::milli>(tw2 - round0).count();
+                    if (chain_n == 0)
+                        policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match,
+                                       owned_round_ms);
+                    else
+                        policy.observe_chain(active_primary, T_mtp, chain_n, a, cm, owned_round_ms);
+                }
                 const strata::spec::Drafter next_primary = pick_next_primary(p + a + 1);
                 const bool done_after_round = eos || produced_n >= max_new;
                 bool drafted = true;
@@ -18431,7 +18445,9 @@ int main(int argc, char** argv) {
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
-                    dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    const double this_draft_ms = msd(tw2, tw3);
+                    dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += this_draft_ms;
+                    prev_draft_ms = this_draft_ms;
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
@@ -18448,12 +18464,6 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its primary part, its chain, its cost
-                    policy.observe_chain(active_primary, T_mtp, chain_n, a, cm,
-                                         std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 active_primary = next_primary;
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
@@ -19824,6 +19834,7 @@ int main(int argc, char** argv) {
         strata::spec::Drafter active_primary = (use_mtp && !first_window) ? strata::spec::Drafter::Mtp
                                              : d2.on ? strata::spec::Drafter::DFlash2
                                                      : strata::spec::Drafter::Mtp;
+        double prev_draft_ms = 0.0;
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
@@ -20048,6 +20059,16 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            const Clock::time_point td0 = Clock::now();
+            if (timed_round) {
+                const double owned_round_ms =
+                    prev_draft_ms + std::chrono::duration<double, std::milli>(td0 - t0).count();
+                if (chain_n == 0)
+                    policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match,
+                                   owned_round_ms);
+                else
+                    policy.observe_chain(active_primary, T_mtp, chain_n, a, cm, owned_round_ms);
+            }
             const strata::spec::Drafter next_primary = pick_next_primary(p + a + 1);
             bool drafted = true;
             if ((int64_t) produced.size() < max_new) {
@@ -20061,6 +20082,7 @@ int main(int argc, char** argv) {
                                         (float) o.spec_min_p);
                 }
             }
+            prev_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -20071,10 +20093,6 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round && chain_n == 0)
-                policy.observe(from_sfx ? strata::spec::Drafter::Lookup : active_primary, T, a, sfx_match, round_ms);
-            else if (timed_round)
-                policy.observe_chain(active_primary, T_mtp, chain_n, a, cm, round_ms);
             active_primary = next_primary;
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
