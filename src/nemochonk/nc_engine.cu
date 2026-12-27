@@ -868,7 +868,9 @@ struct NcEngine::Impl {
         const size_t eb_tot = mp->eb.total();
         if (eb_tot == 0) return 0;
         if (!mp->slot_ptrs.empty() && base) {
-            const int lim = std::min(max_sl, (int)mp->slot_ptrs.size());
+            int lim = std::min(max_sl, (int)mp->slot_ptrs.size());
+            if (!mp->slot_to_expert.empty()) lim = std::min(lim, (int)mp->slot_to_expert.size());
+            if (!mp->slot_last_use.empty())  lim = std::min(lim, (int)mp->slot_last_use.size());
             int cnt = 0;
             while (cnt < lim) {
                 const size_t off = (size_t)(mp->slot_ptrs[(size_t)cnt] - base);
@@ -886,21 +888,37 @@ struct NcEngine::Impl {
         for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
             MoeLayerWeights* mp = g.elastic_moes[i];
             const size_t off_b = g.elastic_moe_off[i];
-            const int max_sl = g.elastic_moe_max_slots[i];
+            int cap = g.elastic_moe_max_slots[i];
+            cap = std::min<int>(cap, (int)mp->slot_to_expert.size());
+            cap = std::min<int>(cap, (int)mp->slot_last_use.size());
+            if (!mp->slot_ptrs.empty()) cap = std::min<int>(cap, (int)mp->slot_ptrs.size());
+            if (cap < 0) cap = 0;
             const size_t eb_tot = mp->eb.total();
             int new_sl = 0;
             if (!mp->slot_ptrs.empty() && base) {
-                new_sl = live_slots_below_bytes(mp, base, (size_t)mapped_b, max_sl);
+                new_sl = live_slots_below_bytes(mp, base, (size_t)mapped_b, cap);
             } else if (mapped_b > off_b && eb_tot > 0) {
-                new_sl = (int)std::min<uint64_t>((uint64_t)max_sl, (mapped_b - off_b) / eb_tot);
+                new_sl = (int)std::min<uint64_t>((uint64_t)cap, (mapped_b - off_b) / eb_tot);
             }
-            if (new_sl < mp->vram_slots) {
-                for (int s = new_sl; s < mp->vram_slots; ++s) {
+            new_sl = std::clamp(new_sl, 0, cap);
+            const int cur_sl = std::clamp(mp->vram_slots, 0, cap);
+            if (new_sl < cur_sl) {
+                for (int s = new_sl; s < cur_sl; ++s) {
                     const int e = mp->slot_to_expert[(size_t)s];
-                    if (e >= 0) {
+                    if (e >= 0 && (size_t)e < mp->expert_to_slot.size()) {
                         mp->expert_to_slot[(size_t)e] = -1;
-                        mp->slot_to_expert[(size_t)s] = -1;
                     }
+                    mp->slot_to_expert[(size_t)s] = -1;
+                    mp->slot_last_use[(size_t)s] = 0;
+                }
+            } else if (new_sl > cur_sl) {
+                // Newly remapped slots have uninitialized VRAM contents; keep them marked empty (-1) until refilled/promoted.
+                for (int s = cur_sl; s < new_sl; ++s) {
+                    const int e = mp->slot_to_expert[(size_t)s];
+                    if (e >= 0 && (size_t)e < mp->expert_to_slot.size() && mp->expert_to_slot[(size_t)e] == s) {
+                        mp->expert_to_slot[(size_t)e] = -1;
+                    }
+                    mp->slot_to_expert[(size_t)s] = -1;
                     mp->slot_last_use[(size_t)s] = 0;
                 }
             }
@@ -5177,6 +5195,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, layer_slots[i], opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                 : impl_->load_moe_experts_placed(g, *mp, cfg_, layer_slots[i], opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
+            // Clamp pool metadata to actual resident-capable slot count (e.g. mixed-format safetensors where mxfp4_count < planned slots).
+            if (mp->slot_ptrs.size() > (size_t)mp->vram_slots) {
+                mp->slot_ptrs.resize((size_t)mp->vram_slots);
+            }
+            if (i < g.exp_pool_max_slots.size()) {
+                g.exp_pool_max_slots[i] = std::min(g.exp_pool_max_slots[i], mp->vram_slots);
+            }
+            if (opts.elastic && i < g.elastic_moe_max_slots.size()) {
+                g.elastic_moe_max_slots[i] = std::min(g.elastic_moe_max_slots[i], mp->vram_slots);
+            }
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
             }

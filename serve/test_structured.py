@@ -246,12 +246,22 @@ class Structured(unittest.TestCase):
             '{"answer": 4, "answer": 5, "nested": {"x": 1}}',
             '{"bad": NaN, "ok": {"x": 1}}',
             '{"bad": tru, "ok": {"x": 1}}',
+            '{"bad": [}], "ok": {"x": 1}}',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):
                     structured.validated_json(raw, obj_v, "stop")
-        with self.assertRaises(structured.StructuredOutputError):
-            structured.validated_json('{"bad": NaN, "items": [1, 2]}', any_v, "stop")
+        for raw in (
+            '{"bad": NaN, "items": [1, 2]}',
+            '{"bad": [}], "ok": {"x": 1}}',
+            '[{"bad": [}], {"x": 1}]',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(structured.StructuredOutputError):
+                    structured.validated_json(raw, any_v, "stop")
+        # Valid prose with brackets/unclosed bracket before a valid object still works
+        self.assertEqual(structured.validated_json('[Note: {x}] {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('[unbalanced {"answer": 4}', any_v, "stop"), '{"answer":4}')
 
 
 if __name__ == "__main__":

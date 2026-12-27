@@ -168,11 +168,12 @@ def prepare_format(response_format, messages, with_tools=False, inject_prompt=Tr
 
 
 def _scan_balanced_span(s: str, start: int, open_ch: str, close_ch: str) -> tuple[str, int]:
-    """Return (s[start:i+1], i+1) for the balanced span opened at s[start], or (s[start:], -1) when it never closes."""
-    depth = 0
+    """Return (span, end_idx) for the balanced JSON container opened at s[start] using a delimiter stack.
+    end_idx > 0: balanced span ends at end_idx; -1: unclosed at EOF; -2: mismatched closing delimiter."""
+    stack = [close_ch]
     in_str = False
     esc = False
-    for i in range(start, len(s)):
+    for i in range(start + 1, len(s)):
         ch = s[i]
         if in_str:
             if esc:
@@ -184,12 +185,17 @@ def _scan_balanced_span(s: str, start: int, open_ch: str, close_ch: str) -> tupl
         else:
             if ch == "\"":
                 in_str = True
-            elif ch == open_ch:
-                depth += 1
-            elif ch == close_ch:
-                depth -= 1
-                if depth == 0:
-                    return s[start:i + 1], i + 1
+            elif ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch == "}" or ch == "]":
+                if ch == stack[-1]:
+                    stack.pop()
+                    if not stack:
+                        return s[start:i + 1], i + 1
+                else:
+                    return s[start:i + 1], -2
     return s[start:], -1
 
 
@@ -210,6 +216,8 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
     # Scan top-level allowed openers ("{" and, when arrays are permitted, "[") in order of appearance.
     # When a balanced span fails validation (e.g. duplicate key, NaN, invalid syntax), skip past its
     # closing bracket so we never descend into and return a nested child of an invalid outer JSON value.
+    # A mismatched closing delimiter (end_idx == -2, e.g. '{"bad": [}], "ok": {"x": 1}}') aborts the
+    # scan immediately so a broken outer container cannot be bypassed to a later/nested valid object.
     def _reject(value):
         raise ValueError(f"invalid JSON constant: {value}")
 
@@ -232,6 +240,8 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
             continue
         open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
         candidate, end_idx = _scan_balanced_span(s, i, open_ch, close_ch)
+        if end_idx == -2:
+            break
         if end_idx == -1:
             unclosed_tries += 1
             if unclosed_tries >= 4:

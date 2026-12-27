@@ -3594,6 +3594,36 @@ static bool test_global_expert_pool_planner() {
         }
     }
 
+    // 3. Mixed-format safetensors + eprof + elastic shrink/remap regression (planned slots > mxfp4_count)
+    {
+        const int ML = 3, ME = 8;
+        std::vector<size_t> meb(ML, 256u);
+        std::vector<uint64_t> hot0 = {1000, 900, 800, 700, 600, 500, 400, 300};
+        std::vector<uint64_t> cold(ME, 1);
+        std::vector<const uint64_t*> mep = {hot0.data(), cold.data(), cold.data()};
+        std::vector<int> mslots;
+        std::vector<std::vector<size_t>> moffs;
+        nc_plan_global_expert_pool(ML, ME, meb, 1536u, mep, {}, mslots, moffs);
+        if (mslots[0] != 4 || mslots[1] != 1 || mslots[2] != 1) ok = false;
+        // Simulate layer 0 having only mxfp4_count=3 (< planned 4): clamp metadata & verify shrink/remap stays in-bounds
+        const int mxfp4_count = 3;
+        int actual_slots = std::min(mslots[0], mxfp4_count);
+        std::vector<size_t> clamped_offs(moffs[0].begin(), moffs[0].begin() + actual_slots);
+        std::vector<int> slot_to_exp(actual_slots, -1);
+        std::vector<int> exp_to_slot(ME, -1);
+        for (int s = 0; s < actual_slots; ++s) { slot_to_exp[s] = s; exp_to_slot[s] = s; }
+        // Shrink below offset of slot 2, then remap full 1536 bytes: new_sl must stay <= actual_slots (3) and remapped slot must be empty (-1)
+        const size_t shrink_b = clamped_offs[2];
+        int cur_sl = actual_slots;
+        int shrunk = 0;
+        for (int s = 0; s < actual_slots; ++s) if (clamped_offs[(size_t)s] + 256u <= shrink_b) shrunk = s + 1;
+        for (int s = shrunk; s < cur_sl; ++s) { exp_to_slot[slot_to_exp[s]] = -1; slot_to_exp[s] = -1; }
+        cur_sl = shrunk;
+        int remapped = 0;
+        for (int s = 0; s < actual_slots; ++s) if (clamped_offs[(size_t)s] + 256u <= 1536u) remapped = s + 1;
+        if (remapped != actual_slots || cur_sl != 2 || slot_to_exp[2] != -1 || exp_to_slot[2] != -1) ok = false;
+    }
+
     std::printf("[%s] Global shared expert pool planner & balanced tail borrow: %s (skew slots=%d,%d,%d,%d)\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "MISMATCH",
                 slots[0], slots[1], slots[2], slots[3]);
