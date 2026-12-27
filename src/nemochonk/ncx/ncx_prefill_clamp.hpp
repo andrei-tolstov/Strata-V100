@@ -25,7 +25,8 @@ inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int bas
     const int to4k = 4096 - (o % 4096);
     if (to4k < T) T = to4k;
     if (pp_on && eff_ppc > base_tmax && T <= 8 && o + T < n && o + T != pre_tail && hard_cap >= 9) {
-        T = std::min(rem, 9);
+        const int lim = (pre_tail > o) ? std::min(rem, pre_tail - o) : rem;
+        T = std::min(lim, 9);
     }
     return std::min(T, hard_cap);
 }

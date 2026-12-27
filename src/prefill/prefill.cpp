@@ -5916,7 +5916,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             bool direct = false;
             if (split_p2p_env()) {   // STRATA_SPLIT_P2P: direct GPU-to-GPU residual hand-off (NVLink/P2P)
                 Impl& nm = *next_->impl_;
-                if (nm.device >= 0 && nm.device != m.device && nm.R != nullptr && m.R != nullptr && T <= nm.T_max) {
+                if (nm.device >= 0 && nm.device != m.device && nm.R != nullptr && m.R != nullptr &&
+                    T <= nm.T && (next_->force_chunk_ == 0 || T <= next_->force_chunk_)) {
                     if (split_p2p_state_ < 0) {
                         std::string why;
                         split_p2p_state_ = core::enable_p2p_pair(m.device, nm.device, why) ? 1 : 0;
@@ -5983,7 +5984,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->hand_pieces_ = direct ? 0 : hp;
             next_->hand_device_ready_ = direct;
             next_->single_chunk_ = single_chunk;
-            next_->last_chunk_ = c0 + T >= n;
+            next_->last_chunk_ = (hand_in_ == nullptr || last_chunk_) && (c0 + T >= n);
             next_->pipe_chunked_ = pipe_chunked;
             next_->tap_ordinal_ = tap_ordinal_;   // --dflash2: the chunk's capture slot (set_dflash2_taps)
             if (handoff_pipe_worker()) {

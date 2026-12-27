@@ -389,8 +389,12 @@ struct NcxCpuExpertPool::Impl {
                     wake_gen.wait(seen, std::memory_order_seq_cst);
                 sleepers.fetch_sub(1, std::memory_order_seq_cst);
                 if (stop.load(std::memory_order_acquire)) return;
-                seen = wake_gen.load(std::memory_order_acquire);
-                continue;
+                // Do not fast-forward `seen` if we are now active: a concurrent submit() may have
+                // already opened a batch with a newer wake_gen that this worker can help drain.
+                if (tidx >= active_workers.load(std::memory_order_acquire)) {
+                    seen = wake_gen.load(std::memory_order_acquire);
+                    continue;
+                }
             }
             // spin, then sleep on wake_gen
             auto t0 = std::chrono::steady_clock::now();
@@ -558,7 +562,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.nu = nu;
     // Item layout. Many units: one item = one whole unit (long sequential slab streams, no phase wait). Few units:
     // row-split items, sized for ~4 items per thread in each phase.
-    const int nt = I.nthreads;
+    const int nt = std::max(1, I.active_workers.load(std::memory_order_acquire));
     I.whole = (nt == 1) || (nu >= 2 * nt);
     I.m1 = 1;
     I.m2 = 1;

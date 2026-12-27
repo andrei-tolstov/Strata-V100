@@ -785,7 +785,9 @@ void CpuMxfp4Pool::wait_groups_async() {
 
 void CpuMxfp4Pool::set_active_threads(int n) {
     const int v = std::max(1, std::min(num_threads_, n));
-    const int prev = max_active_threads_.exchange(v, std::memory_order_acq_rel);
+    if (max_active_threads_.load(std::memory_order_acquire) == v) return;
+    wait_groups_async();
+    const int prev = max_active_threads_.exchange(v, std::memory_order_seq_cst);
     if (v > prev && sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(worker_mu_);
         worker_cv_.notify_all();
@@ -805,7 +807,9 @@ void CpuMxfp4Pool::worker_loop(int tid) {
             });
             sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
             if (stop_.load(std::memory_order_acquire)) break;
-            seen = epoch_.load(std::memory_order_acquire);
+            // Do not overwrite `seen` with the current epoch here: the caller may already have
+            // published a new decode epoch requiring this worker, while any older prefill epoch
+            // has `active_t <= tid` and will be safely skipped by `if (tid < active_t)` below.
             continue;
         }
         uint64_t cur = epoch_.load(std::memory_order_acquire);

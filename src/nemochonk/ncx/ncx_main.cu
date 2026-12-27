@@ -442,6 +442,8 @@ struct Engine {
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
         if (arch_ready) (void)cudaDeviceSynchronize();
+        if (h_lat_pinned && !h_lat.empty()) { (void)cudaHostUnregister(h_lat.data()); h_lat_pinned = false; }
+        if (h_ycpu_pinned && !h_ycpu.empty()) { (void)cudaHostUnregister(h_ycpu.data()); h_ycpu_pinned = false; }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -702,6 +704,7 @@ struct Engine {
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
+    bool h_lat_pinned = false, h_ycpu_pinned = false;
     float* d_ycpu = nullptr;
     float* h_ycpu_m = nullptr;   // sp-moe: mapped pinned CPU-expert output / pair index of decode steps (T <= 6), read by the scatter kernel in place
     float* d_ycpu_m = nullptr;
@@ -1993,9 +1996,19 @@ void Engine::setup_experts() {
             base_reserve_gib = std::max(base_reserve_gib, std::atof(wr) / 1024.0);
         } else {
             const double tb_gib = (double)tb / 1073741824.0;
-            // V100 fork: dedicated 16/32 GB Volta cards (no display output) can keep 128 MiB free and give the rest
-            // to the expert pool (+~600 hot slots vs 1.15 GiB WDDM floor). NCX_WDDM_RESERVE_MIB raises it if needed.
-            const bool volta_dedicated = arch.sm == 70 && tb_gib >= 11.0 && tb_gib <= 34.0;
+            // V100 fork: headless/TCC Volta V100 (16/32 GB, no display output) can keep 128 MiB free and give the rest
+            // to the expert pool (+~600 hot slots vs 1.15 GiB WDDM floor). Exclude display Volta cards (12 GB TITAN V,
+            // WDDM Quadro GV100) so desktop compositor paging (#10420) is never reintroduced.
+            int tcc_driver = 0;
+#if !defined(STRATA_USE_HIP)
+            int cur_dev = 0;
+            if (cudaGetDevice(&cur_dev) == cudaSuccess) {
+                (void)cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, cur_dev);
+            }
+            (void)cudaGetLastError();
+#endif
+            const bool is_v100_name = arch.name.find("V100") != std::string::npos && arch.name.find("GV100") == std::string::npos;
+            const bool volta_dedicated = arch.sm == 70 && tb_gib >= 14.5 && tb_gib <= 34.0 && (tcc_driver == 1 || is_v100_name);
             const double wddm_floor = volta_dedicated ? 0.125 : (tb_gib >= 11.0 ? 1.15 : 0.75);
             base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
         }
@@ -2297,8 +2310,16 @@ void Engine::setup_experts() {
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
             // P13: pin h_lat and h_ycpu on both CUDA and HIP so async CPU-expert copies never fall back to synchronous bounce buffers.
-            (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
-            (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+            if (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess) {
+                h_lat_pinned = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+            if (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) == cudaSuccess) {
+                h_ycpu_pinned = true;
+            } else {
+                (void)cudaGetLastError();
+            }
             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
             d_cpidx = dalloc<int>(cpu_t * TOPK);
             if (cpu_mapped) {
@@ -2333,8 +2354,8 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
-            // else cap at 14 GiB and let auto pageable overflow hold the rest.
+            // Discrete Windows hosts: pin up to 34 GiB on 64 GB+ hosts, 22 GiB on 36 GB+, else 14 GiB
+            // (the 4-step backoff below handles any WDDM pin ceiling safely; overflow uses pageable RAM).
             else {
                 const double win_pin_cap = avail_gib >= 64.0 ? 34.0 : avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
@@ -2810,10 +2831,11 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
-    // P07: only reserve/evict super_T and ExpDesc buffers when allow_super is true (prefill_prompt).
+    // P07: only reserve/evict super_T and ExpDesc buffers when allow_super && lm_env && nscr_total >= 2.
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
     const size_t n_moe = pack.moe_ids.size();
     const int nscr_total = tier.nscratch + std::max(0, stage_n);
+    const bool lm_on = allow_super && lm_env && (nscr_total >= 2);
     const int pf_half_est = std::max(1, nscr_total / 2);
     const size_t max_stg_groups = n_moe * (size_t)((NEXP + pf_half_est - 1) / pf_half_est);
     const size_t tab_need = (n_moe + max_stg_groups) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
@@ -2821,7 +2843,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
 
     int super_T = T;
-    if (allow_super && lm_env && n_tokens > T) {
+    if (lm_on && n_tokens > T) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
         if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
@@ -2835,8 +2857,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         }
     }
     const bool use_multi = (super_T > T);
-    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
-    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
+    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (lm_on ? zacc_s1_need : 0);
+    const size_t need = row_need + extra + (lm_on ? tab_need : 0) + lm_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -2885,7 +2907,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_layer_gn.clear();
     const int pf_half = std::max(1, tier.nscratch / 2);
     size_t n_stg = 0;
-    if (allow_super && lm_env) {
+    if (lm_on) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
         d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
         const int pf_sbase = tier.nslots - tier.nscratch;
@@ -2958,7 +2980,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_arena_hi = start + extra + arena_used;
     pp_arena_bytes = arena_used;
     pp_on = true;
-    pp_lm_on = allow_super && lm_env && (tier.nscratch >= 2);
+    pp_lm_on = lm_on;
     pp_super_had_prev = false;
     pp_T = T;
     pp_super_T = super_T;
@@ -2966,9 +2988,15 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_t_begin = now_s();
     pp_fb0 = tier.fetch_bytes;
     pp_miss0 = (long)tier.misses;
-    std::fprintf(stderr, "[pp-pool] prefill chunk %d (super %d, S=%d, decode %d): %.2f GiB borrowed from %d hot slots (%d evicted, %.0f%%), %zu stg groups, %.0f ms\n",
-                 T, super_T, (super_T + T - 1) / T, tmax, pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(),
-                 100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), n_stg, 1e3 * (now_s() - t0));
+    if (pp_lm_on) {
+        std::fprintf(stderr, "[pp-pool] prefill chunk %d (super %d, S=%d, decode %d): %.2f GiB borrowed from %d hot slots (%d evicted, %.0f%%), %zu stg groups, %.0f ms\n",
+                     T, super_T, (super_T + T - 1) / T, tmax, pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(),
+                     100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), n_stg, 1e3 * (now_s() - t0));
+    } else {
+        std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode %d): %.2f GiB borrowed from %d hot slots (%d evicted, %.0f%%), %.0f ms\n",
+                     T, tmax, pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(),
+                     100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), 1e3 * (now_s() - t0));
+    }
     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots (%d/half)\n",
                  std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch, pf_half);
     return T;

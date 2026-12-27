@@ -139,7 +139,7 @@
 
 ### Qwen4 (`strata` / `flash_next`)
 - **Гибридное спекулятивное декодирование DFlash2 + MTP + Suffix** (из `add_features_report_v100`: `include/strata/spec/draft_policy.hpp`, `src/spec/draft_policy.cpp`, `src/program/generate.cpp`).
-- **2-row MMVQ GEMV для `ncols == 1` на `sm_70`** (`src/kernels/cuda/native_mmvq.cu`, идея `f9a049945`): переиспользование загруженного блока активаций `q8_1` на 2 выходные строки при однопоточном декоде `Q8_0` / `Q4_0` / `Q5_0` / `IQ4_NL` (побитово идентично 1-row, отключается `STRATA_NO_MMVQ_ROWS2=1`).
+- **2-row MMVQ GEMV для `ncols == 1`** (`src/kernels/cuda/native_mmvq.cu`, идея `f9a049945`): переиспользование загруженного блока активаций `q8_1` на 2 выходные строки при однопоточном декоде `Q8_0` / `Q4_0` / `Q5_0` / `IQ4_NL` на `sm_70` (и остальных архитектурах, кроме `sm_86`/`gfx12` для `Q8_0`; побитово идентично 1-row, отключается `STRATA_NO_MMVQ_ROWS2=1`).
 - **Opt-in вытеснение host page-cache для VRAM-резидентных весов** (`STRATA_EVICT_VRAM_PAGE_CACHE=1|auto`, `8aadbbc5f`): коалесцированный `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` после загрузки экспертов в VRAM — освобождает 15–30+ ГБ host page-cache на 188 ГБ Q8_0 Qwen4.
 - **Батчевый 2D-grid `kv_append_steps` для FP16 KV** (`744b5d74b`): убирает пошаговые kernel launch в `MtpDrafter::record_front` на FP16 KV (включая streamed host-KV).
 - **Opt-in Volta DeltaNet (GDN) output norm** (`STRATA_GDN_NORM_WARP=1`, `c3acd32d7`): 1 warp/head, 4 heads/CTA для ускорения GDN-слоёв prefill на `sm_70`.

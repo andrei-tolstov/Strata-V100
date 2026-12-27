@@ -9580,7 +9580,8 @@ int main(int argc, char** argv) {
     // + posix_fadvise(POSIX_FADV_DONTNEED). Frees 15-30+ GiB of host page cache on 32 GiB V100 Q8_0 runs
     // with zero impact on GPU VRAM contents (0-ULP).
     if (const char* ev_env = std::getenv("STRATA_EVICT_VRAM_PAGE_CACHE");
-        ev_env != nullptr && ev_env[0] != '\0' && std::strcmp(ev_env, "0") != 0 && srcp != nullptr) {
+        ev_env != nullptr && ev_env[0] != '\0' && std::strcmp(ev_env, "0") != 0 &&
+        std::strcmp(ev_env, "false") != 0 && std::strcmp(ev_env, "off") != 0 && srcp != nullptr) {
         const bool is_auto = std::strcmp(ev_env, "auto") == 0;
         const auto mem_before = strata::core::sample_host_memory();
         auto read_meminfo_kb = [](const char* key) -> uint64_t {
@@ -9605,6 +9606,7 @@ int main(int argc, char** argv) {
             const auto ev_t0 = Clock::now();
             auto in_vram = [&](int64_t l, int64_t e) -> bool {
                 if (xcache.slot_of(l, e) != strata::core::kNotResident) return true;
+                if (peer.valid() && peer.has(l, e)) return true;
                 for (const auto& st : stages) {
                     if (st->cache.slot_of(l, e) != strata::core::kNotResident) return true;
                 }
@@ -9638,13 +9640,7 @@ int main(int argc, char** argv) {
             if (!o.pack.empty()) evict_whole_file(o.pack + "/dense.bin");
             if (all_in_vram) {
                 for (const std::string& ndp : o.native_dense_gguf) {
-                    if (ndp.empty()) continue;
-                    const int dfd = ::open(ndp.c_str(), O_RDONLY | O_CLOEXEC);
-                    if (dfd >= 0) {
-                        (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
-                        ::close(dfd);
-                        ++n_ranges;
-                    }
+                    evict_whole_file(ndp);
                 }
             }
             const double ev_ms = std::chrono::duration<double, std::milli>(Clock::now() - ev_t0).count();
@@ -10369,7 +10365,7 @@ int main(int argc, char** argv) {
                 return v != nullptr && std::atoi(v) != 0;
             };
             if (env_on("STRATA_PREFILL_HELP_P2P") || env_on("STRATA_SPLIT_P2P")) {
-                std::vector<int> p2p_devs{0};
+                std::vector<int> p2p_devs{strata::core::primary_device()};
                 for (const auto& st : stages)
                     if (st->dev >= 0 && std::find(p2p_devs.begin(), p2p_devs.end(), st->dev) == p2p_devs.end())
                         p2p_devs.push_back(st->dev);
@@ -16431,7 +16427,16 @@ int main(int argc, char** argv) {
                         return refill_issue(pf_parts[idx], e);
                     };
                 };
-                if (!pf_parts.empty() && pf_parts[0].first >= 0) sp.on_stage_complete = refill_hook(0);
+                // Do not start an early DMA refill into stage 0's borrowed prompt buffers while the last stage
+                // may still borrow stage 0 as its helper (STRATA_PREFILL_HELP_LAST=1 or single-chunk STRATA_PREFILL_HELP=1).
+                const bool help_stage0_busy = [] {
+                    auto on = [](const char* name) {
+                        const char* v = std::getenv(name);
+                        return v != nullptr && std::atoi(v) != 0;
+                    };
+                    return on("STRATA_PREFILL_HELP_LAST") || on("STRATA_PREFILL_HELP");
+                }();
+                if (!help_stage0_busy && !pf_parts.empty() && pf_parts[0].first >= 0) sp.on_stage_complete = refill_hook(0);
                 for (size_t i = 0; i + 1 < stages.size(); ++i)
                     if (i + 1 < pf_parts.size() && pf_parts[i + 1].first >= 0)
                         stages[i]->sp.on_stage_complete = refill_hook(i + 1);

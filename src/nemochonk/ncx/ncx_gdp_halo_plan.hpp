@@ -7,11 +7,11 @@
 namespace ncx::gdppp {
 
 static constexpr int kGdpConvBt = 256;
-static constexpr int kGdpQkvC = 11264;  // 3072 + 3072 + 5120
+static constexpr int kGdpQkvC = 16896;  // 3072 + 9216 + 4608 (must match QKV_C in ncx_gdp_prefill.cuh)
 static constexpr size_t kGdpHaloMinTiles = 16;
 
-inline int gdp_halo_tiles(int T) {
-    return (T > 0) ? ((T + kGdpConvBt - 1) / kGdpConvBt) : 1;
+inline size_t gdp_halo_tiles(int T) {
+    return (T > 0) ? (((size_t)T + (size_t)kGdpConvBt - 1u) / (size_t)kGdpConvBt) : 1u;
 }
 
 // Short passes (T <= kGdpConvBt, covering all CUDA-graph-captured T <= graph_max_t) use a dedicated

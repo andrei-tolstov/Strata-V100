@@ -2355,6 +2355,7 @@ uint64_t FileExpertSource::evict_vram_resident_page_cache(
                 for (int r = 0; r < 3; ++r) {
                     const size_t i = (size_t) (3 * l + r);
                     const uint64_t per = role_bytes_[i];
+                    if (per == 0 || role_ptr_[i] == nullptr) continue;
                     const size_t f = (size_t) role_file_[i];
                     if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
                     const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
