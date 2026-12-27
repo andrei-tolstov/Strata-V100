@@ -249,6 +249,9 @@ class Structured(unittest.TestCase):
             '{"bad": [}], "ok": {"x": 1}}',
             '[1}, {"x": 1}]',
             '[{"x": 1}]',
+            '[{"x": 1}',
+            '[1}, {"x": 1}',
+            '[{"x": 1}, [2]',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):
@@ -258,15 +261,26 @@ class Structured(unittest.TestCase):
             '{"bad": [}], "ok": {"x": 1}}',
             '[{"bad": [}], {"x": 1}]',
             '[1}, {"x": 1}]',
+            '[{"x": 1}',
+            '[1}, {"x": 1}',
+            '[{"x": 1}, [2]',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):
                     structured.validated_json(raw, any_v, "stop")
-        # Valid prose with brackets/unclosed bracket/stray brace before a valid object still works
+        # Valid prose with brackets/unclosed brackets/stray brace before a valid object still works
         self.assertEqual(structured.validated_json('[Note: {x}] {"answer": 4}', any_v, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('[unbalanced {"answer": 4}', any_v, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', any_v, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', obj_v, "stop"), '{"answer":4}')
+        self.assertEqual(
+            structured.validated_json('note [ one [ two [ three [ four {"answer": 4}', obj_v, "stop"),
+            '{"answer":4}',
+        )
+        self.assertEqual(
+            structured.validated_json('note [ one [ two [ three [ four {"answer": 4}', any_v, "stop"),
+            '{"answer":4}',
+        )
 
 
 if __name__ == "__main__":

@@ -209,6 +209,25 @@ def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
     return _scan_balanced_span(s, start, open_ch, close_ch)[0]
 
 
+def _looks_like_json_array_start(s: str, start: int) -> bool:
+    """True when s[start] == '[' is immediately followed by a JSON value token (not prose)."""
+    j = start + 1
+    n = len(s)
+    while j < n and s[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return False
+    ch = s[j]
+    if ch in '{["-' or ("0" <= ch <= "9"):
+        return True
+    for kw in ("true", "false", "null"):
+        if s.startswith(kw, j):
+            k = j + len(kw)
+            if k >= n or not (s[k].isalnum() or s[k] == "_"):
+                return True
+    return False
+
+
 def _extract_json(text: str, *, allow_array: bool = True) -> str:
     s = (text or "").strip()
     if not s:
@@ -237,6 +256,8 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
 
     i = 0
     n = len(s)
+    last_rbrace = s.rfind("}")
+    last_rbracket = s.rfind("]")
     unclosed_tries = 0
     while i < n:
         ch = s[i]
@@ -244,12 +265,23 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
             i += 1
             continue
         open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
+        if open_ch == "{" and i > last_rbrace:
+            break
+        if open_ch == "[" and i > last_rbracket:
+            # No closing ']' remains in the string: abort if this starts an unclosed JSON array
+            # (e.g. '[{"x": 1}' or '[1}, {"x": 1}'), otherwise skip stray prose '[' in O(1).
+            if _looks_like_json_array_start(s, i):
+                break
+            i += 1
+            continue
         candidate, end_idx = _scan_balanced_span(s, i, open_ch, close_ch)
         if end_idx == -2:
             break
         if end_idx == -1:
+            if open_ch == "[" and _looks_like_json_array_start(s, i):
+                break
             unclosed_tries += 1
-            if unclosed_tries >= 4:
+            if unclosed_tries >= 64:
                 break
             i += 1
             continue
