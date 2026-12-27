@@ -12,6 +12,7 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "ncx_arch.hpp"
+#include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -456,6 +457,8 @@ struct Engine {
     cudaStream_t st3 = nullptr;  // sp-mega: third stream of a decode window: the latent down projection runs beside the router gate + top-k
     cudaEvent_t ev_da = nullptr, ev_db = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+    cudaEvent_t ev_emb_done = nullptr;
+    bool emb_inflight = false;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
@@ -1244,6 +1247,7 @@ struct Engine {
     }
 
     void embed_rows(const int* ids, int T) {
+        if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
         const size_t max_rows = (emb_row_bytes > 0) ? (emb_host.size() / emb_row_bytes) : 0u;
         const int vocab_lim = (int)std::min<size_t>((size_t)VOCAB, max_rows);
         for (int t = 0; t < T; ++t) {
@@ -1254,6 +1258,7 @@ struct Engine {
             std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         }
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+        if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
         if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
             for (int t = 0; t < T; ++t)
@@ -1589,6 +1594,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
     if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_emb_done, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -1743,6 +1749,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     } else {
         gdp_wy_bytes = 0;
         d_gdp_wy = nullptr;
+    }
+    if (!ncx::reserve_gdp_halo(std::max(Tmax, pp_max))) {
+        std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
+        std::abort();
     }
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
@@ -2746,6 +2756,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
+    tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
@@ -3218,6 +3229,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
+    tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     const int ppc = pp_begin(n_tokens, tmax);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
@@ -3489,11 +3501,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
+        if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
+            CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
+            promo_pending[(size_t)l.moe_slot] = 0;
+        }
         if (decode_like) {
-            if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
-                CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
-                promo_pending[(size_t)l.moe_slot] = 0;
-            }
             tab_flush(l.moe_slot);
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
@@ -4031,7 +4043,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     ++promo_gen;
-    if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();
     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
     static cudaEvent_t ea = nullptr, eb = nullptr;
@@ -4845,6 +4857,7 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides

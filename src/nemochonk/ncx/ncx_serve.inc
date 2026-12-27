@@ -319,6 +319,7 @@ static std::string ncx_pct_decode(const std::string& s) {
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+    tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -666,10 +667,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         double last_pp = t0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
-            int T = std::min(ppc, n - o);
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+            const int T = ncx::next_serve_prefill_chunk(o, n, 0, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
             e.forward(ids.data() + o, T);
             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
             o += T;
