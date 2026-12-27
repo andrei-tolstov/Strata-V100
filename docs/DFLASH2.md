@@ -98,7 +98,10 @@ They do not change the draft algorithm or the FP32 accumulation rules.
 
 - This path requires the native Flash-Next target and its output projection.
 - Use one request at a time. Batch slots are not supported by this draft path.
-- Do not combine DFlash2 with MTP or `--batch-mtp`.
+- `--dflash2` can be combined with `--mtp` in serial mode (`--batch 1`,
+  `--pipeline-windows 0` or `1`) for hybrid `DFlash2 + MTP + Suffix`
+  speculative decoding (see below). `--batch-mtp`, `--batch >= 2`, and
+  `--loop-adapter` remain unsupported with `--dflash2`.
 - `--pipeline-windows 2` uses an MTP-specific, teacher-forced draft chain.
   DFlash2 does not use that chain. An incompatible combination fails at startup.
 - A layer split can capture the required features on both cards. Accepted
@@ -118,6 +121,49 @@ They do not change the draft algorithm or the FP32 accumulation rules.
 
 Keep the daily service configuration unchanged during comparisons. Restore its
 approved model and pipeline settings after the test.
+
+## Hybrid DFlash2 + MTP + Suffix
+
+`--dflash2 DIR` and `--mtp DIR` can be loaded together in one process (both CLI
+and `--serve` with `--batch 1`) alongside `--suffix-draft` and `--lookup-chain`.
+
+### Arbitration (`--hybrid-mode`)
+
+`--hybrid-mode` controls which neural drafter proposes the primary window on
+each decode round:
+
+- `auto` *(default)*: online arbitration in `DraftPolicy` (`choose_primary`).
+  After 4 initial probe rounds for DFlash2 and 4 for MTP, the policy selects the
+  drafter with higher measured `expected_tokens / round_ms` (with a 3%
+  hysteresis margin in favor of the active drafter) and re-probes the inactive
+  drafter for 1 round every 64 rounds.
+- `dflash2`: always use DFlash2 as the primary drafter (while keeping MTP K/V
+  synchronized).
+- `mtp`: always use MTP as the primary drafter (while keeping DFlash2 feature
+  taps synchronized).
+- `long-ctx`: use DFlash2 while the current position is below `--spec-long-ctx`
+  (default `2048` when `--spec-long-ctx` is `0`) and switch to MTP once the
+  context reaches or exceeds that threshold (matching DFlash2's 2,047-token
+  sliding feature ring vs MTP's 32K window).
+
+`--suffix-draft` (override when the suffix continuation matches the active
+primary drafter's first token and beats its `tok/ms`) and `--lookup-chain`
+(tail extension after the primary drafts) operate over **both** DFlash2 and MTP.
+
+### State synchronization and VRAM
+
+- On every verify round, `d2.append(...)` updates the DFlash2 feature ring
+  unconditionally, regardless of which drafter ran.
+- When `DFlash2` is selected for the next round, `mtp.prefill(..., /*sync=*/false)`
+  updates MTP's K/V cells asynchronously on MTP's stream while DFlash2 proposes
+  the next block, followed by `mtp.idle(...)` before the next `ver.run(...)`.
+  Both drafters stay hot and switch without resetting state.
+- In `--split-skip-if-fits`, loading both drafters reserves `2300 MiB` (instead
+  of `1000 MiB`) for drafter weights and scratch buffers.
+- Set `STRATA_HYBRID_ALTERNATE=1` to force strict round-by-round alternation
+  (`DFlash2 <-> MTP`) for parity and synchronization stress testing.
+- Hybrid per-drafter round and acceptance statistics are printed to `stderr`;
+  the `--serve` `DONE ...` protocol line is unchanged.
 
 ## Acceptance target
 

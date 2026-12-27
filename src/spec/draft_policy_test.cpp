@@ -140,6 +140,64 @@ int main() {
         check(p.chain(4, 0.9, 3, 40) == 3,
               "chain probe: after probing, measured fast wider chain is selected on merit");
     }
+    {
+        // Hybrid DFlash2 vs MTP arbitration: availability, initial probing, tok/ms selection, and stale re-probing.
+        using strata::spec::Drafter;
+        DraftPolicy p(8);
+        check(p.choose_primary(8, 4, true, false) == Drafter::DFlash2,
+              "hybrid: only DFlash2 available -> DFlash2");
+        check(p.choose_primary(8, 4, false, true) == Drafter::Mtp,
+              "hybrid: only MTP available -> MTP");
+
+        // Initial probing: 4 rounds of DFlash2, then 4 rounds of MTP.
+        bool probe_d2_ok = true, probe_mtp_ok = true;
+        for (int i = 0; i < 4; ++i) {
+            probe_d2_ok &= (p.choose_primary(8, 4, true, true) == Drafter::DFlash2);
+            p.observe(Drafter::DFlash2, 8, 5, 0, 25.0);   // 6 tok / 25 ms = 0.24 tok/ms
+        }
+        for (int i = 0; i < 4; ++i) {
+            probe_mtp_ok &= (p.choose_primary(8, 4, true, true) == Drafter::Mtp);
+            p.observe(Drafter::Mtp, 4, 2, 0, 20.0);       // 3 tok / 20 ms = 0.15 tok/ms
+        }
+        check(probe_d2_ok && probe_mtp_ok, "hybrid: initial probing tries DFlash2 then MTP (4 rounds each)");
+        check(p.choose_primary(8, 4, true, true) == Drafter::DFlash2,
+              "hybrid: faster DFlash2 wins on tok/ms after probing");
+
+        // Periodic re-probing: after 64 rounds of DFlash2, MTP gets re-probed once.
+        bool reprobed_mtp = false;
+        for (int i = 0; i < 70; ++i) {
+            const Drafter d = p.choose_primary(8, 4, true, true);
+            if (d == Drafter::Mtp) {
+                reprobed_mtp = true;
+                p.observe(Drafter::Mtp, 4, 2, 0, 20.0);
+                break;
+            }
+            p.observe(Drafter::DFlash2, 8, 5, 0, 25.0);
+        }
+        check(reprobed_mtp, "hybrid: stale MTP is re-probed after kDrafterStaleRounds");
+
+        // Regime shift: DFlash2 acceptance collapses (e.g. long context), MTP becomes faster -> switches to MTP.
+        for (int i = 0; i < 60; ++i) p.observe(Drafter::DFlash2, 8, 0, 0, 25.0);  // -> ~1 tok / 25 ms = 0.04
+        check(p.choose_primary(8, 4, true, true) == Drafter::Mtp,
+              "hybrid: switches to MTP when DFlash2 tok/ms drops below MTP");
+    }
+    {
+        // Suffix override (choose_with) and lookup-chain (chain_with) over DFlash2.
+        using strata::spec::Drafter;
+        DraftPolicy p(8);
+        for (int i = 0; i < 30; ++i) p.observe(Drafter::DFlash2, 4, 2, 0, 24.0);  // 3 tok / 24 ms = 0.125
+        for (int t = 2; t <= 8; ++t) p.observe(Drafter::Lookup, t, t - 1, 30, 18.0 + 3.0 * (t - 1));
+        for (int i = 0; i < 30; ++i) p.observe(Drafter::Lookup, 8, 7, 30, 39.0);  // 8 tok / 39 ms = 0.205
+        const DraftPolicy::Pick pk = p.choose_with(Drafter::DFlash2, 4, 7, 30);
+        check(pk.lookup && pk.t == 8, "hybrid: suffix override beats DFlash2 when lookup tok/ms is higher");
+
+        auto cheap = [](int t) { return 20.0 + 1.5 * (t - 1); };
+        DraftPolicy pc(8);
+        for (int i = 0; i < 30; ++i) pc.observe(Drafter::DFlash2, 5, 3, 0, cheap(5));
+        for (int i = 0; i < 30; ++i) pc.observe_chain(Drafter::DFlash2, 5, 3, 7, 30, cheap(8));
+        check(pc.chain_with(Drafter::DFlash2, 5, 0.85, 3, 30) == 3,
+              "hybrid: lookup-chain extends DFlash2 when chained drafts pay");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
