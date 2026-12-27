@@ -1058,7 +1058,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     int dev = 0;
     cudaGetDevice(&dev);
     dev &= 15;
-    const int n_tiles = gdp_halo_tiles(T);
+    const int n_tiles = static_cast<int>(gdp_halo_tiles(T));
     __nv_bfloat16* halo = nullptr;
     if (gdp_halo_use_small(T)) {
         if (!g_gdp_halo_small[dev] && !reserve_gdp_halo(T)) {
