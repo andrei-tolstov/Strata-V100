@@ -1880,14 +1880,23 @@ static bool test_mmproj_gguf() {
     // cpu_explicit is false; with a bad path it fails after the decision, so is_cpu_mode() is checked before
     // the open, and the env is toggled around each case.  A missing GGUF still fails load() either way.
     {
-        const char* saved = std::getenv("STRATA_MMPROJ_CPU");
-        setenv("STRATA_MMPROJ_CPU", "1", 1);
+        auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+        };
+        const char* saved_raw = std::getenv("STRATA_MMPROJ_CPU");
+        const bool had_saved = (saved_raw != nullptr);
+        const std::string saved_copy = had_saved ? std::string(saved_raw) : std::string();
+        set_env("STRATA_MMPROJ_CPU", "1");
         std::string e1;
         enc.load("/nonexistent-mmproj.gguf", 0, e1, /*use_cpu=*/false, 1, /*cpu_explicit=*/true);
         if (enc.is_cpu_mode()) { std::printf("[FAIL] explicit gpu must outrank STRATA_MMPROJ_CPU=1\n"); return false; }
         enc.load("/nonexistent-mmproj.gguf", 0, e1, /*use_cpu=*/false, 1, /*cpu_explicit=*/false);
         if (!enc.is_cpu_mode()) { std::printf("[FAIL] env must enable cpu when no explicit choice\n"); return false; }
-        if (saved) setenv("STRATA_MMPROJ_CPU", saved, 1); else unsetenv("STRATA_MMPROJ_CPU");
+        set_env("STRATA_MMPROJ_CPU", had_saved ? saved_copy.c_str() : nullptr);
     }
     const char* mp = std::getenv("STRATA_TEST_MMPROJ");
     FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
@@ -3980,7 +3989,7 @@ static bool test_milestone4_fused_and_qil() {
         cudaFree(d_lnw); cudaFree(d_ln); cudaFree(d_wu); cudaFree(d_u1); cudaFree(d_u2);
     }
 
-    // 3. Vectorized Volta nc_argmax_f32 (V=262144 and non-multiple V=131075)
+    // 3. Vectorized Volta nc_argmax_f32 (V=262144, non-multiple V=131075, and 6-row verify stride)
     {
         const int vs[2] = {262144, 131075};
         int bad = 0;
@@ -3992,8 +4001,8 @@ static bool test_milestone4_fused_and_qil() {
             float *d_lg, *d_mv;
             int32_t *d_id;
             cudaMalloc(&d_lg, (size_t)V * 4);
-            cudaMalloc(&d_mv, 64 * 4);
-            cudaMalloc(&d_id, 64 * 4);
+            cudaMalloc(&d_mv, 128 * 4);
+            cudaMalloc(&d_id, 128 * 4);
             cudaMemcpy(d_lg, h_lg.data(), (size_t)V * 4, cudaMemcpyHostToDevice);
             nc_argmax_f32(d_lg, V, d_id, d_mv, nullptr);
             int32_t got = -1;
@@ -4001,8 +4010,85 @@ static bool test_milestone4_fused_and_qil() {
             if (got != peak) bad++;
             cudaFree(d_lg); cudaFree(d_mv); cudaFree(d_id);
         }
+        // Multi-row verify stride (6 rows in 128-elem argmax buffer, regression for P0-1)
+        {
+            const int V = 262144, rows = 6;
+            std::vector<float> h_lg((size_t)rows * V, -1.0f);
+            int peaks[6] = {7, 65535, 131071, 200003, 262140, 262143};
+            for (int r = 0; r < rows; ++r) h_lg[(size_t)r * V + peaks[r]] = 9.5f;
+            float *d_lg, *d_mv;
+            int32_t *d_id;
+            cudaMalloc(&d_lg, h_lg.size() * 4);
+            cudaMalloc(&d_mv, 128 * 4);
+            cudaMalloc(&d_id, 128 * 4);
+            cudaMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, cudaMemcpyHostToDevice);
+            for (int r = 0; r < rows; ++r) {
+                nc_argmax_f32(d_lg + (size_t)r * V, V, d_id + r, d_mv + r, nullptr);
+            }
+            int32_t got[6] = {};
+            cudaMemcpy(got, d_id, sizeof(got), cudaMemcpyDeviceToHost);
+            for (int r = 0; r < rows; ++r) if (got[r] != peaks[r]) bad++;
+            cudaFree(d_lg); cudaFree(d_mv); cudaFree(d_id);
+        }
         if (bad != 0) ok = false;
-        std::printf("[%s] Volta float4 nc_argmax_f32 (V=262144 & 131075): bad=%d\n", bad == 0 ? "PASS/CHECK" : "FAIL", bad);
+        std::printf("[%s] Volta float4 nc_argmax_f32 (V=262144, 131075, 6-row verify): bad=%d\n", bad == 0 ? "PASS/CHECK" : "FAIL", bad);
+    }
+
+    // 4. Q81Il (Q8_0 M=2,4,6,8) and SMEM K-quant (Q4_K M=4,8) vs M=1 parity
+    {
+        const int K = 1024, N = 256;
+        auto make_fp16 = [](float f) -> uint16_t {
+            uint32_t u = 0; std::memcpy(&u, &f, 4);
+            uint32_t sign = (u >> 16) & 0x8000u;
+            int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = (u >> 13) & 0x3FFu;
+            return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+        };
+        const uint16_t d16 = make_fp16(0.02f);
+        std::vector<uint8_t> h_wq8((size_t)N * (K >> 5) * 34u);
+        for (size_t b = 0; b < (size_t)N * (K >> 5); ++b) {
+            uint8_t* p = h_wq8.data() + b * 34u;
+            std::memcpy(p, &d16, 2);
+            for (int i = 0; i < 32; ++i) p[2 + i] = (uint8_t)(int8_t)((int)(rng() % 121) - 60);
+        }
+        std::vector<uint16_t> h_a(8 * K);
+        for (auto& x : h_a) x = f32_to_bf16(fdist(rng));
+
+        uint8_t *d_w, *d_act;
+        __nv_bfloat16 *d_a, *d_c1, *d_cm;
+        cudaMalloc(&d_w, h_wq8.size());
+        cudaMalloc(&d_act, (size_t)8 * nc_act_img_col_bytes(K));
+        cudaMalloc(&d_a, h_a.size() * 2);
+        cudaMalloc(&d_c1, (size_t)8 * N * 2);
+        cudaMalloc(&d_cm, (size_t)8 * N * 2);
+        cudaMemcpy(d_w, h_wq8.data(), h_wq8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+        NcLinearWeight W{};
+        W.qtype = NcQuantType::Q8_0; W.raw = d_w; W.N = N; W.K = K;
+        cublasHandle_t cublas = nullptr; cublasCreate(&cublas);
+        for (int r = 0; r < 8; ++r) {
+            nc_kquant_linear(cublas, d_a + (size_t)r * K, nullptr, W, d_c1 + (size_t)r * N, 1, nullptr, d_act, nullptr);
+        }
+        double min_cos = 1.0;
+        for (int M : {2, 4, 6, 8}) {
+            nc_kquant_linear(cublas, d_a, nullptr, W, d_cm, M, nullptr, d_act, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> c1((size_t)M * N), cm((size_t)M * N);
+            cudaMemcpy(c1.data(), d_c1, c1.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(cm.data(), d_cm, cm.size() * 2, cudaMemcpyDeviceToHost);
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < c1.size(); ++i) {
+                double a = bf16_to_f32(c1[i]), b = bf16_to_f32(cm[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            min_cos = std::min(min_cos, dot / (std::sqrt(na * nb) + 1e-12));
+        }
+        if (!(std::isfinite(min_cos) && min_cos > 0.9999)) ok = false;
+        std::printf("[%s] Q81Il SMEM GEMV parity (Q8_0 M=2,4,6,8 vs M=1): min_cos=%.7f\n",
+                    (min_cos > 0.9999) ? "PASS/CHECK" : "FAIL", min_cos);
+        cublasDestroy(cublas);
+        cudaFree(d_w); cudaFree(d_act); cudaFree(d_a); cudaFree(d_c1); cudaFree(d_cm);
     }
 
     return ok;

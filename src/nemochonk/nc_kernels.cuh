@@ -385,6 +385,7 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     int nrows, int ncols, cudaStream_t stream);
 
 // Fast GPU argmax for greedy decoding
+// Requires d_out_id and d_out_val to have at least 63 elements of space from the passed pointer (element 0 = result, [1..62] = block scratch).
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);

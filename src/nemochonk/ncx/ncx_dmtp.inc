@@ -290,7 +290,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.n_gdp_commit = (int)cdesc.size();
     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
-    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(128); d_amax_val = dalloc<float>(128); }
     m.dcut = acfg.dcut;
     m.loaded = true;
     size_t fb_after = 0, tb_after = 0;

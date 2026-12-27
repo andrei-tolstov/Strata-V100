@@ -909,6 +909,7 @@ struct NcEngine::Impl {
     }
 
     static uint64_t borrow_expert_chunk(GpuCtx& g, NcStats& stats) {
+        if (g.pp_borrow_active) return 0;
         const int64_t mapped_n = g.elastic_exp_vmm.mapped_prefix();
         if (mapped_n <= 0) return 0;
         const uint64_t h = g.elastic_exp_vmm.unmap(mapped_n - 1);
@@ -1606,12 +1607,10 @@ struct NcEngine::Impl {
 
         // Compute minimum borrowable tail bytes across all GPUs
         size_t min_avail = SIZE_MAX;
-        bool any_cold = false;
         for (const auto& g : gpus) {
             if (!g.pp_borrow_enabled || g.exp_pool_moes.empty() || !gpu_exp_pool_base(g, opts.elastic)) {
                 return opts.max_chunk;
             }
-            if (g.cold_stage_slots > 0) any_cold = true;
             const size_t live_b = gpu_exp_pool_live_bytes(g, opts.elastic);
             size_t lend_b = (live_b * (size_t)lend_pct) / 100u;
             const size_t min_keep_b = g.exp_pool_moes[0]->eb.total();
@@ -1625,7 +1624,13 @@ struct NcEngine::Impl {
         const int chunk_T = nc_plan_prefill_borrow_chunk(
             n_tokens, opts.max_chunk, auto_cap, min_avail,
             [&](int cand_T) -> size_t {
-                return carve_gpu_row_bufs(gpus.back(), cfg, is_gguf, any_cold, true, mtp.loaded, cand_T, nullptr);
+                size_t mx = 0;
+                for (size_t gi = 0; gi < gpus.size(); ++gi) {
+                    const bool is_last = (gi + 1 == gpus.size());
+                    const size_t b = carve_gpu_row_bufs(gpus[gi], cfg, is_gguf, gpus[gi].cold_stage_slots > 0, is_last, mtp.loaded, cand_T, nullptr);
+                    if (b > mx) mx = b;
+                }
+                return mx;
             });
         if (chunk_T <= opts.max_chunk) return opts.max_chunk;
 
@@ -1667,6 +1672,11 @@ struct NcEngine::Impl {
 
             const size_t need_b = carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, nullptr);
             const size_t live_b = gpu_exp_pool_live_bytes(g, opts.elastic);
+            const size_t min_keep_b = g.exp_pool_moes[0]->eb.total();
+            if (live_b <= min_keep_b || need_b > live_b - min_keep_b) {
+                pp_borrow_end(cfg, opts);
+                return opts.max_chunk;
+            }
             const size_t borrow_start = (live_b - need_b) & ~size_t(255u);
             borrowed_bytes = std::max(borrowed_bytes, live_b - borrow_start);
 
@@ -1739,11 +1749,22 @@ struct NcEngine::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         int total_restored = 0;
         size_t refill_bytes = 0;
+        static const int pp_promote_max = []() {
+            const char* e = std::getenv("STRATA_PREFILL_PROMOTE");
+            return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+        }();
+        int pp_promoted = 0;
         for (auto& g : gpus) {
             if (!g.pp_borrow_active) continue;
-            if (cudaSetDevice(g.dev_id) != cudaSuccess) continue;
-            (void)cudaStreamSynchronize(g.stream);
-            (void)cudaStreamSynchronize(g.copy_stream);
+            const cudaError_t dev_err = cudaSetDevice(g.dev_id);
+            const bool dev_ok = (dev_err == cudaSuccess);
+            if (!dev_ok) {
+                std::fprintf(stderr, "[nc] warning: pp_borrow_end cudaSetDevice(%d) failed (%s); restoring host pointers only\n",
+                             g.dev_id, cudaGetErrorString(dev_err));
+            } else {
+                (void)cudaStreamSynchronize(g.stream);
+                (void)cudaStreamSynchronize(g.copy_stream);
+            }
 
             size_t idx = 0;
             g.for_each_row_ptr([&](auto*& p) {
@@ -1756,15 +1777,11 @@ struct NcEngine::Impl {
             g.d_gdp_wy      = g.pp_saved_gdp_wy;
             g.gdp_wy_bytes  = g.pp_saved_gdp_wy_bytes;
 
-            static const int pp_promote_max = []() {
-                const char* e = std::getenv("STRATA_PREFILL_PROMOTE");
-                return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
-            }();
-            int pp_promoted = 0;
             for (const auto& lent : g.pp_lent) {
                 MoeLayerWeights* mp = lent.mp;
                 const size_t eb = mp->eb.total();
                 mp->vram_slots = lent.old_vram_slots;
+                if (!dev_ok || !mp->host_arena) continue;
                 std::vector<int> hot_cands;
                 if (pp_promote_max > 0 && !mp->pp_hits.empty() && !lent.slots.empty()) {
                     std::vector<std::pair<uint32_t, int>> ranked;
@@ -1782,37 +1799,56 @@ struct NcEngine::Impl {
                         for (size_t i = 0; i < want; ++i) hot_cands.push_back(ranked[i].second);
                     }
                 }
+                auto can_load = [&](int e) -> bool {
+                    return e >= 0 && e < (int)mp->slices.size() &&
+                           mp->expert_to_slot[(size_t)e] < 0 &&
+                           mp->slices[(size_t)e].w1_off + eb <= mp->host_arena_bytes;
+                };
                 size_t hot_i = 0;
                 for (const auto& ls : lent.slots) {
                     const int s = ls.slot;
                     int eid = ls.eid;
-                    if (pp_promoted < pp_promote_max && hot_i < hot_cands.size()) {
+                    bool is_promo = false;
+                    while (pp_promoted < pp_promote_max && hot_i < hot_cands.size()) {
                         const int cand = hot_cands[hot_i++];
-                        if (mp->expert_to_slot[(size_t)cand] < 0) {
+                        if (can_load(cand)) {
                             eid = cand;
-                            ++pp_promoted;
+                            is_promo = true;
+                            break;
                         }
                     }
-                    if (eid < 0 || eid >= (int)mp->slices.size() || !mp->host_arena) continue;
-                    if (mp->expert_to_slot[(size_t)eid] >= 0) continue;
-                    const auto& sl = mp->slices[(size_t)eid];
-                    if (sl.w1_off + eb > mp->host_arena_bytes) continue;
+                    if (!can_load(eid)) {
+                        is_promo = false;
+                        eid = ls.eid;
+                        if (!can_load(eid)) continue;
+                    }
                     uint8_t* dst = mp->gpu_slot_base(s, mp->eb);
                     const uint8_t* src = mp->host_w1_p(eid);
                     if (cudaMemcpyAsync(dst, src, eb, cudaMemcpyHostToDevice, g.copy_stream) == cudaSuccess) {
                         mp->slot_to_expert[(size_t)s] = eid;
                         mp->expert_to_slot[(size_t)eid] = s;
+                        if (is_promo) {
+                            mp->slot_last_use[(size_t)s] = ++mp->lru_clock;
+                            ++pp_promoted;
+                        }
                         total_restored++;
                         refill_bytes += eb;
+                    } else if (is_promo && can_load(ls.eid)) {
+                        if (cudaMemcpyAsync(dst, mp->host_w1_p(ls.eid), eb, cudaMemcpyHostToDevice, g.copy_stream) == cudaSuccess) {
+                            mp->slot_to_expert[(size_t)s] = ls.eid;
+                            mp->expert_to_slot[(size_t)ls.eid] = s;
+                            total_restored++;
+                            refill_bytes += eb;
+                        }
                     }
                 }
             }
-            (void)cudaStreamSynchronize(g.copy_stream);
+            if (dev_ok) (void)cudaStreamSynchronize(g.copy_stream);
             g.pp_lent.clear();
             g.pp_borrow_active = false;
-            if (!opts.quiet && pp_promoted > 0) {
-                std::fprintf(stderr, "[nc] prefill promote: placed %d hot prompt experts into restored tail slots\n", pp_promoted);
-            }
+        }
+        if (!opts.quiet && pp_promoted > 0) {
+            std::fprintf(stderr, "[nc] prefill promote: placed %d hot prompt experts into restored tail slots\n", pp_promoted);
         }
         if (!opts.quiet && total_restored > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2298,8 +2334,11 @@ struct NcEngine::Impl {
                     }
                     for (auto& th : bths) th.join();
                     for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s0, eb), stage.data(),
-                                             (size_t)cnt * eb.total(), cudaMemcpyHostToDevice));
+                    for (int j = 0; j < cnt; ++j) {
+                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s0 + j, eb),
+                                                 stage.data() + (size_t)j * eb.total(),
+                                                 eb.total(), cudaMemcpyHostToDevice));
+                    }
                 }
             }
         }
@@ -2821,8 +2860,11 @@ struct NcEngine::Impl {
                     }
                     for (auto& th : bths) th.join();
                     for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s0, m.eb), stage.data(),
-                                             (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
+                    for (int j = 0; j < cnt; ++j) {
+                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s0 + j, m.eb),
+                                                 stage.data() + (size_t)j * m.eb.total(),
+                                                 m.eb.total(), cudaMemcpyHostToDevice));
+                    }
                 }
             }
         }
@@ -2976,12 +3018,14 @@ struct NcEngine::Impl {
             const char* e = std::getenv("STRATA_GDP_INPLACE_PREFILL");
             return !(e && *e && std::atoi(e) == 0);
         }();
+        const int n_halo_tiles = (T + 255) / 256;
+        const bool halo_fits = ((size_t)T * (size_t)dk >= (size_t)n_halo_tiles * 3u * 16896u);
         const bool use_gdp_inplace_prefill =
             gdp_inplace_prefill_on && T >= 16 && !rec && w.fused_in_mode == 6 &&
             cfg.gdp_n_v_heads == 24 && cfg.gdp_n_qk_heads == 24 &&
             cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
             cfg.gdp_num_householder == 3 && cfg.gdp_conv_kernel == 4 &&
-            (dq + dk + dv + dg + dd + db == 18528) && g.d_gdp_k_c != nullptr;
+            (dq + dk + dv + dg + dd + db == 18528) && g.d_gdp_k_c != nullptr && halo_fits;
 
         if (w.fused_in_mode == 6) {
             nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -4071,6 +4115,7 @@ void NcEngine::unload() {
     impl_->conv_numa_node = -1;
     impl_->conv_numa_stage_logged = false;
     impl_->conv_numa_kv_warned = false;
+    impl_->gdp_hist_slots = 6;
     impl_->free_conv_stage();
     cur_pos_ = 0;
     active_tokens_.clear();
@@ -4694,11 +4739,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
-        if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
-        if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
+        if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(128, err))) return false;
+        if (!(gl.d_argmax_val   = gl.dev_alloc<float>(128, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
-        if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
+        if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 128, err))) return false;
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
@@ -5145,6 +5190,37 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
 
+    // Resolve conversation-cache NUMA node even when all experts fit in VRAM (total_ram_bytes == 0).
+    {
+        namespace cpu = strata::kernels::cpu;
+        const cpu::NumaTopology topo = cpu::host_numa_topology();
+        if (topo.multi_node()) {
+            int gpu_node = cpu::kNoNumaNode;
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+            char bus_id[64] = {};
+            if (!impl_->gpus.empty() && cudaDeviceGetPCIBusId(bus_id, (int)sizeof(bus_id), impl_->gpus[0].dev_id) == cudaSuccess) {
+                gpu_node = cpu::gpu_numa_node_for_bus(std::string(bus_id));
+            } else {
+                (void)cudaGetLastError();
+            }
+#endif
+            int explicit_node = opts.numa_node >= 0 ? opts.numa_node : cpu::parse_numa_node("NCX_NUMA_NODE");
+            int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
+                            : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
+                            : topo.nodes.front().node_id;
+            const char* conv_env = std::getenv("STRATA_CONV_NUMA_NODE");
+            int conv_explicit = cpu::parse_numa_node("STRATA_CONV_NUMA_NODE");
+            int conv_node = target_node;
+            if (conv_explicit >= 0 && topo.find(conv_explicit)) {
+                conv_node = conv_explicit;
+            } else if (conv_env && *conv_env) {
+                std::fprintf(stderr, "[nc] warning: ignoring invalid STRATA_CONV_NUMA_NODE='%s' (using node%d)\n",
+                             conv_env, target_node);
+            }
+            impl_->conv_numa_node = conv_node;
+        }
+    }
+
     // Multi-socket Linux NUMA placement (Isolate / Sharded / Mirror) for GGUF / Safetensors host_arena experts.
     if (total_ram_bytes > 0 && impl_->cpu_pool) {
         namespace cpu = strata::kernels::cpu;
@@ -5163,18 +5239,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
                             : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
                             : topo.nodes.front().node_id;
-            // Conversation cache (parked K/V + pinned staging) binds to STRATA_CONV_NUMA_NODE when valid,
-            // else --numa-node / NCX_NUMA_NODE / GPU node. Warn if STRATA_CONV_NUMA_NODE is set but invalid.
-            const char* conv_env = std::getenv("STRATA_CONV_NUMA_NODE");
-            int conv_explicit = cpu::parse_numa_node("STRATA_CONV_NUMA_NODE");
-            int conv_node = target_node;
-            if (conv_explicit >= 0 && topo.find(conv_explicit)) {
-                conv_node = conv_explicit;
-            } else if (conv_env && *conv_env) {
-                std::fprintf(stderr, "[nc] warning: ignoring invalid STRATA_CONV_NUMA_NODE='%s' (using node%d)\n",
-                             conv_env, target_node);
-            }
-            impl_->conv_numa_node = conv_node;
             const char* pol_str = !opts.numa_policy.empty() ? opts.numa_policy.c_str() : std::getenv("NCX_NUMA_POLICY");
             const cpu::NumaPolicy pol = cpu::parse_numa_policy(pol_str);  // falls back to STRATA_NUMA_POLICY
             const cpu::HostNumaPlan plan = cpu::plan_host_numa(
@@ -5580,6 +5644,25 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
 
         const auto tp0 = std::chrono::steady_clock::now();
         pc.dsa_kv.resize(dsa_total);
+        if (pc.mtp_pos > 0 && impl_->mtp.loaded) {
+            pc.mtp_kv.resize(mtp_total);
+        }
+        if (impl_->conv_numa_node >= 0) {
+            bool kv_ok = true;
+            if (!pc.dsa_kv.empty() &&
+                !strata::kernels::cpu::bind_memory_nodes(pc.dsa_kv.data(), dsa_total, {impl_->conv_numa_node}, false)) {
+                kv_ok = false;
+            }
+            if (!pc.mtp_kv.empty() &&
+                !strata::kernels::cpu::bind_memory_nodes(pc.mtp_kv.data(), mtp_total, {impl_->conv_numa_node}, false)) {
+                kv_ok = false;
+            }
+            if (!kv_ok && !impl_->conv_numa_kv_warned) {
+                impl_->conv_numa_kv_warned = true;
+                std::fprintf(stderr, "[nc] conversation cache NUMA: parked K/V mbind to node%d failed (fallback)\n",
+                             impl_->conv_numa_node);
+            }
+        }
         std::vector<Impl::ConvXfer> d2h_xfers;
         d2h_xfers.reserve((size_t)cfg_.num_dsa_layers * 3u + 3u);
         size_t off = 0;
@@ -5596,29 +5679,12 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         }
         if (pc.mtp_pos > 0 && impl_->mtp.loaded) {
             auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
-            pc.mtp_kv.resize(mtp_total);
             uint8_t* dst = pc.mtp_kv.data();
             d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.k_cache,     dst,                 mtp_kc_b});
             d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.v_cache,     dst + mtp_kc_b,      mtp_kc_b});
             d2h_xfers.push_back({gl.dev_id, gl.stream, impl_->mtp.cache.idx_k_cache, dst + 2u * mtp_kc_b, mtp_ikc_b});
         }
         if (!impl_->conv_d2h_pipelined(d2h_xfers)) return;
-        if (impl_->conv_numa_node >= 0) {
-            bool kv_ok = true;
-            if (!pc.dsa_kv.empty() &&
-                !strata::kernels::cpu::bind_memory_nodes(pc.dsa_kv.data(), dsa_total, {impl_->conv_numa_node}, true)) {
-                kv_ok = false;
-            }
-            if (!pc.mtp_kv.empty() &&
-                !strata::kernels::cpu::bind_memory_nodes(pc.mtp_kv.data(), mtp_total, {impl_->conv_numa_node}, true)) {
-                kv_ok = false;
-            }
-            if (!kv_ok && !impl_->conv_numa_kv_warned) {
-                impl_->conv_numa_kv_warned = true;
-                std::fprintf(stderr, "[nc] conversation cache NUMA: parked K/V mbind to node%d failed (fallback)\n",
-                             impl_->conv_numa_node);
-            }
-        }
 
         // Prefix superseding: replace any existing slot belonging to the same conversation (same conv_id,
         // identical tokens, or >=95% prefix of pc.tokens) in-place without counting it as an LRU eviction.
@@ -6164,7 +6230,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 }
             }
 
-            if (impl_->seg_graphs_on && chunk <= 8 && !do_dump && g.d_cur_pos && g.h_cur_pos) {
+            if (impl_->seg_graphs_on && !g.pp_borrow_active && chunk <= 8 && !do_dump && g.d_cur_pos && g.h_cur_pos) {
                 *g.h_cur_pos = cur_pos_;
                 NC_CUDA_CHECK(cudaMemcpyAsync(g.d_cur_pos, g.h_cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, g.stream));
             }
@@ -6177,7 +6243,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
                 const bool pb = cfg_.is_gguf;
                 const bool dec_q8 = (chunk <= 8 && impl_->is_gguf);
-                const bool graph_block = (impl_->seg_graphs_on && chunk <= 8 && !do_dump && g.d_cur_pos != nullptr);
+                const bool graph_block = (impl_->seg_graphs_on && !g.pp_borrow_active && chunk <= 8 && !do_dump && g.d_cur_pos != nullptr);
                 const bool dsa_sparse = (spec.mixer == MixerKind::DSA_MQA) && (cur_pos_ + chunk > cfg_.dsa_topk);
                 const int dsa_kv_bucket = dsa_sparse ? ((cur_pos_ + chunk + 1023) / 1024) : 0;
                 const int dsa_kv_cap = dsa_sparse ? std::min(opts_.max_ctx, dsa_kv_bucket * 1024) : 0;
@@ -6282,7 +6348,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         uint8_t* head_q8 = (chunk <= 8 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
                             nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
-        const bool graph_tail = (impl_->seg_graphs_on && is_last_chunk && chunk <= 8 && !do_dump &&
+        const bool graph_tail = (impl_->seg_graphs_on && !gl.pp_borrow_active && is_last_chunk && chunk <= 8 && !do_dump &&
                                  (!token_ids || !impl_->mtp.loaded) &&
                                  (need_full_logits || out_greedy_id != nullptr));
         const bool tail_argmax = (!need_full_logits && out_greedy_id != nullptr);
@@ -6482,6 +6548,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
                 return false;
+            }
+            if (impl_->draft_policy) {
+                const double round_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - round_t0).count();
+                impl_->draft_policy->observe(false, 1, 0, 0, round_ms);
             }
             out_tokens.push_back(nxt);
             return true;

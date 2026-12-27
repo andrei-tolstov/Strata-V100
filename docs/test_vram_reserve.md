@@ -123,7 +123,7 @@ for res in $RESERVES; do
   MIN_FREE=$(awk -F',' 'NR>1 {gsub(/ /,"",$3); if (min=="" || $3+0 < min) min=$3+0} END {print min+0}' "$CSV")
   MAX_USED=$(awk -F',' 'NR>1 {gsub(/ /,"",$2); if (max=="" || $2+0 > max) max=$2+0} END {print max+0}' "$CSV")
   EXPERTS=$(grep -m1 "Total VRAM experts:" "$LOG" || true)
-  ERRS=$(grep -ciE "out of memory|cudaErrorMemoryAllocation|graph capture|CUDA launch error|^ERR " "$LOG" "$OUT" || true)
+  ERRS=$(cat "$LOG" "$OUT" | grep -ciE "out of memory|cudaErrorMemoryAllocation|graph capture|CUDA launch error|^ERR " || true)
   DONES=$(grep -c "^DONE " "$OUT" || true)
 
   echo "rc=$RC | DONE=$DONES/5 | errs=$ERRS | max_used=${MAX_USED} MiB | min_free=${MIN_FREE} MiB"

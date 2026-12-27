@@ -124,7 +124,9 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const InT* __restrict_
     // ---- identical to k_rmsnorm_tmpl<InT> (T = 1, 256 threads) ----
     float sumsq = 0.0f;
     for (int h = tid; h < H; h += 256) {
-        const float x = (sizeof(InT) == 4) ? static_cast<float>(in[h]) : nc_bf16_to_f32_dev(*reinterpret_cast<const __nv_bfloat16*>(&in[h]));
+        float x;
+        if constexpr (std::is_same_v<InT, float>) x = in[h];
+        else                                      x = nc_bf16_to_f32_dev(in[h]);
         sumsq = fmaf(x, x, sumsq);
     }
     sumsq = warp_reduce_sum(sumsq);
@@ -136,7 +138,9 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const InT* __restrict_
     __syncthreads();
     const float inv_rms = s_warp[0];
     for (int h = tid; h < H; h += 256) {
-        const float x = (sizeof(InT) == 4) ? static_cast<float>(in[h]) : nc_bf16_to_f32_dev(*reinterpret_cast<const __nv_bfloat16*>(&in[h]));
+        float x;
+        if constexpr (std::is_same_v<InT, float>) x = in[h];
+        else                                      x = nc_bf16_to_f32_dev(in[h]);
         s_n[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(nw[h]));
     }
     __syncthreads();

@@ -167,8 +167,8 @@ def prepare_format(response_format, messages, with_tools=False, inject_prompt=Tr
     return messages, validator
 
 
-def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
-    """Return s[start:i+1] for the balanced span opened at s[start], or s[start:] when it never closes."""
+def _scan_balanced_span(s: str, start: int, open_ch: str, close_ch: str) -> tuple[str, int]:
+    """Return (s[start:i+1], i+1) for the balanced span opened at s[start], or (s[start:], -1) when it never closes."""
     depth = 0
     in_str = False
     esc = False
@@ -189,8 +189,12 @@ def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
             elif ch == close_ch:
                 depth -= 1
                 if depth == 0:
-                    return s[start:i + 1]
-    return s[start:]
+                    return s[start:i + 1], i + 1
+    return s[start:], -1
+
+
+def _scan_balanced(s: str, start: int, open_ch: str, close_ch: str) -> str:
+    return _scan_balanced_span(s, start, open_ch, close_ch)[0]
 
 
 def _extract_json(text: str, *, allow_array: bool = True) -> str:
@@ -203,9 +207,9 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
             end = s.find("```", first + 1)
             if end != -1:
                 s = s[first + 1:end].strip()
-    # Try every allowed opener ("{" and, when arrays are permitted, "[") in order of appearance and take the
-    # first span that parses as valid JSON. Prose around the answer may contain brackets ("a [link](url) {"a":1}"
-    # or "ref [9] {"a":1}"), so restricting object-only validators to "{" keeps both roots and prose safe.
+    # Scan top-level allowed openers ("{" and, when arrays are permitted, "[") in order of appearance.
+    # When a balanced span fails validation (e.g. duplicate key, NaN, invalid syntax), skip past its
+    # closing bracket so we never descend into and return a nested child of an invalid outer JSON value.
     def _reject(value):
         raise ValueError(f"invalid JSON constant: {value}")
 
@@ -218,14 +222,26 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
         return obj
 
     openers = "{[" if allow_array else "{"
-    for start, ch in enumerate(s):
+    i = 0
+    n = len(s)
+    unclosed_tries = 0
+    while i < n:
+        ch = s[i]
         if ch not in openers:
+            i += 1
             continue
         open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
-        candidate = _scan_balanced(s, start, open_ch, close_ch)
+        candidate, end_idx = _scan_balanced_span(s, i, open_ch, close_ch)
+        if end_idx == -1:
+            unclosed_tries += 1
+            if unclosed_tries >= 4:
+                break
+            i += 1
+            continue
         try:
             json.loads(candidate, object_pairs_hook=_unique_pairs, parse_constant=_reject)
         except ValueError:
+            i = end_idx
             continue
         return candidate
     # Nothing parsed: fall back to the earliest allowed bracket span (its error surfaces through json.loads).

@@ -5082,6 +5082,8 @@ class Service:
                         if len(raw) > IMAGE_URL_MAX:
                             raise ValueError(f"the image is over {IMAGE_URL_MAX >> 20} MiB")
                         raw = Vision.normalize(raw)
+                        if len(raw) > IMAGE_URL_MAX:
+                            raise ValueError(f"the normalized image is over {IMAGE_URL_MAX >> 20} MiB")
                         ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png"
                         tf = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
                         try:

@@ -3,7 +3,7 @@
 For tests of serve, Control and the app against this engine's protocol before (and beside) the real runner.  What it does is what nc_main.cpp does, no more (serve/nemochonk_kind.py lists
 the protocol and the gaps against the other engines):
 
-    nemochonk_mock_engine.py --serve --model D --ctx 8192 --chunk 256 --script ids.json --record gens.txt
+    nemochonk_mock_engine.py --serve --model D --ctx 8192 --prefill 256 --script ids.json --record gens.txt
     nemochonk_mock_engine.py --info --model D          -> the human summary the real `--info` prints (no key=value facts line)
 
 stdout: `INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1`, `READY <ctx> stop`, per request `[RESUME n]`, `PP done total ms tok/s`,
@@ -31,7 +31,7 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
          "--conversation-cache-mib": 1, "--conversation-cache-slots": 1, "--conversation-cache-min-tokens": 1,
          "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1,
          # the flags of the ncx pack runtime (nc/cuda): memory (Computer use rule), pictures, drafting, prefix reuse
-         "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--vision-mode": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1}
+         "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1}
 EOS_ID = 2
 #: NEMOCHONK_MOCK_PREDICT=1: the mock is the nc/fastmtp engine: it takes `predict=<ids>` and prints the longer DONE (see the docstring).  Without it unknown keys are ignored, as the PR engine ignores them.
 PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"
@@ -82,8 +82,22 @@ def main(argv=None) -> int:
         sys.stderr.write("ERROR: provide --chat, --prompt, --ids, --bench, or --serve\n")
         return 2
     ctx = int(opts.get("--ctx", 8192))
-    _pf = str(opts.get("--prefill", ""))
-    chunk = (int(_pf) if _pf.isdigit() else 0) or 256
+    chunk = 256
+    if "--prefill" in opts:
+        _pf = str(opts["--prefill"]).strip().lower()
+        if _pf == "auto":
+            chunk = 256
+        elif _pf.startswith("auto:"):
+            rest = _pf[5:]
+            if not rest.isdigit() or not (256 <= int(rest) <= 65536):
+                sys.stderr.write(f"ERROR: invalid --prefill value {opts['--prefill']}\n")
+                return 2
+            chunk = 256
+        elif _pf.isdigit() and 0 <= int(_pf) <= 65536:
+            chunk = int(_pf) or 256
+        else:
+            sys.stderr.write(f"ERROR: invalid --prefill value {opts['--prefill']}\n")
+            return 2
     delay = float(opts.get("--delay", 0))
     gpus = int(opts.get("--gpus", 1))
     mtp = 1 if str(opts.get("--mtp", "0")) == "1" else 0

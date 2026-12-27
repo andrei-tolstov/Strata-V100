@@ -145,7 +145,7 @@ $ENGINE $BASE_ARGS $MTP_ARGS --cpu-threads $BEST_THR --promote $BEST_PROMOTE \
 1. **Кодогенерация / редактирование** (проверяет совместную работу MTP + Suffix Lookup).
 2. **Свободное рассуждение (`reasoning_effort=high`, `temp=1.0`)** (проверяет реальный `MTP accept%` при стохастическом сэмплинге `--mtp-sample 1`).
 
-Сравнить в логе: `decode_tok_s`, `expert cache hit%`, `mtp_accepted / mtp_drafted`.
+Сравнить в `/v1/status` / `/metrics` (или по полям строки `DONE` в логе): скорость декода (`tok/s` из `made / decode_ms`), `expert_hits / expert_lookups`, `mtp_accepted / mtp_drafted`.
 
 ---
 

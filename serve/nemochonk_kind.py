@@ -146,7 +146,7 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
     import hashlib
     import tempfile
     out_dir = Path(folder) if folder is not None else Path(tempfile.gettempdir()) / "strata-nemochonk-images"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths: list[str] = []
     for src in sources:
         if cancel is not None and cancel.is_set():
@@ -155,9 +155,16 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
         ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png"
         dest = out_dir / (hashlib.sha256(raw).hexdigest()[:24] + ext)
         if not dest.is_file():
-            tmp = out_dir / f".{dest.name}.{os.getpid()}.tmp"
-            tmp.write_bytes(raw)
-            os.replace(tmp, dest)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f".{dest.name}.", suffix=".tmp", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                    tf.write(raw)
+                os.replace(tmp_path, dest)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
         paths.append(str(dest))
     return paths
 

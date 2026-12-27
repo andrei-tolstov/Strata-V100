@@ -1593,8 +1593,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
     cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
-    d_amax_id = dalloc<int32_t>(64);
-    d_amax_val = dalloc<float>(64);
+    d_amax_id = dalloc<int32_t>(128);
+    d_amax_val = dalloc<float>(128);
     d_e8p = dalloc<uint8_t>(2048);
     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
 
@@ -4686,9 +4686,17 @@ int main(int argc, char** argv) {
             std::string val = nx();
             for (char& ch : val) ch = (char)std::tolower((unsigned char)ch);
             if (val == "auto") {
-                const char* em = std::getenv("STRATA_PREFILL_AUTO_MAX");
-                int cap = (em && *em) ? std::atoi(em) : 8192;
-                prefill_pp_override = std::clamp(cap < 512 ? 8192 : cap, 512, 65536);
+                int cap = 8192;
+                if (const char* em = std::getenv("STRATA_PREFILL_AUTO_MAX"); em && *em) {
+                    char* endp = nullptr;
+                    long v = std::strtol(em, &endp, 10);
+                    if (!endp || *endp != '\0' || v < 256 || v > 65536) {
+                        std::fprintf(stderr, "[ncx] warning: ignoring invalid STRATA_PREFILL_AUTO_MAX='%s' (expected 256..65536, using 8192)\n", em);
+                    } else {
+                        cap = (int)v;
+                    }
+                }
+                prefill_pp_override = std::clamp(cap, 256, 65536);
             } else if (val.rfind("auto:", 0) == 0) {
                 char* endp = nullptr;
                 long v = std::strtol(val.c_str() + 5, &endp, 10);

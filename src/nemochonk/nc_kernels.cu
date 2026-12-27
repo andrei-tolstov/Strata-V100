@@ -17,7 +17,9 @@
 namespace strata::nemochonk {
 
 __device__ __forceinline__ __half nc_f32_to_f16_clamped(float x) {
-    return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+    // Preserve NaN (IEEE comparisons with NaN are false) while clamping +/-inf and out-of-range finite values.
+    x = (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : x);
+    return __float2half_rn(x);
 }
 
 // ---- Runtime per-device SM capability cache ----
@@ -594,6 +596,7 @@ void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update, con
                                 const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                                 int T, int H, int R, float eps, cudaStream_t stream, bool prebaked,
                                 uint8_t* out_act_q8) {
+    if (T <= 0) return;
     if (R == 3 && (H & 3) == 0 && H <= 6144 && T <= 8) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
         ncpdl::launch(k_wide_step_v4, dim3(T), dim3(256), 0, stream,
@@ -3022,7 +3025,7 @@ void nc_gdp_prefill_inplace_fused(__nv_bfloat16* fused,
                                   int T, int n_heads, float decay_lower_bound, float eps,
                                   cudaStream_t stream,
                                   bool neg_exp_a_prebaked, bool hh_outer) {
-    if (T <= 0) return;
+    if (T <= 0 || n_heads != 24) return;
     const int n_tiles = (T + GDP_CONV_BT - 1) / GDP_CONV_BT;
     k_gdp_save_halos_nc<<<(GDP_QKV_C + 255) / 256, 256, 0, stream>>>(
         fused, T, n_tiles, q_conv_st, k_conv_st, v_conv_st, halo_scratch);
@@ -3516,8 +3519,19 @@ k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
              uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out, uint32_t* __restrict__ g_cand,
              const int32_t* __restrict__ d_pos_start) {
     const int eff_kv = d_pos_start ? (*d_pos_start + 1) : kv_len;
-    const uint32_t bound_bin = g_meta[0];
     const int stride = gridDim.x * blockDim.x;
+    if (eff_kv <= topk) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            g_meta[1] = 0u;
+            g_meta[2] = (uint32_t)topk;
+            g_meta[3] = 0u;
+        }
+        for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < topk; j += stride) {
+            topk_out[j] = (j < eff_kv) ? j : -1;
+        }
+        return;
+    }
+    const uint32_t bound_bin = g_meta[0];
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < eff_kv; j += stride) {
         uint32_t bin = float_to_ordered_u32(__ldg(scores + j)) >> 21;
         if (bin > bound_bin) {
@@ -3647,7 +3661,7 @@ __device__ __forceinline__ void nc_find_bin_desc(const uint32_t* s_hist, uint32_
 }
 
 // Fast deterministic 11+11+10-bit radix Top-K (exact ascending index order, lowest-index tie-breaking)
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 3)
 k_dsa_topk_det_fast(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out,
                     int pos_start, int topk, const int32_t* __restrict__ d_pos_start) {
     const int t = blockIdx.x;

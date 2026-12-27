@@ -140,6 +140,11 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
         err = "invalid mmproj non-positive vision geometry parameter";
         return false;
     }
+    if (cfg.hidden_size > 32768 || cfg.ffn_size > 131072 || cfg.projection_dim > 32768 ||
+        cfg.image_size > 16384 || cfg.block_count > 256) {
+        err = "invalid mmproj vision geometry parameter exceeds safety limits";
+        return false;
+    }
     if ((int64_t)cfg.patch_size * (int64_t)cfg.spatial_merge_size <= 0 ||
         (int64_t)cfg.patch_size * (int64_t)cfg.spatial_merge_size > cfg.image_size) {
         err = "invalid mmproj patch_size * spatial_merge_size vs image_size";
@@ -493,33 +498,49 @@ public:
                 std::vector<uint16_t> wb(wf.size()), ab((size_t)rows * in_d), bb((size_t)rows * out_d);
                 for (size_t i = 0; i < wf.size(); ++i) wb[i] = nc_dq::f32_to_bf16_rn(wf[i]);
                 for (size_t i = 0; i < ab.size(); ++i) ab[i] = nc_dq::f32_to_bf16_rn(in[i]);
-                cudaMemcpy(d_w, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
-                cudaMemcpy(d_a, ab.data(), ab.size() * 2, cudaMemcpyHostToDevice);
+                if (cudaMemcpy(d_w, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(d_a, ab.data(), ab.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj cudaMemcpy(H2D, BF16) failed";
+                    return false;
+                }
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
                                                  d_w, CUDA_R_16BF, in_d,
                                                  d_a, CUDA_R_16BF, in_d, &beta,
                                                  d_b, CUDA_R_16BF, out_d,
                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx failed"; return false; }
-                cudaMemcpy(bb.data(), d_b, bb.size() * 2, cudaMemcpyDeviceToHost);
+                if (st != CUBLAS_STATUS_SUCCESS) { (void)cudaGetLastError(); err = "mmproj cublasGemmEx failed"; return false; }
+                if (cudaMemcpy(bb.data(), d_b, bb.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj cudaMemcpy(D2H, BF16) failed";
+                    return false;
+                }
                 out.resize(bb.size());
                 for (size_t i = 0; i < bb.size(); ++i) {
                     uint32_t u = (uint32_t)bb[i] << 16;
                     std::memcpy(&out[i], &u, 4);
                 }
             } else {
-                cudaMemcpy(d_w, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice);
+                if (cudaMemcpy(d_w, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj cudaMemcpy(H2D, F32) failed";
+                    return false;
+                }
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
                                                  d_w, CUDA_R_32F, in_d,
                                                  d_a, CUDA_R_32F, in_d, &beta,
                                                  d_b, CUDA_R_32F, out_d,
                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx(F32) failed"; return false; }
+                if (st != CUBLAS_STATUS_SUCCESS) { (void)cudaGetLastError(); err = "mmproj cublasGemmEx(F32) failed"; return false; }
                 out.resize((size_t)rows * out_d);
-                cudaMemcpy(out.data(), d_b, out.size() * 4, cudaMemcpyDeviceToHost);
+                if (cudaMemcpy(out.data(), d_b, out.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj cudaMemcpy(D2H, F32) failed";
+                    return false;
+                }
             }
             return true;
         };
@@ -580,23 +601,39 @@ public:
                         std::memcpy(&vh[((size_t)h * N + i) * hd], &v[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
                     }
                 }
-                cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice);
-                cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice);
-                cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice);
+                if (cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj attention cudaMemcpy(H2D) failed";
+                    return false;
+                }
                 float alpha = 1.0f, beta = 0.0f;
                 for (int h = 0; h < n_heads; ++h) {
                     const size_t hoff = (size_t)h * N * hd;
-                    cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                 N, N, hd, &alpha,
-                                 d_kh + hoff, CUDA_R_32F, hd,
-                                 d_qh + hoff, CUDA_R_32F, hd, &beta,
-                                 d_scores, CUDA_R_32F, N,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     N, N, hd, &alpha,
+                                     d_kh + hoff, CUDA_R_32F, hd,
+                                     d_qh + hoff, CUDA_R_32F, hd, &beta,
+                                     d_scores, CUDA_R_32F, N,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                        (void)cudaGetLastError();
+                        err = "mmproj attention QK cublasGemmEx failed";
+                        return false;
+                    }
 #ifdef __CUDACC__
                     k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        err = "mmproj k_mmproj_softmax_rows failed";
+                        return false;
+                    }
 #else
                     std::vector<float> h_sc((size_t)N * N);
-                    cudaMemcpy(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    if (cudaMemcpy(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        err = "mmproj attention scores D2H failed";
+                        return false;
+                    }
                     for (int r = 0; r < N; ++r) {
                         float* rowp = h_sc.data() + (size_t)r * N;
                         float mx = -1e30f;
@@ -606,16 +643,28 @@ public:
                         const float isum = 1.0f / std::max(se, 1e-12f);
                         for (int j = 0; j < N; ++j) rowp[j] *= isum;
                     }
-                    cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        err = "mmproj attention scores H2D failed";
+                        return false;
+                    }
 #endif
-                    cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                                 hd, N, N, &alpha,
-                                 d_vh + hoff, CUDA_R_32F, hd,
-                                 d_scores, CUDA_R_32F, N, &beta,
-                                 d_oh + hoff, CUDA_R_32F, hd,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                     hd, N, N, &alpha,
+                                     d_vh + hoff, CUDA_R_32F, hd,
+                                     d_scores, CUDA_R_32F, N, &beta,
+                                     d_oh + hoff, CUDA_R_32F, hd,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                        (void)cudaGetLastError();
+                        err = "mmproj attention PV cublasGemmEx failed";
+                        return false;
+                    }
                 }
-                cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                if (cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "mmproj attention cudaMemcpy(D2H) failed";
+                    return false;
+                }
                 for (int h = 0; h < n_heads; ++h) {
                     for (int i = 0; i < N; ++i) {
                         std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));

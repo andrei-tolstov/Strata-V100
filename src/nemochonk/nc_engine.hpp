@@ -469,9 +469,16 @@ inline bool nc_parse_prefill_arg(const std::string& raw, int& out_chunk, bool& o
     for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
     if (v == "auto") {
         out_borrow = true;
-        const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
-        int cap = (env_max && *env_max) ? std::atoi(env_max) : 8192;
-        if (cap < 512) cap = 8192;
+        int cap = 8192;
+        if (const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX"); env_max && *env_max) {
+            char* endp = nullptr;
+            long val = std::strtol(env_max, &endp, 10);
+            if (!endp || *endp != '\0' || val < 256 || val > 65536) {
+                std::fprintf(stderr, "[nc] warning: ignoring invalid STRATA_PREFILL_AUTO_MAX='%s' (expected 256..65536, using 8192)\n", env_max);
+            } else {
+                cap = (int)val;
+            }
+        }
         out_auto_max = std::min(cap, 65536);
         return true;
     }
@@ -558,6 +565,10 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
         }
     }
 
+    auto slot_stride = [](size_t eb) -> size_t {
+        return (eb + 255u) & ~size_t(255u);
+    };
+
     if (!has_eprof) {
         if (uniform_slots <= 0) return 0;
         for (int i = 0; i < n_layers; ++i) {
@@ -568,8 +579,13 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
         // Slot-major interleaved layout: rank 0 across all layers, then rank 1, ..., so tail eviction is uniform.
         for (int r = 0; r < uniform_slots; ++r) {
             for (int i = 0; i < n_layers; ++i) {
-                out_slot_offsets[(size_t)i].push_back(off);
-                off += eb_bytes[(size_t)i];
+                const size_t st = slot_stride(eb_bytes[(size_t)i]);
+                if (off + st <= avail_bytes) {
+                    out_slot_offsets[(size_t)i].push_back(off);
+                    off += st;
+                } else {
+                    out_layer_slots[(size_t)i] = std::min(out_layer_slots[(size_t)i], r);
+                }
             }
         }
         return off;
@@ -609,10 +625,11 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
     const int min_floor = std::min(uniform_slots, std::max(1, std::min(16, uniform_slots / 4)));
     size_t used_b = 0;
     for (int i = 0; i < n_layers; ++i) {
+        const size_t st = slot_stride(eb_bytes[(size_t)i]);
         for (int r = 0; r < min_floor; ++r) {
-            if (used_b + eb_bytes[(size_t)i] <= avail_bytes) {
+            if (used_b + st <= avail_bytes) {
                 out_layer_slots[(size_t)i]++;
-                used_b += eb_bytes[(size_t)i];
+                used_b += st;
             }
         }
     }
@@ -633,9 +650,10 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
     });
     for (const auto& c : candidates) {
         if (out_layer_slots[(size_t)c.layer] >= n_experts) continue;
-        if (used_b + eb_bytes[(size_t)c.layer] <= avail_bytes) {
+        const size_t st = slot_stride(eb_bytes[(size_t)c.layer]);
+        if (used_b + st <= avail_bytes) {
             out_layer_slots[(size_t)c.layer]++;
-            used_b += eb_bytes[(size_t)c.layer];
+            used_b += st;
         }
     }
 
@@ -659,7 +677,7 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
     size_t off = 0;
     for (const auto& c : chosen) {
         out_slot_offsets[(size_t)c.layer].push_back(off);
-        off += eb_bytes[(size_t)c.layer];
+        off += slot_stride(eb_bytes[(size_t)c.layer]);
     }
     return off;
 }

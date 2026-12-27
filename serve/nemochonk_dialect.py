@@ -114,9 +114,9 @@ class NemochonkDialect:
     def in_think(self) -> bool:
         return self.state == "think"
 
-    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
+    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str | tuple[str, str]]]:
         self.buf += text
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str, str | tuple[str, str]]] = []
         while True:
             if not self._step(out, final):
                 break
@@ -134,7 +134,10 @@ class NemochonkDialect:
             elif kind != "reasoning" and open_:
                 parts.append("</think>")
                 open_ = False
-            parts.append(chunk)
+            if kind == "tool_call" and isinstance(chunk, tuple):
+                parts.append(call_text(chunk[0], chunk[1]))
+            else:
+                parts.append(str(chunk))
         if open_ and not self.in_think:
             parts.append("</think>")
         return "".join(parts)
@@ -312,7 +315,11 @@ class NemochonkDialect:
             items = json.loads(raw)
         except ValueError:
             items = None
-        if not isinstance(items, list) or not items or not all(isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("arguments", {}), (dict, str)) for x in items):
+        if (not isinstance(items, list) or not items or
+            not all(isinstance(x, dict) and isinstance(x.get("name"), str) and
+                    x["name"].strip() and len(x["name"]) <= MAX_NAME_CHARS and
+                    not any(c in x["name"] for c in "<>\n") and
+                    isinstance(x.get("arguments", {}), (dict, str)) for x in items)):
             self._call_text += raw
             self._abort(out)
             return True

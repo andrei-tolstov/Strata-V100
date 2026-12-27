@@ -238,6 +238,21 @@ class Structured(unittest.TestCase):
         self.assertEqual(structured.validated_json('x [9] {"answer":4}', obj_validator, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('[Note] {"a": 2}', obj_validator, "stop"), '{"a":2}')
 
+    def test_invalid_outer_json_is_not_bypassed_to_nested_child(self):
+        from serve import structured
+        _, obj_v = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        _, any_v = structured.prepare_format({"type": "json_object"}, [], inject_prompt=False)
+        for raw in (
+            '{"answer": 4, "answer": 5, "nested": {"x": 1}}',
+            '{"bad": NaN, "ok": {"x": 1}}',
+            '{"bad": tru, "ok": {"x": 1}}',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(structured.StructuredOutputError):
+                    structured.validated_json(raw, obj_v, "stop")
+        with self.assertRaises(structured.StructuredOutputError):
+            structured.validated_json('{"bad": NaN, "items": [1, 2]}', any_v, "stop")
+
 
 if __name__ == "__main__":
     unittest.main()

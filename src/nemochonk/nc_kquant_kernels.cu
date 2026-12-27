@@ -15,7 +15,8 @@ namespace strata::nemochonk {
 namespace {
 
 __device__ __forceinline__ __half kq_f32_to_f16_clamped(float x) {
-    return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+    x = (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : x);
+    return __float2half_rn(x);
 }
 
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
@@ -1973,7 +1974,8 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
             }
         }
     }
-    const bool use_smem = (qil_on && M >= 2 && M <= 8 && ((size_t)M * cs <= 32768u) && ((cs & 15u) == 0u));
+    const bool use_smem = (qil_on && M >= 2 && M <= 8 && ((size_t)M * cs <= 32768u) &&
+                           ((cs & 15u) == 0u) && (((uintptr_t)act_img & 15u) == 0u));
     const int blocks = (N + 3) / 4;
     if (use_smem) {
         const size_t smem = (size_t)M * cs;

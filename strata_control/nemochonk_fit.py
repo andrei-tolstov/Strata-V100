@@ -7,7 +7,7 @@ Two layers, one module:
    makes it size the host-RAM need of our `.strata` packs instead of the 63 GiB MXFP4 checkpoint.
 2. OUR PACK RULES (`plan`, `launch_plan`, `recommend`): Ultra 47.22 GiB / Compact 35.53 GiB, the experts on the card, in RAM, or read from the SSD, from an 8 GB card up; the honest words for it.
 
-The engine flags are the ones `strata-nemochonk` really parses (engine/src/nemochonk/nc_main.cpp of PR #10138, head df9fc1cb54): --ctx --chunk --kv bf16|q8_0|q4_0 --promote --elastic --kv-init --lookup
+The engine flags are the ones `strata-nemochonk` really parses (engine/src/nemochonk/nc_main.cpp of PR #10138, head df9fc1cb54): --ctx --prefill --kv bf16|q8_0|q4_0 --promote --elastic --kv-init --lookup
 --mtp 0|1 --mtp-dir/--mtp-gguf FILE --mtp-depth --mmproj --expert-profile --vram-reserve-gb --vram-experts-gb --cpu-threads --gpus --gpu-ids --peer-device --peer-direct.  A flag a person or a plan
 wants that the engine does not parse yet lives in ENGINE_FLAGS with the value None: it is NEVER written (a start with a flag the engine refuses is a failed start).  nc-cuda's engine fills them in
 (tier, slots, kv_host, dmtp5, tokenizer, gpu_plan) with one edit here.
@@ -77,7 +77,7 @@ MODE_WORDS = {"vram": "fits in video memory", "hybrid": "the hot experts in vide
 
 #: THE one place the engine's spellings live.  A value of None = the engine does not parse it yet: it is never written.
 ENGINE_FLAGS = {
-    "ctx": "--ctx", "chunk": "--chunk", "kv": "--kv", "promote": "--promote", "elastic": "--elastic", "kv_init": "--kv-init", "lookup": "--lookup",
+    "ctx": "--ctx", "chunk": "--prefill", "kv": "--kv", "promote": "--promote", "elastic": "--elastic", "kv_init": "--kv-init", "lookup": "--lookup",
     "mtp": "--mtp", "mtp_depth": "--mtp-depth", "mtp_file": "--mtp-dir", "mtp_gguf": "--mtp-gguf", "mmproj": "--mmproj", "expert_profile": "--expert-profile",
     "vram_reserve": "--vram-reserve-gb", "vram_experts": "--vram-experts-gb", "cpu_threads": "--cpu-threads",
     "gpus": "--gpus", "gpu_ids": "--gpu-ids", "peer_device": "--peer-device", "peer_direct": "--peer-direct",
