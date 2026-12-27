@@ -130,3 +130,24 @@
 2. **#7 Layer-Major Super-Batch (`pp_super_T`) + перекрытие H2D следующего слоя** — главный резерв ускорения длинного префилла (32K–64K токенов) при 57% холодных экспертов.
 3. **#3 Расширение CUDA Graph (DSA + MoE + `lm_head`) + #4 Interleaved `q8_1` + `use_wstep`** — главный резерв ускорения декода и MTP-верификации (`T=1..4`).
 4. **#5 `ncx_gdp_prefill.cuh` + `k_topk_det_fast`** — ускорение префилла и экономия VRAM без риска для точности.
+
+---
+
+## 5. Обновления из `feat/v100-q8-sync` (синхронизация Q8 + Tesla V100 32GB)
+
+Дополнительно синхронизированы и адаптированы под **Q8-кванты на Tesla V100 32GB (`sm_70`)** следующие фичи и исправления из `Niko1221/Strata` (`v0.2.37..v0.2.44`), `jmnargi/Strata-V100` (`feat/nemochonk-v100`, `feat/muse-glimmer-1.5-v100`, `feat/nvlink-v100-p2p`, `perf/volta-gdn-norm`) и `add_features_report_v100`:
+
+### Qwen4 (`strata` / `flash_next`)
+- **Гибридное спекулятивное декодирование DFlash2 + MTP + Suffix** (из `add_features_report_v100`: `include/strata/spec/draft_policy.hpp`, `src/spec/draft_policy.cpp`, `src/program/generate.cpp`).
+- **2-row MMVQ GEMV для `ncols == 1`** (`src/kernels/cuda/native_mmvq.cu`, идея `f9a049945`): переиспользование загруженного блока активаций `q8_1` на 2 выходные строки при однопоточном декоде `Q8_0` / `Q4_0` / `Q5_0` / `IQ4_NL` на `sm_70` (и остальных архитектурах, кроме `sm_86`/`gfx12` для `Q8_0`; побитово идентично 1-row, отключается `STRATA_NO_MMVQ_ROWS2=1`).
+- **Opt-in вытеснение host page-cache для VRAM-резидентных весов** (`STRATA_EVICT_VRAM_PAGE_CACHE=1|auto`, `8aadbbc5f`): коалесцированный `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` после загрузки экспертов в VRAM — освобождает 15–30+ ГБ host page-cache на 188 ГБ Q8_0 Qwen4.
+- **Батчевый 2D-grid `kv_append_steps` для FP16 KV** (`744b5d74b`): убирает пошаговые kernel launch в `MtpDrafter::record_front` на FP16 KV (включая streamed host-KV).
+- **Opt-in Volta DeltaNet (GDN) output norm** (`STRATA_GDN_NORM_WARP=1`, `c3acd32d7`): 1 warp/head, 4 heads/CTA для ускорения GDN-слоёв prefill на `sm_70`.
+- **NVLink P2P prompt helper и split hand-off** (`684fe4449`): `STRATA_PREFILL_HELP_P2P`, `STRATA_SPLIT_P2P` и исправленная двунаправленная P2P-проба для 2×V100.
+
+### NemoChonk (`strata-nemochonk` и `ncx`)
+- **Динамическое число CPU-воркеров prefill vs decode** (`179fb2db3`, перенесено и в `ncx_cpu_expert.cpp`, и в `nc_cpu_mxfp4.cpp`): на prefill (`T > 8`) неактивные воркеры сразу засыпают без spin-loop (оставляя ядра под PCIe/CUDA, управляется `NCX_CPU_THREADS_PREFILL` / `NC_CPU_THREADS_PREFILL`), на decode (`T <= 8`) просыпаются все воркеры.
+- **Volta 16/32 GB профиль памяти и CPU-оффлоада** (`59c2bc2ed`): `reserve_gib = 0.0625` (64 MiB), dedicated Volta WDDM floor `0.125 GiB`, `grouped_dp4a = 2` на Volta, потолок Windows auto-pinned RAM `34 GiB` на 64 GB+ хостах, slow-link CPU rule (`copy_link_ok` только при H2D ≥ 8 ГБ/с).
+- **P07 (`allow_super`) + P13 (CUDA pinned `h_lat`/`h_ycpu`)** из `0cf920432`: в serve-режиме `pp_begin` не вытесняет лишние hot-слоты под неиспользуемые `super_T` / `ExpDesc` буферы; `h_lat`/`h_ycpu` запинены и на CUDA.
+- **Opt-in lossless `temp > 0` speculative decoding** (`NCX_SPEC_SAMPLED=1`, `dd7ea3e1a`) через Target Direct Sample в `ncx_serve.inc` / `ncx_spec2.inc`.
+- **Критические багфиксы `ncx` / `strata-nemochonk`**: `ev_promo` data-race перед non-decode pool (`9b11e4ba0`), `ev_emb_done` async H2D race (`112694e6c`), проброс зажатого `e.Tmax` (`c7d194d2f`), capture-safe GDP halo pre-alloc + `--port` image routing в `nc_http_server.hpp` (`6a962e303`), фикс Windows `wait_backoff()` (`28e603d6e`).

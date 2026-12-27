@@ -379,4 +379,11 @@ void kv_append_batch(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
                      const float* kcur, const float* vcur, int64_t n_steps, const QsaShapes& s, void* stream,
                      const KvHostPools* host = nullptr);
 
+/// Batched `kv_append_step` for `n_tokens` tokens with explicit `step_stride` and `cur_stride` (token `j`
+/// reads `steps + j * step_stride` and `kcur / vcur + j * cur_stride`) in one launch; bitwise identical to
+/// `n_tokens` calls to `kv_append_step`.
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                     int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                     const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
 }  // namespace strata::kernels

@@ -412,6 +412,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_SPEC_PROB_DT` | engine default | scale of the draft temperature in the probabilistic mode |
 | `STRATA_SPEC_MIN_TEMP` | 0 (every request) | coupled or probabilistic drafting only at or above this temperature |
 | `STRATA_SPEC_DEPTH` | off | report MTP drafts tested and accepted by depth |
+| `STRATA_HYBRID_ALTERNATE` | off | diagnostic: in hybrid `--dflash2` + `--mtp` mode, alternate primary drafter every decode round |
 | `STRATA_SPEC_GUMBEL` | engine default | Gumbel-max noise in the sampler path |
 | `STRATA_SPLIT_MTP_BATCH` | off | the split's draft K/V through the prompt path (MMQ) |
 | `STRATA_MTP_BATCH` | on | the drafter's K/V batched through the prompt path; `0` turns it off |
