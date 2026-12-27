@@ -356,7 +356,12 @@ public:
         const int ps = cfg_.patch_size;
         const int nh = dst_h / ps;
         const int nw = dst_w / ps;
-        const int N = nh * nw;
+        const int64_t N64 = (int64_t)nh * (int64_t)nw;
+        if (nh <= 0 || nw <= 0 || N64 <= 0 || N64 > 16384) {
+            err = "mmproj patch count out of range";
+            return false;
+        }
+        const int N = (int)N64;
         const int H = cfg_.hidden_size;
         const int F = cfg_.ffn_size;
         const int n_heads = cfg_.head_count;
@@ -423,13 +428,20 @@ public:
         } gpu_guard{free_gpu};
         if (!run_cpu) {
             int cc_major = 8;
-            const size_t max_w_elems = (size_t)std::max(H, F) * std::max(H, std::max(F, cfg_.projection_dim));
-            const size_t max_act_elems = (size_t)N * std::max(H, F);
+            const uint64_t max_dim = (uint64_t)std::max(H, std::max(F, cfg_.projection_dim));
+            const uint64_t max_w_elems64 = (uint64_t)std::max(H, F) * max_dim;
+            const uint64_t max_act_elems64 = (uint64_t)N * (uint64_t)std::max(H, F);
+            const uint64_t scores_bytes64 = (uint64_t)N * (uint64_t)N * sizeof(float);
             bool gpu_ready = (cudaSetDevice(cuda_dev_) == cudaSuccess &&
                               cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev_) == cudaSuccess);
             use_bf16_tc = (cc_major >= 8);
             const size_t elem_sz = use_bf16_tc ? 2u : 4u;
-            if (!gpu_ready ||
+            const bool sizes_ok = (max_w_elems64 <= (SIZE_MAX / elem_sz)) &&
+                                  (max_act_elems64 <= (SIZE_MAX / elem_sz)) &&
+                                  (scores_bytes64 <= (4ULL << 30));
+            const size_t max_w_elems = (size_t)max_w_elems64;
+            const size_t max_act_elems = (size_t)max_act_elems64;
+            if (!gpu_ready || !sizes_ok ||
                 cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
                 cudaMalloc(&d_w, max_w_elems * elem_sz) != cudaSuccess ||
                 cudaMalloc(&d_a, max_act_elems * elem_sz) != cudaSuccess ||
@@ -438,7 +450,7 @@ public:
                 cudaMalloc(&d_kh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_vh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_oh, (size_t)N * H * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_scores, (size_t)N * N * sizeof(float)) != cudaSuccess) {
+                cudaMalloc(&d_scores, (size_t)scores_bytes64) != cudaSuccess) {
                 free_gpu();
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "[mmproj] GPU temporary alloc failed, falling back to CPU vision encoder (%d threads)\n", n_thr);

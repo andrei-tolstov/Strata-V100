@@ -7,7 +7,7 @@ serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds t
 `is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
 
 The protocol (what nc_main.cpp --serve does today, checked against its source):
-    start    strata-nemochonk --serve --model PATH [--ctx N] [--chunk N] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
+    start    strata-nemochonk --serve --model PATH [--ctx N] [--prefill N|auto[:N]] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
              [--peer-device ID] [--peer-direct 0|1] [--vram-experts-gb F] [--vram-reserve-gb F] [--expert-profile P] [--overlap 0|1] [--mtp 0|1] [--mtp-dir PATH | --mtp-gguf PATH] [--mtp-depth K]
              [--mtp-adaptive 0|1] [--mtp-sample 0|1] [--mmproj PATH] [--cuda-graph 0|1]       (serve puts `--serve` first; --model is a safetensors folder or a GGUF file today)
     stdout   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1
@@ -390,7 +390,7 @@ ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
+    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --prefill, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
     `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
     from strata_control import user_args
     args = [str(a) for a in cfg["args"] if str(a) != "--serve"]

@@ -2129,14 +2129,14 @@ static bool test_rollback_copy() {
     return ok;
 }
 
-// MTP / --lookup drafts must fit one verify chunk (drafts + 1 <= max_chunk); --chunk 1 means plain decode.
+// MTP / --lookup drafts must fit one verify chunk (drafts + 1 <= max_chunk); --prefill 1 means plain decode.
 static bool test_max_verify_drafts() {
     const int cases[][3] = {   // requested, max_chunk, expected
         {3, 1, 0}, {5, 1, 0}, {3, 2, 1}, {3, 3, 2}, {3, 4, 3}, {5, 4, 3},
         {2, 256, 2}, {5, 256, 5}, {0, 256, 0}, {-1, 4, 0}, {3, 0, 0}};
     bool ok = true;
     for (const auto& c : cases) ok = ok && nc_max_verify_drafts(c[0], c[1]) == c[2];
-    std::printf("[PASS/CHECK] MTP / lookup drafts clamped to one verify chunk (11 cases incl. --chunk 1): %s\n", ok ? "OK" : "FAIL");
+    std::printf("[PASS/CHECK] MTP / lookup drafts clamped to one verify chunk (11 cases incl. --prefill 1): %s\n", ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -4087,6 +4087,41 @@ static bool test_milestone4_fused_and_qil() {
         if (!(std::isfinite(min_cos) && min_cos > 0.9999)) ok = false;
         std::printf("[%s] Q81Il SMEM GEMV parity (Q8_0 M=2,4,6,8 vs M=1): min_cos=%.7f\n",
                     (min_cos > 0.9999) ? "PASS/CHECK" : "FAIL", min_cos);
+        // Also verify Q4_K SMEM GEMV path (M=4, 8 vs M=1)
+        std::vector<uint8_t> h_wq4((size_t)N * (K >> 8) * 144u);
+        const uint16_t dm16 = make_fp16(0.01f);
+        for (size_t sb = 0; sb < (size_t)N * (K >> 8); ++sb) {
+            uint8_t* p = h_wq4.data() + sb * 144u;
+            for (size_t i = 0; i < 144u; ++i) p[i] = (uint8_t)(rng() & 0xFFu);
+            std::memcpy(p + 0, &d16, 2);
+            std::memcpy(p + 2, &dm16, 2);
+        }
+        uint8_t* d_wq4 = nullptr;
+        cudaMalloc(&d_wq4, h_wq4.size());
+        cudaMemcpy(d_wq4, h_wq4.data(), h_wq4.size(), cudaMemcpyHostToDevice);
+        NcLinearWeight W4{};
+        W4.qtype = NcQuantType::Q4_K; W4.raw = d_wq4; W4.N = N; W4.K = K;
+        for (int r = 0; r < 8; ++r) {
+            nc_kquant_linear(cublas, d_a + (size_t)r * K, nullptr, W4, d_c1 + (size_t)r * N, 1, nullptr, d_act, nullptr);
+        }
+        double min_cos_q4 = 1.0;
+        for (int M : {4, 8}) {
+            nc_kquant_linear(cublas, d_a, nullptr, W4, d_cm, M, nullptr, d_act, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> c1((size_t)M * N), cm((size_t)M * N);
+            cudaMemcpy(c1.data(), d_c1, c1.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(cm.data(), d_cm, cm.size() * 2, cudaMemcpyDeviceToHost);
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < c1.size(); ++i) {
+                double a = bf16_to_f32(c1[i]), b = bf16_to_f32(cm[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            min_cos_q4 = std::min(min_cos_q4, dot / (std::sqrt(na * nb) + 1e-12));
+        }
+        if (!(std::isfinite(min_cos_q4) && min_cos_q4 > 0.9999)) ok = false;
+        std::printf("[%s] Q4_K SMEM GEMV parity (M=4,8 vs M=1): min_cos=%.7f\n",
+                    (min_cos_q4 > 0.9999) ? "PASS/CHECK" : "FAIL", min_cos_q4);
+        cudaFree(d_wq4);
         cublasDestroy(cublas);
         cudaFree(d_w); cudaFree(d_act); cudaFree(d_a); cudaFree(d_c1); cudaFree(d_cm);
     }

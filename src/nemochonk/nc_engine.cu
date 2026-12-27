@@ -1784,10 +1784,14 @@ struct NcEngine::Impl {
                 if (!dev_ok || !mp->host_arena) continue;
                 std::vector<int> hot_cands;
                 if (pp_promote_max > 0 && !mp->pp_hits.empty() && !lent.slots.empty()) {
+                    std::vector<uint8_t> in_lent(mp->slices.size(), 0);
+                    for (const auto& ls : lent.slots) {
+                        if (ls.eid >= 0 && (size_t)ls.eid < in_lent.size()) in_lent[(size_t)ls.eid] = 1;
+                    }
                     std::vector<std::pair<uint32_t, int>> ranked;
                     ranked.reserve(mp->pp_hits.size());
                     for (int e = 0; e < (int)mp->pp_hits.size(); ++e) {
-                        if (mp->pp_hits[(size_t)e] > 0 && mp->expert_to_slot[(size_t)e] < 0) {
+                        if (!in_lent[(size_t)e] && mp->pp_hits[(size_t)e] > 0 && mp->expert_to_slot[(size_t)e] < 0) {
                             ranked.emplace_back(mp->pp_hits[(size_t)e], e);
                         }
                     }
@@ -5190,7 +5194,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
 
-    // Resolve conversation-cache NUMA node even when all experts fit in VRAM (total_ram_bytes == 0).
+    // Resolve Linux NUMA topology once: conversation-cache NUMA node applies even when all experts fit in VRAM,
+    // and host-arena placement (Isolate / Sharded / Mirror) runs when total_ram_bytes > 0.
     {
         namespace cpu = strata::kernels::cpu;
         const cpu::NumaTopology topo = cpu::host_numa_topology();
@@ -5218,27 +5223,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                              conv_env, target_node);
             }
             impl_->conv_numa_node = conv_node;
-        }
-    }
 
-    // Multi-socket Linux NUMA placement (Isolate / Sharded / Mirror) for GGUF / Safetensors host_arena experts.
-    if (total_ram_bytes > 0 && impl_->cpu_pool) {
-        namespace cpu = strata::kernels::cpu;
-        const cpu::NumaTopology topo = cpu::host_numa_topology();
-        if (topo.multi_node()) {
-            int gpu_node = cpu::kNoNumaNode;
-#if defined(__linux__) && !defined(STRATA_USE_HIP)
-            char bus_id[64] = {};
-            if (!impl_->gpus.empty() && cudaDeviceGetPCIBusId(bus_id, (int)sizeof(bus_id), impl_->gpus[0].dev_id) == cudaSuccess) {
-                gpu_node = cpu::gpu_numa_node_for_bus(std::string(bus_id));
-            } else {
-                (void)cudaGetLastError();
-            }
-#endif
-            int explicit_node = opts.numa_node >= 0 ? opts.numa_node : cpu::parse_numa_node("NCX_NUMA_NODE");
-            int target_node = (explicit_node >= 0 && topo.find(explicit_node)) ? explicit_node
-                            : (gpu_node >= 0 && topo.find(gpu_node)) ? gpu_node
-                            : topo.nodes.front().node_id;
+            if (total_ram_bytes > 0 && impl_->cpu_pool) {
             const char* pol_str = !opts.numa_policy.empty() ? opts.numa_policy.c_str() : std::getenv("NCX_NUMA_POLICY");
             const cpu::NumaPolicy pol = cpu::parse_numa_policy(pol_str);  // falls back to STRATA_NUMA_POLICY
             const cpu::HostNumaPlan plan = cpu::plan_host_numa(
@@ -5292,6 +5278,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                              cpu::numa_mode_name(plan.mode), plan.primary_node,
                              total_ram_bytes / 1073741824.0, any_mbind_ok ? "ok" : "fallback");
             }
+            }  // if (total_ram_bytes > 0 && impl_->cpu_pool)
             if (!opts.quiet && opts.conv_cache_mib > 0 && impl_->conv_numa_node >= 0) {
                 std::fprintf(stderr, "[nc] conversation cache NUMA: target node%d (deferred mbind on first park/staging)\n",
                              impl_->conv_numa_node);
@@ -6476,7 +6463,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     depth = std::min(depth, std::min(max_hist_drafts, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
-    depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
+    depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --prefill 1: 0, plain decode
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
