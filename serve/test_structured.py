@@ -247,6 +247,8 @@ class Structured(unittest.TestCase):
             '{"bad": NaN, "ok": {"x": 1}}',
             '{"bad": tru, "ok": {"x": 1}}',
             '{"bad": [}], "ok": {"x": 1}}',
+            '[1}, {"x": 1}]',
+            '[{"x": 1}]',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):
@@ -255,6 +257,7 @@ class Structured(unittest.TestCase):
             '{"bad": NaN, "items": [1, 2]}',
             '{"bad": [}], "ok": {"x": 1}}',
             '[{"bad": [}], {"x": 1}]',
+            '[1}, {"x": 1}]',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):

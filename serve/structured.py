@@ -198,10 +198,10 @@ def _scan_balanced_span(s: str, start: int, open_ch: str, close_ch: str) -> tupl
                     # Broken outer JSON container with crossed delimiters (e.g. '{"bad": [}], "ok": {"x": 1}}'):
                     # abort scan so we never descend into a nested valid child.
                     return s[start:i + 1], -2
-                else:
-                    # Stray closing brace inside bracketed prose (e.g. 'note [broken} {"answer": 4}'):
-                    # skip past the prose fragment and keep scanning.
-                    return s[start:i + 1], i + 1
+                # Stray "}" inside a "[" span (e.g. '[1}, {"x": 1}]' or 'note [broken} {"answer": 4}'):
+                # ignore it and keep scanning for the matching "]". If "]" is found later, the whole
+                # broken "[...]" container (including any nested "{...}") is skipped atomically; if "]"
+                # is never found before EOF, end_idx == -1 lets prose recovery advance past "[".
     return s[start:], -1
 
 
@@ -235,13 +235,12 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
             obj[key] = value
         return obj
 
-    openers = "{[" if allow_array else "{"
     i = 0
     n = len(s)
     unclosed_tries = 0
     while i < n:
         ch = s[i]
-        if ch not in openers:
+        if ch not in "{[":
             i += 1
             continue
         open_ch, close_ch = ("{", "}") if ch == "{" else ("[", "]")
@@ -254,15 +253,21 @@ def _extract_json(text: str, *, allow_array: bool = True) -> str:
                 break
             i += 1
             continue
+        if open_ch == "[" and not allow_array:
+            # Skip balanced top-level "[...]" spans (whether prose tags like '[Note]' or
+            # invalid/disallowed arrays like '[1}, {"x": 1}]' / '[{"x": 1}]') without descending
+            # into objects nested inside them.
+            i = end_idx
+            continue
         try:
             json.loads(candidate, object_pairs_hook=_unique_pairs, parse_constant=_reject)
         except ValueError:
             i = end_idx
             continue
         return candidate
-    # Nothing parsed: fall back to the earliest allowed bracket span (its error surfaces through json.loads).
+    # Nothing parsed: fall back to the earliest bracket span (its error surfaces through json.loads / validator).
     obj_i = s.find("{")
-    arr_i = s.find("[") if allow_array else -1
+    arr_i = s.find("[")
     if obj_i == -1 and arr_i == -1:
         return s
     if arr_i != -1 and (obj_i == -1 or arr_i < obj_i):
