@@ -2883,10 +2883,11 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_stg_groups.clear();
     pp_layer_g0.clear();
     pp_layer_gn.clear();
+    const int pf_half = std::max(1, tier.nscratch / 2);
+    size_t n_stg = 0;
     if (allow_super && lm_env) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
         d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
-        const int pf_half = std::max(1, tier.nscratch / 2);
         const int pf_sbase = tier.nslots - tier.nscratch;
         std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
         pp_layer_g0.assign(n_moe, 0);
@@ -2925,7 +2926,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
             }
             pp_layer_gn[m] = (int)pp_stg_groups.size() - pp_layer_g0[m];
         }
-        const size_t n_stg = pp_stg_groups.size();
+        n_stg = pp_stg_groups.size();
         d_pp_stg_tabs = n_stg ? dalloc<ncx::ExpDesc>(n_stg * NEXP) : nullptr;
         if (use_multi) {
             d_lm_streams = dalloc<float>((size_t)super_T * R * H);
