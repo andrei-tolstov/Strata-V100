@@ -259,9 +259,11 @@ class Structured(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(structured.StructuredOutputError):
                     structured.validated_json(raw, any_v, "stop")
-        # Valid prose with brackets/unclosed bracket before a valid object still works
+        # Valid prose with brackets/unclosed bracket/stray brace before a valid object still works
         self.assertEqual(structured.validated_json('[Note: {x}] {"answer": 4}', any_v, "stop"), '{"answer":4}')
         self.assertEqual(structured.validated_json('[unbalanced {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', any_v, "stop"), '{"answer":4}')
+        self.assertEqual(structured.validated_json('note [broken} {"answer": 4}', obj_v, "stop"), '{"answer":4}')
 
 
 if __name__ == "__main__":

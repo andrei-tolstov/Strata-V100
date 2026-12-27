@@ -3594,7 +3594,7 @@ static bool test_global_expert_pool_planner() {
         }
     }
 
-    // 3. Mixed-format safetensors + eprof + elastic shrink/remap regression (planned slots > mxfp4_count)
+    // 3. Mixed-format safetensors + eprof + elastic shrink/remap regression exercising real nc_sync_elastic_layer_slots()
     {
         const int ML = 3, ME = 8;
         std::vector<size_t> meb(ML, 256u);
@@ -3605,23 +3605,35 @@ static bool test_global_expert_pool_planner() {
         std::vector<std::vector<size_t>> moffs;
         nc_plan_global_expert_pool(ML, ME, meb, 1536u, mep, {}, mslots, moffs);
         if (mslots[0] != 4 || mslots[1] != 1 || mslots[2] != 1) ok = false;
-        // Simulate layer 0 having only mxfp4_count=3 (< planned 4): clamp metadata & verify shrink/remap stays in-bounds
+
+        // Deliberately pass unclamped slot_ptrs (size 4) and max_slots=4 against mxfp4_count=3 mapping vectors
+        std::vector<uint8_t> fake_pool(1536u, 0);
+        std::vector<uint8_t*> slot_ptrs(moffs[0].size());
+        for (size_t s = 0; s < moffs[0].size(); ++s) slot_ptrs[s] = fake_pool.data() + moffs[0][s];
         const int mxfp4_count = 3;
-        int actual_slots = std::min(mslots[0], mxfp4_count);
-        std::vector<size_t> clamped_offs(moffs[0].begin(), moffs[0].begin() + actual_slots);
-        std::vector<int> slot_to_exp(actual_slots, -1);
+        int vram_slots = mxfp4_count;
+        std::vector<int> slot_to_exp(mxfp4_count, -1);
         std::vector<int> exp_to_slot(ME, -1);
-        for (int s = 0; s < actual_slots; ++s) { slot_to_exp[s] = s; exp_to_slot[s] = s; }
-        // Shrink below offset of slot 2, then remap full 1536 bytes: new_sl must stay <= actual_slots (3) and remapped slot must be empty (-1)
-        const size_t shrink_b = clamped_offs[2];
-        int cur_sl = actual_slots;
-        int shrunk = 0;
-        for (int s = 0; s < actual_slots; ++s) if (clamped_offs[(size_t)s] + 256u <= shrink_b) shrunk = s + 1;
-        for (int s = shrunk; s < cur_sl; ++s) { exp_to_slot[slot_to_exp[s]] = -1; slot_to_exp[s] = -1; }
-        cur_sl = shrunk;
-        int remapped = 0;
-        for (int s = 0; s < actual_slots; ++s) if (clamped_offs[(size_t)s] + 256u <= 1536u) remapped = s + 1;
-        if (remapped != actual_slots || cur_sl != 2 || slot_to_exp[2] != -1 || exp_to_slot[2] != -1) ok = false;
+        std::vector<uint64_t> slot_last_use(mxfp4_count, 100);
+        for (int s = 0; s < mxfp4_count; ++s) { slot_to_exp[s] = s; exp_to_slot[s] = s; }
+
+        // (a) Full mapped_b=1536 must clamp to 3 (not 4!)
+        int n1 = nc_sync_elastic_layer_slots(vram_slots, mslots[0], slot_ptrs, fake_pool.data(), 0u, 256u, 1536u,
+                                             slot_to_exp, exp_to_slot, slot_last_use);
+        if (n1 != 3 || vram_slots != 3) ok = false;
+
+        // (b) Shrink below slot 2's offset -> evicts slot 2 cleanly
+        int n2 = nc_sync_elastic_layer_slots(vram_slots, mslots[0], slot_ptrs, fake_pool.data(), 0u, 256u, moffs[0][2],
+                                             slot_to_exp, exp_to_slot, slot_last_use);
+        if (n2 != 2 || vram_slots != 2 || slot_to_exp[2] != -1 || exp_to_slot[2] != -1 || slot_last_use[2] != 0) ok = false;
+
+        // (c) Remap back to full 1536 -> grows back to 3 (clamped!), and newly remapped slot 2 stays empty (-1)
+        slot_to_exp[2] = 5;  // stale entry to prove grow branch explicitly clears it
+        exp_to_slot[5] = 2;
+        slot_last_use[2] = 999;
+        int n3 = nc_sync_elastic_layer_slots(vram_slots, mslots[0], slot_ptrs, fake_pool.data(), 0u, 256u, 1536u,
+                                             slot_to_exp, exp_to_slot, slot_last_use);
+        if (n3 != 3 || vram_slots != 3 || slot_to_exp[2] != -1 || exp_to_slot[5] != -1 || slot_last_use[2] != 0) ok = false;
     }
 
     std::printf("[%s] Global shared expert pool planner & balanced tail borrow: %s (skew slots=%d,%d,%d,%d)\n",

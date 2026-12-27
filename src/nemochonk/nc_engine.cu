@@ -887,42 +887,10 @@ struct NcEngine::Impl {
         const uint8_t* base = g.elastic_exp_vmm.base();
         for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
             MoeLayerWeights* mp = g.elastic_moes[i];
-            const size_t off_b = g.elastic_moe_off[i];
-            int cap = g.elastic_moe_max_slots[i];
-            cap = std::min<int>(cap, (int)mp->slot_to_expert.size());
-            cap = std::min<int>(cap, (int)mp->slot_last_use.size());
-            if (!mp->slot_ptrs.empty()) cap = std::min<int>(cap, (int)mp->slot_ptrs.size());
-            if (cap < 0) cap = 0;
-            const size_t eb_tot = mp->eb.total();
-            int new_sl = 0;
-            if (!mp->slot_ptrs.empty() && base) {
-                new_sl = live_slots_below_bytes(mp, base, (size_t)mapped_b, cap);
-            } else if (mapped_b > off_b && eb_tot > 0) {
-                new_sl = (int)std::min<uint64_t>((uint64_t)cap, (mapped_b - off_b) / eb_tot);
-            }
-            new_sl = std::clamp(new_sl, 0, cap);
-            const int cur_sl = std::clamp(mp->vram_slots, 0, cap);
-            if (new_sl < cur_sl) {
-                for (int s = new_sl; s < cur_sl; ++s) {
-                    const int e = mp->slot_to_expert[(size_t)s];
-                    if (e >= 0 && (size_t)e < mp->expert_to_slot.size()) {
-                        mp->expert_to_slot[(size_t)e] = -1;
-                    }
-                    mp->slot_to_expert[(size_t)s] = -1;
-                    mp->slot_last_use[(size_t)s] = 0;
-                }
-            } else if (new_sl > cur_sl) {
-                // Newly remapped slots have uninitialized VRAM contents; keep them marked empty (-1) until refilled/promoted.
-                for (int s = cur_sl; s < new_sl; ++s) {
-                    const int e = mp->slot_to_expert[(size_t)s];
-                    if (e >= 0 && (size_t)e < mp->expert_to_slot.size() && mp->expert_to_slot[(size_t)e] == s) {
-                        mp->expert_to_slot[(size_t)e] = -1;
-                    }
-                    mp->slot_to_expert[(size_t)s] = -1;
-                    mp->slot_last_use[(size_t)s] = 0;
-                }
-            }
-            mp->vram_slots = new_sl;
+            nc_sync_elastic_layer_slots(
+                mp->vram_slots, g.elastic_moe_max_slots[i],
+                mp->slot_ptrs, base, g.elastic_moe_off[i], mp->eb.total(),
+                (size_t)mapped_b, mp->slot_to_expert, mp->expert_to_slot, mp->slot_last_use);
         }
     }
 

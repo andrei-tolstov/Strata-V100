@@ -682,6 +682,63 @@ inline size_t nc_plan_global_expert_pool(int n_layers, int n_experts,
     return off;
 }
 
+// Synchronize a single MoE layer's resident VRAM slot count after elastic VMM unmap/remap.
+// Clamps `new_sl` against `max_slots` and all mapping vector sizes (handles mixed-format safetensors
+// where `slot_to_expert.size() < planned slots`), evicts shrunk slots, and marks newly remapped slots empty (-1).
+inline int nc_sync_elastic_layer_slots(
+    int& vram_slots,
+    int max_slots,
+    const std::vector<uint8_t*>& slot_ptrs,
+    const uint8_t* pool_base,
+    size_t layer_off_b,
+    size_t eb_tot,
+    size_t mapped_b,
+    std::vector<int>& slot_to_expert,
+    std::vector<int>& expert_to_slot,
+    std::vector<uint64_t>& slot_last_use) {
+    int cap = max_slots;
+    cap = std::min<int>(cap, (int)slot_to_expert.size());
+    cap = std::min<int>(cap, (int)slot_last_use.size());
+    if (!slot_ptrs.empty()) cap = std::min<int>(cap, (int)slot_ptrs.size());
+    if (cap < 0) cap = 0;
+
+    int new_sl = 0;
+    if (!slot_ptrs.empty() && pool_base && eb_tot > 0) {
+        while (new_sl < cap) {
+            const size_t off = (size_t)(slot_ptrs[(size_t)new_sl] - pool_base);
+            if (off + eb_tot > mapped_b) break;
+            ++new_sl;
+        }
+    } else if (mapped_b > layer_off_b && eb_tot > 0) {
+        new_sl = (int)std::min<uint64_t>((uint64_t)cap, (uint64_t)((mapped_b - layer_off_b) / eb_tot));
+    }
+    new_sl = std::clamp(new_sl, 0, cap);
+    const int cur_sl = std::clamp(vram_slots, 0, cap);
+
+    if (new_sl < cur_sl) {
+        for (int s = new_sl; s < cur_sl; ++s) {
+            const int e = slot_to_expert[(size_t)s];
+            if (e >= 0 && (size_t)e < expert_to_slot.size()) {
+                expert_to_slot[(size_t)e] = -1;
+            }
+            slot_to_expert[(size_t)s] = -1;
+            slot_last_use[(size_t)s] = 0;
+        }
+    } else if (new_sl > cur_sl) {
+        // Newly remapped slots have uninitialized VRAM contents; keep them marked empty (-1) until refilled/promoted.
+        for (int s = cur_sl; s < new_sl; ++s) {
+            const int e = slot_to_expert[(size_t)s];
+            if (e >= 0 && (size_t)e < expert_to_slot.size() && expert_to_slot[(size_t)e] == s) {
+                expert_to_slot[(size_t)e] = -1;
+            }
+            slot_to_expert[(size_t)s] = -1;
+            slot_last_use[(size_t)s] = 0;
+        }
+    }
+    vram_slots = new_sl;
+    return new_sl;
+}
+
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
 inline std::string nc_decode_serve_path(const std::string& in) {
     std::string out;

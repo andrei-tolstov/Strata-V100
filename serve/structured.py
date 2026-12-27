@@ -194,8 +194,14 @@ def _scan_balanced_span(s: str, start: int, open_ch: str, close_ch: str) -> tupl
                     stack.pop()
                     if not stack:
                         return s[start:i + 1], i + 1
-                else:
+                elif open_ch == "{" or ch in stack:
+                    # Broken outer JSON container with crossed delimiters (e.g. '{"bad": [}], "ok": {"x": 1}}'):
+                    # abort scan so we never descend into a nested valid child.
                     return s[start:i + 1], -2
+                else:
+                    # Stray closing brace inside bracketed prose (e.g. 'note [broken} {"answer": 4}'):
+                    # skip past the prose fragment and keep scanning.
+                    return s[start:i + 1], i + 1
     return s[start:], -1
 
 
