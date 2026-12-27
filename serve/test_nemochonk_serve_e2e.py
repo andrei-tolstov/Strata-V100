@@ -578,6 +578,44 @@ class NemochonkServeE2E(unittest.TestCase):
         from serve import server
         self.assertIn('nemochonk_engine", False) is True', inspect.getsource(server.Service.v1_status))
 
+    def test_prefill_auto_accepted_and_legacy_chunk_rejected(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS], extra_args=["--prefill", "auto:1024"]) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(r["choices"][0]["message"]["content"], "ok")
+        mock_exe = Path(__file__).resolve().parents[1] / "tools" / "nemochonk_mock_engine.py"
+        bad = subprocess.run([sys.executable, str(mock_exe), "--serve", "--chunk", "256"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
+    def test_write_images_staging_and_no_tmp_leak(self):
+        from serve import nemochonk_kind
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            out_dir = Path(td) / "imgs"
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            paths = nemochonk_kind.write_images(["a"], lambda s: png_bytes, lambda b: b, folder=out_dir)
+            self.assertEqual(len(paths), 1)
+            self.assertTrue(Path(paths[0]).is_file())
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+            with self.assertRaises(RuntimeError):
+                def _boom(_b):
+                    raise RuntimeError("boom")
+                nemochonk_kind.write_images(["b"], lambda s: png_bytes + b"1", _boom, folder=out_dir)
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
+    def test_structured_chunks_passthrough_tool_calls(self):
+        from serve import server, structured
+        _, validator = structured.prepare_format({"type": "json_object"}, [], inject_prompt=True)
+        chunks = [
+            {"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+             "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                 {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}
+             ]}, "finish_reason": None}]},
+            {"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        ]
+        out = [c for c in server.structured_chunks((c for c in chunks), validator) if c is not None]
+        self.assertEqual(out, chunks)
+
 
 if __name__ == "__main__":
     unittest.main()

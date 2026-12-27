@@ -3630,11 +3630,21 @@ static bool test_kquant_moe_tc_grouped_parity() {
     };
 
     auto fill_kquant_buf = [&](std::vector<uint8_t>& buf, NcQuantType qt, int rows, int cols, std::mt19937& rng) {
+        const uint16_t d_f16 = make_fp16(0.015f);
+        const uint16_t dmin_f16 = make_fp16(0.007f);
+        if (qt == NcQuantType::Q8_0) {
+            const size_t nb = (size_t)rows * (size_t)(cols >> 5);
+            buf.resize(nb * 34u);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* p = buf.data() + b * 34u;
+                std::memcpy(p, &d_f16, 2);
+                for (int i = 0; i < 32; ++i) p[2 + i] = (uint8_t)(int8_t)((int)(rng() % 121) - 60);
+            }
+            return;
+        }
         const size_t sbb = sb_bytes(qt);
         const size_t nsb = (size_t)rows * (size_t)(cols >> 8);
         buf.resize(nsb * sbb);
-        const uint16_t d_f16 = make_fp16(0.015f);
-        const uint16_t dmin_f16 = make_fp16(0.007f);
         for (size_t sb = 0; sb < nsb; ++sb) {
             uint8_t* p = buf.data() + sb * sbb;
             for (size_t i = 0; i < sbb; ++i) p[i] = (uint8_t)(rng() & 0xFFu);
@@ -3655,6 +3665,7 @@ static bool test_kquant_moe_tc_grouped_parity() {
 
     struct Case { const char* name; NcQuantType w1; NcQuantType w2; };
     const Case cases[] = {
+        {"Q8_0", NcQuantType::Q8_0, NcQuantType::Q8_0},
         {"Q4_K", NcQuantType::Q4_K, NcQuantType::Q4_K},
         {"Q5_K", NcQuantType::Q5_K, NcQuantType::Q5_K},
         {"Q6_K", NcQuantType::Q6_K, NcQuantType::Q6_K},
@@ -3663,7 +3674,10 @@ static bool test_kquant_moe_tc_grouped_parity() {
         {"Q4_K+Q6_K", NcQuantType::Q4_K, NcQuantType::Q6_K},
     };
 
-    const int T = 48, L = 768, I = 1024;
+    // 4 groups with tail counts {0, 1, 15, 17} -> total T = 33 (covers empty, single, <16, >16 non-multiple)
+    const int grp_counts[4] = {0, 1, 15, 17};
+    const int n_grps = 4;
+    const int T = 33, L = 768, I = 1024;
     std::mt19937 rng(202604);
     std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
     std::vector<uint16_t> h_lat((size_t)T * L);
@@ -3684,7 +3698,7 @@ static bool test_kquant_moe_tc_grouped_parity() {
     cudaMalloc(&d_acc_dp, (size_t)T * L * 4);
     cudaMalloc(&d_toks, (size_t)T * 4);
     cudaMalloc(&d_wts, (size_t)T * 4);
-    cudaMalloc(&d_grps, 2 * sizeof(GpuExpertGroup));
+    cudaMalloc(&d_grps, (size_t)n_grps * sizeof(GpuExpertGroup));
     cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
 
     std::vector<int32_t> h_toks(T);
@@ -3696,10 +3710,10 @@ static bool test_kquant_moe_tc_grouped_parity() {
     bool all_ok = true;
     for (const auto& c : cases) {
         std::vector<uint8_t> h_w1, h_w2;
-        fill_kquant_buf(h_w1, c.w1, 2 * I, L, rng);
-        fill_kquant_buf(h_w2, c.w2, 2 * L, I, rng);
-        const size_t w1_e = h_w1.size() / 2;
-        const size_t w2_e = h_w2.size() / 2;
+        fill_kquant_buf(h_w1, c.w1, n_grps * I, L, rng);
+        fill_kquant_buf(h_w2, c.w2, n_grps * L, I, rng);
+        const size_t w1_e = h_w1.size() / (size_t)n_grps;
+        const size_t w2_e = h_w2.size() / (size_t)n_grps;
 
         uint8_t *d_w1 = nullptr, *d_w2 = nullptr;
         cudaMalloc(&d_w1, h_w1.size());
@@ -3707,20 +3721,22 @@ static bool test_kquant_moe_tc_grouped_parity() {
         cudaMemcpy(d_w1, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(d_w2, h_w2.data(), h_w2.size(), cudaMemcpyHostToDevice);
 
-        GpuExpertGroup h_grps[2] = {};
-        for (int g = 0; g < 2; ++g) {
+        GpuExpertGroup h_grps[4] = {};
+        int off = 0;
+        for (int g = 0; g < n_grps; ++g) {
             h_grps[g].w1_packed = d_w1 + g * w1_e;
             h_grps[g].w2_packed = d_w2 + g * w2_e;
-            h_grps[g].tok_offset = g * (T / 2);
-            h_grps[g].count = T / 2;
+            h_grps[g].tok_offset = off;
+            h_grps[g].count = grp_counts[g];
+            off += grp_counts[g];
         }
         cudaMemcpy(d_grps, h_grps, sizeof(h_grps), cudaMemcpyHostToDevice);
 
         cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
         cudaMemset(d_acc_dp, 0, (size_t)T * L * 4);
-        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, 2, T, d_toks, d_wts,
+        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, n_grps, T, d_toks, d_wts,
                                       d_inter, d_lq8, d_glq8, d_iq8, d_acc_tc, L, I, 16.0f, nullptr, true);
-        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, 2, T, d_toks, d_wts,
+        nc_kquant_experts_gpu_grouped(c.w1, c.w2, d_lat, T, d_grps, n_grps, T, d_toks, d_wts,
                                       d_inter, d_lq8, d_glq8, d_iq8, d_acc_dp, L, I, 16.0f, nullptr, false);
         cudaDeviceSynchronize();
 
@@ -3844,6 +3860,60 @@ static bool test_dsa_cuda_graph_device_pos() {
         double cs = dot / (std::sqrt(na * nb) + 1e-12);
         min_cos = std::min(min_cos, cs);
         if (!(std::isfinite(cs) && cs > 0.99999)) ok = false;
+    }
+
+    // Also verify multi-block hist11/emit11/finish11 path (>8192) inside a CUDA graph, including eff_kv <= topk (P2-5)
+    {
+        const int big_ctx = 10240;
+        std::vector<uint16_t> h_ik_big((size_t)big_ctx * idx_dim);
+        for (auto& x : h_ik_big) x = f32_to_bf16(fdist(rng));
+        __nv_bfloat16* d_ik_big = nullptr;
+        float* d_sc_big = nullptr;
+        uint32_t* d_tscr = nullptr;
+        int32_t* d_tk_big = nullptr;
+        cudaMalloc(&d_ik_big, h_ik_big.size() * 2);
+        cudaMalloc(&d_sc_big, (size_t)big_ctx * sizeof(float));
+        cudaMalloc(&d_tscr, (2052u + (size_t)big_ctx) * sizeof(uint32_t));
+        cudaMalloc(&d_tk_big, (size_t)topk * sizeof(int32_t));
+        cudaMemcpy(d_ik_big, h_ik_big.data(), h_ik_big.size() * 2, cudaMemcpyHostToDevice);
+
+        cudaGraph_t g2 = nullptr;
+        cudaGraphExec_t e2 = nullptr;
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        nc_dsa_indexer_topk(d_iq, d_iw, d_ik_big, d_sc_big, d_tk_big, 0, 1, idx_heads, idx_dim, topk,
+                            stream, d_tscr, false, false, d_pos, big_ctx);
+        if (cudaStreamEndCapture(stream, &g2) != cudaSuccess || !g2 ||
+            cudaGraphInstantiateWithFlags(&e2, g2, 0) != cudaSuccess || !e2) {
+            ok = false;
+        }
+        if (g2) cudaGraphDestroy(g2);
+
+        if (ok) {
+            // Replay at pos=29 (eff_kv=30 <= topk=64 -> tail [30..63] must be -1)
+            const int p_small = 29;
+            cudaMemsetAsync(d_tk_big, 0x55, (size_t)topk * sizeof(int32_t), stream);
+            cudaMemcpyAsync(d_pos, &p_small, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            cudaGraphLaunch(e2, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<int32_t> tk_s(topk);
+            cudaMemcpy(tk_s.data(), d_tk_big, tk_s.size() * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < topk; ++i) {
+                const int want = (i < p_small + 1) ? i : -1;
+                if (tk_s[(size_t)i] != want) ok = false;
+            }
+            // Replay at pos=9000 (> 8192 -> valid unique indices in [0..9000])
+            const int p_big = 9000;
+            cudaMemcpyAsync(d_pos, &p_big, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            cudaGraphLaunch(e2, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<int32_t> tk_b(topk);
+            cudaMemcpy(tk_b.data(), d_tk_big, tk_b.size() * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < topk; ++i) {
+                if (tk_b[(size_t)i] < 0 || tk_b[(size_t)i] > p_big) ok = false;
+            }
+        }
+        if (e2) cudaGraphExecDestroy(e2);
+        cudaFree(d_ik_big); cudaFree(d_sc_big); cudaFree(d_tscr); cudaFree(d_tk_big);
     }
 
     if (exec) cudaGraphExecDestroy(exec);
@@ -4134,11 +4204,12 @@ static bool test_milestone5_gdp_inplace_and_fast_topk() {
     std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
     bool ok = true;
 
-    // 1. In-place strided GDP prefill vs split6 + conv1d + recurrence + o_norm (T=260, both ST and GGUF/hh_outer)
-    for (int mode = 0; mode < 2; ++mode) {
-        const bool prebaked = (mode == 1);
-        const bool hh_outer = (mode == 1);
-        const int T = (mode == 0) ? 77 : 260;
+    // 1. In-place strided GDP prefill vs split6 + conv1d + recurrence + o_norm (edge lengths T=1,2,3,77,256,260)
+    const int gdp_ts[] = {1, 2, 3, 77, 256, 260};
+    for (int ci = 0; ci < 6; ++ci) {
+        const bool prebaked = (ci & 1) != 0;
+        const bool hh_outer = (ci & 1) != 0;
+        const int T = gdp_ts[ci];
         const int H = 24, dq = 3072, dk = 9216, dv = 4608, dg = 1536, dd = 24, db = 72;
         const int FUSED = 18528;
 
@@ -4284,6 +4355,46 @@ static bool test_milestone5_gdp_inplace_and_fast_topk() {
         std::printf("[%s] Fast deterministic Top-K (T=%d, kv=%d, K=%d): mismatch=%d\n",
                     bad == 0 ? "PASS/CHECK" : "FAIL", T, max_kv, topk, bad);
         cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc); cudaFree(d_tk);
+
+        // Edge cases for k_dsa_topk_det_fast: kv_len <= topk, kv_len % 4 != 0, all-equal ties, d_pos_start != nullptr
+        {
+            const int e_topk = 64, e_cap = 300;
+            std::vector<uint16_t> eq((size_t)idx_h * idx_d, f32_to_bf16(0.25f));
+            std::vector<uint16_t> ew((size_t)idx_h, f32_to_bf16(1.0f));
+            std::vector<uint16_t> ek((size_t)e_cap * idx_d, f32_to_bf16(0.25f)); // identical keys -> 100% ties!
+            __nv_bfloat16 *deq, *dew, *dek;
+            float* desc;
+            int32_t *detk, *dpos;
+            cudaMalloc(&deq, eq.size() * 2); cudaMalloc(&dew, ew.size() * 2); cudaMalloc(&dek, ek.size() * 2);
+            cudaMalloc(&desc, (size_t)e_cap * 4); cudaMalloc(&detk, (size_t)e_topk * 4); cudaMalloc(&dpos, 4);
+            cudaMemcpy(deq, eq.data(), eq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dew, ew.data(), ew.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dek, ek.data(), ek.size() * 2, cudaMemcpyHostToDevice);
+
+            int ebad = 0;
+            // (a) kv_len = 25 <= topk = 64 (non-mult-4, tail must be -1)
+            int pos_a = 24;
+            cudaMemcpy(dpos, &pos_a, 4, cudaMemcpyHostToDevice);
+            nc_dsa_indexer_topk(deq, dew, dek, desc, detk, 0, 1, idx_h, idx_d, e_topk, nullptr, nullptr, false, false, dpos, e_cap);
+            cudaDeviceSynchronize();
+            std::vector<int32_t> out_a(e_topk);
+            cudaMemcpy(out_a.data(), detk, out_a.size() * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < e_topk; ++i) if (out_a[(size_t)i] != ((i < 25) ? i : -1)) ebad++;
+
+            // (b) kv_len = 131 > topk = 64 (non-mult-4, 100% ties -> lowest-index tie-breaking must emit 0..63)
+            int pos_b = 130;
+            cudaMemcpy(dpos, &pos_b, 4, cudaMemcpyHostToDevice);
+            nc_dsa_indexer_topk(deq, dew, dek, desc, detk, 0, 1, idx_h, idx_d, e_topk, nullptr, nullptr, false, false, dpos, e_cap);
+            cudaDeviceSynchronize();
+            std::vector<int32_t> out_b(e_topk);
+            cudaMemcpy(out_b.data(), detk, out_b.size() * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < e_topk; ++i) if (out_b[(size_t)i] != i) ebad++;
+
+            if (ebad != 0) ok = false;
+            std::printf("[%s] Fast deterministic Top-K edge cases (kv<=K, kv%%4!=0, 100%% ties, d_pos): bad=%d\n",
+                        ebad == 0 ? "PASS/CHECK" : "FAIL", ebad);
+            cudaFree(deq); cudaFree(dew); cudaFree(dek); cudaFree(desc); cudaFree(detk); cudaFree(dpos);
+        }
     }
 
     return ok;
