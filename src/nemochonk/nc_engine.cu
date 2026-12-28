@@ -530,6 +530,7 @@ struct GpuCtx {
         }
         f(d_final_h);
         f(d_mtp_concat); f(d_mtp_x); f(d_mtp_res);
+        f(d_df2_taps); f(d_df2_tap_stage);
         f(d_fp8_deq);
     }
 
@@ -770,6 +771,7 @@ struct NcEngine::Impl {
     uint64_t hybrid_alt_step = 0;
     int df2_n_taps = 0;
     int df2_tap_stride = 0;
+    int pp_saved_df2_tap_stride = 0;
     std::vector<int> df2_tap_for_next_block;
     int df2_tap_final = -1;
     struct Df2HeadCtx {
@@ -1439,7 +1441,8 @@ struct NcEngine::Impl {
     }
 
     static size_t carve_gpu_row_bufs(GpuCtx& g, const NcConfig& cfg, bool is_gguf, bool has_cold_stage,
-                                     bool is_last_gpu, bool has_mtp, int T, uint8_t* base) {
+                                     bool is_last_gpu, bool has_mtp, int df2_n_taps, bool needs_df2_stage,
+                                     int T, uint8_t* base) {
         auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
         size_t off = 0;
         auto take = [&](auto*& dst, size_t count, size_t& cursor) {
@@ -1547,6 +1550,12 @@ struct NcEngine::Impl {
                 take(g.d_mtp_x,      (size_t)T * H, off);
                 take(g.d_mtp_res,    (size_t)T * H, off);
             }
+            if (df2_n_taps > 0) {
+                take(g.d_df2_taps, (size_t)df2_n_taps * (size_t)T * (size_t)H, off);
+            }
+            off = align256(off);
+        } else if (needs_df2_stage) {
+            take(g.d_df2_tap_stage, (size_t)T * (size_t)H, off);
             off = align256(off);
         }
         const size_t deq_need = fp8_deq_needed_elems(g, T);
@@ -1628,7 +1637,7 @@ struct NcEngine::Impl {
         if (!opts.prefill_borrow || opts.prefill_auto_max <= opts.max_chunk || n_tokens <= opts.max_chunk) {
             return opts.max_chunk;
         }
-        if (peer.active() || df2_loaded) return opts.max_chunk;
+        if (peer.active()) return opts.max_chunk;
 
         const char* pct_env = std::getenv("STRATA_PREFILL_LEND_PCT");
         const int lend_pct = pct_env ? std::clamp(std::atoi(pct_env), 10, 95) : 85;
@@ -1649,13 +1658,16 @@ struct NcEngine::Impl {
         if (min_avail == SIZE_MAX || min_avail == 0) return opts.max_chunk;
 
         const int auto_cap = std::min(opts.prefill_auto_max, opts.max_ctx);
+        const int df2_taps_arg = df2_loaded ? df2_n_taps : 0;
         const int chunk_T = nc_plan_prefill_borrow_chunk(
             n_tokens, opts.max_chunk, auto_cap, min_avail,
             [&](int cand_T) -> size_t {
                 size_t mx = 0;
                 for (size_t gi = 0; gi < gpus.size(); ++gi) {
                     const bool is_last = (gi + 1 == gpus.size());
-                    const size_t b = carve_gpu_row_bufs(gpus[gi], cfg, is_gguf, gpus[gi].cold_stage_slots > 0, is_last, mtp.loaded, cand_T, nullptr);
+                    const bool needs_stage = (!is_last && df2_loaded && gpus[gi].d_df2_tap_stage != nullptr);
+                    const size_t b = carve_gpu_row_bufs(gpus[gi], cfg, is_gguf, gpus[gi].cold_stage_slots > 0,
+                                                        is_last, mtp.loaded, df2_taps_arg, needs_stage, cand_T, nullptr);
                     if (b > mx) mx = b;
                 }
                 return mx;
@@ -1698,7 +1710,9 @@ struct NcEngine::Impl {
                 }
             }
 
-            const size_t need_b = carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, nullptr);
+            const bool needs_stage = (!is_last_gpu && df2_loaded && g.d_df2_tap_stage != nullptr);
+            const size_t need_b = carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0,
+                                                     is_last_gpu, mtp.loaded, df2_taps_arg, needs_stage, chunk_T, nullptr);
             const size_t live_b = gpu_exp_pool_live_bytes(g, opts.elastic);
             const size_t min_keep_b = g.exp_pool_moes[0]->eb.total();
             if (live_b <= min_keep_b || need_b > live_b - min_keep_b) {
@@ -1752,7 +1766,8 @@ struct NcEngine::Impl {
             g.pp_saved_gdp_wy        = g.d_gdp_wy;
             g.pp_saved_gdp_wy_bytes  = g.gdp_wy_bytes;
             uint8_t* borrow_ptr = gpu_exp_pool_base(g, opts.elastic) + borrow_start;
-            (void)carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0, is_last_gpu, mtp.loaded, chunk_T, borrow_ptr);
+            (void)carve_gpu_row_bufs(g, cfg, is_gguf, g.cold_stage_slots > 0,
+                                     is_last_gpu, mtp.loaded, df2_taps_arg, needs_stage, chunk_T, borrow_ptr);
             const size_t deq_need = fp8_deq_needed_elems(g, chunk_T);
             if (deq_need > g.pp_saved_fp8_deq_elems) {
                 g.fp8_deq_elems = deq_need;
@@ -1764,6 +1779,10 @@ struct NcEngine::Impl {
             g.pp_borrow_active = true;
         }
 
+        if (df2_loaded) {
+            pp_saved_df2_tap_stride = df2_tap_stride;
+            df2_tap_stride = chunk_T;
+        }
         stats.prefill_borrows += 1;
         if (!opts.quiet) {
             std::fprintf(stderr, "[nc] prefill borrow: chunk=%d (owned=%d, %.1f MiB from expert cache tail, evicted %d/%d slots)\n",
@@ -1878,6 +1897,10 @@ struct NcEngine::Impl {
             if (dev_ok) (void)cudaStreamSynchronize(g.copy_stream);
             g.pp_lent.clear();
             g.pp_borrow_active = false;
+        }
+        if (pp_saved_df2_tap_stride > 0) {
+            df2_tap_stride = pp_saved_df2_tap_stride;
+            pp_saved_df2_tap_stride = 0;
         }
         if (!opts.quiet && pp_promoted > 0) {
             std::fprintf(stderr, "[nc] prefill promote: placed %d hot prompt experts into restored tail slots\n", pp_promoted);
@@ -4142,6 +4165,7 @@ void NcEngine::unload() {
     impl_->df2_defer_append = false;
     impl_->df2_n_taps = 0;
     impl_->df2_tap_stride = 0;
+    impl_->pp_saved_df2_tap_stride = 0;
     impl_->df2_tap_for_next_block.clear();
     impl_->df2_tap_final = -1;
     impl_->df2_head_ctx = {};
@@ -4433,6 +4457,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const bool use_df2 = !opts.dflash2_dir.empty();
     if (use_df2) {
         if (!nc_parse_dflash2_config(opts.dflash2_dir, opts.dflash2_block, cfg_, df2_cfg, err)) return false;
+        df2_cfg.q8_proj = (opts.dflash2_q8 == "all" || opts.dflash2_q8 == "proj");
+        df2_cfg.q8_codebook = (opts.dflash2_q8 == "all" || opts.dflash2_q8 == "codebook" || opts.dflash2_q8 == "cb");
     }
     if (opts.load_mtp && !opts.mtp_dir.empty()) {
         if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
@@ -4609,9 +4635,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.block_end[1]   = n_blocks;
     } else {
         std::vector<double> w((size_t)n_gpus, 1.0);
+        const double df2_reserve = use_df2 ? (df2_cfg.q8_proj ? 1.2e9 : 2.2e9) : 0.0;
         double lm_head_reserve = (double)cfg_.vocab_size * (double)cfg_.dim * 2.0
                                + (opts.load_mtp ? 1.8e9 : 0.0)
-                               + (use_df2 ? 2.2e9 : 0.0);
+                               + df2_reserve;
         double wsum = 0.0;
         for (int i = 0; i < n_gpus; ++i) {
             double avail = (double)free_vram[(size_t)i] - (i == n_gpus - 1 ? lm_head_reserve : 0.0);

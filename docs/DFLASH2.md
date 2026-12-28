@@ -114,11 +114,21 @@ They do not change the draft algorithm or the FP32 accumulation rules.
 - The draft weights and scratch space consume additional VRAM. The engine loads
   the draft model before it sizes the automatic expert cache. Prompt feature
   capture also needs bounded buffers on the participating cards.
-- On V100, projection weights and matrix-multiplication inputs use FP16.
-  Matrix-multiplication outputs, other activations, residuals, and draft K/V use
-  FP32. FP16 outputs can overflow with this checkpoint and must not replace them.
-  Conversion from BF16 to FP16 can round or underflow small weights.
-  This path is not bitwise equivalent to the reference's BF16 compute.
+- On V100, projection weights and matrix-multiplication inputs use FP16 by
+  default. Matrix-multiplication outputs, other activations, residuals, and
+  draft K/V use FP32. FP16 outputs can overflow with this checkpoint and must
+  not replace them. Conversion from BF16 to FP16 can round or underflow small
+  weights. This path is not bitwise equivalent to the reference's BF16 compute.
+- **On-the-fly Q8_32 quantization (`--dflash2-q8 all|proj|codebook|off`):**
+  quantizes DFlash2 weights from BF16 to block-32 symmetric INT8 + FP16 scales
+  at load time (analogous to `--mtp-q4`), halving DFlash2 weight VRAM
+  (e.g. `1.84 GiB -> ~0.98 GiB` on NemoChonk, freeing ~870 MiB for the MoE
+  expert VRAM cache). `proj` quantizes all linear projections (`fc`, `qkv`,
+  `o_proj`, `gate_up`, `down_proj`, `hidden_proj`) and runs fused block-32
+  DP4A GEMM kernels with FP32 accumulation/output; `codebook` (or `cb`)
+  quantizes the candidate selector's `predecessor_codebook` and
+  `successor_codebook` with on-the-fly dequantize-gather; `all` enables both.
+  Supported in both `strata` and `strata-nemochonk`.
 
 Keep the daily service configuration unchanged during comparisons. Restore its
 approved model and pipeline settings after the test.

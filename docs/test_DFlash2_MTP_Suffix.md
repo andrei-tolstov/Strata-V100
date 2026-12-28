@@ -31,7 +31,7 @@
    - **NemoChonk-Nano-95B (`strata-nemochonk`):**
      - MTP: `--mtp /opt/models/mistral5_nano_95b/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
      - DFlash2: `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`--dflash2 /opt/models/mistral5_nano_95b/dflash2`)
-     - Все ключи этого плана унифицированы между `strata` и `strata-nemochonk` (`--spec`, `--dflash2`, `--dflash2-block`, `--mtp`, `--mtp-max-t`, `--spec-min-p`, `--spec-long-ctx`, `--suffix-draft`, `--lookup-chain`, `--lookup-chain-min`, `--hybrid-mode`, `--vram-reserve-mib`, `--kv int8`, `--max-new`, `--temperature`, `STRATA_HYBRID_ALTERNATE=1`, `STRATA_DECODE_TIMING=1`). Исключение: `--mtp-q4` относится только к `strata` (в `strata-nemochonk` квантование MTP задаётся самим GGUF-файлом в `--mtp`).
+     - Все ключи этого плана унифицированы между `strata` и `strata-nemochonk` (`--spec`, `--dflash2`, `--dflash2-block`, `--dflash2-q8`, `--mtp`, `--mtp-max-t`, `--spec-min-p`, `--spec-long-ctx`, `--suffix-draft`, `--lookup-chain`, `--lookup-chain-min`, `--hybrid-mode`, `--vram-reserve-mib`, `--kv int8`, `--max-new`, `--temperature`, `STRATA_HYBRID_ALTERNATE=1`, `STRATA_DECODE_TIMING=1`). Исключение: `--mtp-q4` относится только к `strata` (в `strata-nemochonk` квантование MTP задаётся самим GGUF-файлом в `--mtp`).
 
 3. **Общие правила чистых замеров:**
    - Остановить сторонние клиенты и фоновые GPU-процессы (`nvidia-smi` должен показывать свободную карту).

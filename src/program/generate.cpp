@@ -447,9 +447,11 @@ struct Dflash2Driver {
     /// sized (the backend allocates ~1.26 GB: 884 MB of fp16 weights, 254 MB of selector codebooks, its 42 MB
     /// context ring and its logits buffer).
     bool init(const std::string& dir, int dev, const strata::core::ModelGeometry& g, int64_t model_vocab,
-              int block_override, int max_rows, std::string& err) {
+              int block_override, int max_rows, bool q8_proj, bool q8_codebook, std::string& err) {
         cfg.model_dir = dir;
         cfg.device = dev < 0 ? 0 : dev;
+        cfg.q8_proj = q8_proj;
+        cfg.q8_codebook = q8_codebook;
         device = cfg.device;
         hc = g.hc;
         n_layers = g.n_layers;
@@ -1319,6 +1321,8 @@ struct Options {
     /// --dflash2-block N: the block size (0 = the checkpoint's, 8).  The block proposes N - 1 slots, so --spec must
     /// be N or more for every slot to be verified.
     int dflash2_block = 0;
+    /// --dflash2-q8 (opt-in): quantize DFlash2 projection weights and/or selector codebooks to Q8_32 on load.
+    std::string dflash2_q8;   ///< "" / "off" (FP16), "all", "proj", or "codebook" ("cb")
     /// --hybrid-mode auto|dflash2|mtp|long-ctx: primary drafter arbitration when both --dflash2 and --mtp are set.
     std::string hybrid_mode = "auto";
     bool hybrid_mode_set = false;
@@ -1635,6 +1639,7 @@ void usage() {
                  "                       proposes up to 7 tokens per window; the verify window still decides every token.\n"
                  "                       Needs --spec 2 or more, the native head, and --pipeline-windows 0 or 1.\n"
                  "  --dflash2-block N    the block size (default: the checkpoint's, 8): it proposes N - 1 tokens\n"
+                 "  --dflash2-q8 M       opt-in: quantize DFlash2 weights to Q8_32 on load: all|proj|codebook|off\n"
                  "  --hybrid-mode auto|dflash2|mtp|long-ctx  primary drafter selection when both --dflash2 and --mtp\n"
                  "                       are loaded (default: auto, online tok/ms arbitration via DraftPolicy)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -2580,6 +2585,7 @@ std::string conversation_disk_identity_key(const Options& o, const strata::core:
     put_path("dflash2", o.dflash2);
     putn("dflash2_on", o.dflash2.empty() ? 0 : 1);
     putn("dflash2_block", (long long) o.dflash2_block);
+    if (!o.dflash2_q8.empty()) put("dflash2_q8", o.dflash2_q8);
     if (!o.dflash2.empty() && !o.mtp.empty()) put("hybrid_mode", o.hybrid_mode);
     put("kv", o.kv);
     const char* kv_rot = std::getenv("STRATA_KV_ROT");   // the opt-in Hadamard rotation over int8 K/V
@@ -3435,6 +3441,15 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-block") o.dflash2_block = std::atoi(next("--dflash2-block"));
+        else if (a == "--dflash2-q8") {
+            o.dflash2_q8 = next("--dflash2-q8");
+            if (o.dflash2_q8 != "all" && o.dflash2_q8 != "proj" && o.dflash2_q8 != "codebook" &&
+                o.dflash2_q8 != "cb" && o.dflash2_q8 != "off" && o.dflash2_q8 != "none") {
+                std::fprintf(stderr, "strata generate: --dflash2-q8 takes all, proj, codebook, or off\n");
+                return 2;
+            }
+            if (o.dflash2_q8 == "off" || o.dflash2_q8 == "none") o.dflash2_q8.clear();
+        }
         else if (a == "--hybrid-mode") {
             o.hybrid_mode = next("--hybrid-mode");
             o.hybrid_mode_set = true;
@@ -5195,7 +5210,10 @@ int main(int argc, char** argv) {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
             const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
-            const int64_t drafter_mib = (!o.dflash2.empty() && !o.mtp.empty()) ? 2300 : 1000;
+            const bool d2_q8_on = (o.dflash2_q8 == "all" || o.dflash2_q8 == "proj");
+            const int64_t d2_mib = d2_q8_on ? 750 : 1300;
+            const int64_t drafter_mib = (!o.dflash2.empty() && !o.mtp.empty()) ? (1000 + d2_mib)
+                                      : (!o.dflash2.empty() ? d2_mib : 1000);
             const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + drafter_mib + 96) << 20);   // + drafter(s)/head, windows
             const int64_t room = (int64_t) fb - held_back;
             cudaDeviceProp dp{};
@@ -6412,8 +6430,10 @@ int main(int argc, char** argv) {
     if (!o.dflash2.empty()) {
         // the drafter reads the last stage's residual and its head, so it lives on that stage's card
         const strata::core::OnDevice on_d2(last_st ? last_st->dev : -1);
+        const bool d2_q8_proj = (o.dflash2_q8 == "all" || o.dflash2_q8 == "proj");
+        const bool d2_q8_cb   = (o.dflash2_q8 == "all" || o.dflash2_q8 == "codebook" || o.dflash2_q8 == "cb");
         if (!d2.init(o.dflash2, last_st ? last_st->dev : strata::core::primary_device(), g, g.n_vocab, o.dflash2_block,
-                     (int) strata::kernels::kVerifyMaxT, err)) {
+                     (int) strata::kernels::kVerifyMaxT, d2_q8_proj, d2_q8_cb, err)) {
             std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
             return 1;
         }

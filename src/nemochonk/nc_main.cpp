@@ -150,6 +150,7 @@ void print_usage() {
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --dflash2 DIR          Enable DFlash2 block-diffusion drafter checkpoint dir (config.json + model.safetensors)\n"
         "  --dflash2-block N      Override DFlash2 block size 2..16 (default: checkpoint block_size)\n"
+        "  --dflash2-q8 MODE      Quantize DFlash2 weights to Q8_32 on load: all | proj | codebook | off (default: off)\n"
         "  --hybrid-mode MODE     Hybrid DFlash2+MTP arbitration: auto | dflash2 | mtp | long-ctx (default: auto)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
@@ -892,6 +893,16 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dflash2") opts.dflash2_dir = nx();
         else if (a == "--dflash2-block") opts.dflash2_block = std::atoi(nx().c_str());
+        else if (a == "--dflash2-q8") {
+            opts.dflash2_q8 = nx();
+            if (opts.dflash2_q8 != "all" && opts.dflash2_q8 != "proj" && opts.dflash2_q8 != "codebook" &&
+                opts.dflash2_q8 != "cb" && opts.dflash2_q8 != "off" && opts.dflash2_q8 != "none") {
+                std::fprintf(stderr, "Invalid --dflash2-q8 '%s' (expected all, proj, codebook, or off)\n",
+                             opts.dflash2_q8.c_str());
+                return 2;
+            }
+            if (opts.dflash2_q8 == "off" || opts.dflash2_q8 == "none") opts.dflash2_q8.clear();
+        }
         else if (a == "--hybrid-mode") { opts.hybrid_mode = nx(); opts.hybrid_mode_set = true; }
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);

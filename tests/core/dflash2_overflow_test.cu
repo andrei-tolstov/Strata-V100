@@ -396,8 +396,62 @@ int main() {
     }
 
 
+    // ---- Q8_32 on-the-fly quantization (--dflash2-q8 all) overflow + parity check
+    if (rc == 0) {
+        strata::core::DFlash2Config q8_cfg = cfg;
+        q8_cfg.q8_proj = true;
+        q8_cfg.q8_codebook = true;
+        strata::core::DFlash2Backend bq8;
+        if (!bq8.load(q8_cfg, err)) {
+            std::fprintf(stderr, "q8 load: %s\n", err.c_str());
+            rc = 1;
+        } else {
+            bq8.set_target_head(head_fn, nullptr);
+            if (!bq8.append_features(d_feats, ctx_rows, 0, 0, err)) {
+                std::fprintf(stderr, "q8 append_features: %s\n", err.c_str());
+                rc = 1;
+            }
+            strata::core::DFlash2Proposal pq8;
+            if (rc == 0 && !bq8.propose(0, ctx_rows, d_emb, 1.0f, /*greedy=*/true, nullptr, pq8, err)) {
+                std::fprintf(stderr, "q8 propose: %s\n", err.c_str());
+                rc = 1;
+            }
+            if (rc == 0) {
+                double sq = 0.0;
+                for (int i = 1; i <= kH; ++i) sq += (double) i * i;
+                const double rms = std::sqrt(sq / kH);
+                std::vector<float> ph((size_t) bq8.slots() * kH);
+                if (!bq8.copy_pred_hidden(ph.data(), err)) {
+                    std::fprintf(stderr, "q8 copy_pred_hidden: %s\n", err.c_str());
+                    rc = 1;
+                } else {
+                    double worst = 0.0;
+                    for (int i = 0; i < kH; ++i) {
+                        const double want = (double) (i + 1) / rms;
+                        const double got = ph[(size_t) i];
+                        if (!std::isfinite(got)) {
+                            std::fprintf(stderr, "q8 draft row non-finite at %d\n", i);
+                            rc = 1;
+                            break;
+                        }
+                        worst = std::max(worst, std::fabs(got - want));
+                    }
+                    if (rc == 0 && worst > 2e-2) {
+                        std::fprintf(stderr, "q8 draft row worst |diff| = %.6g > 2e-2\n", worst);
+                        rc = 1;
+                    }
+                }
+                if (rc == 0 && (pq8.n_slots != 1 || pq8.tokens[0] != p.tokens[0])) {
+                    std::fprintf(stderr, "q8 greedy token mismatch: got %d want %d\n",
+                                 pq8.n_slots > 0 ? pq8.tokens[0] : -1, p.tokens[0]);
+                    rc = 1;
+                }
+            }
+        }
+    }
+
     cudaFree(d_emb);
     cudaFree(d_feats);
-    if (rc == 0) std::puts("dflash2 overflow regression: ok");
+    if (rc == 0) std::puts("dflash2 overflow + q8_32 regression: ok");
     return rc;
 }

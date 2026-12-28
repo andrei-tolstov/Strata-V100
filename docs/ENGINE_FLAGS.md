@@ -122,6 +122,7 @@ The multi-token prediction (MTP) draft layer proposes the tokens of a verify win
 | `--mtp` | `DIR` | none | runtime directory of the MTP draft layer |
 | `--dflash2` | `DIR` | none | checkpoint directory (`config.json` + `model.safetensors`) of the DFlash2 block drafter; can run standalone or in hybrid mode with `--mtp` (see [DFLASH2.md](DFLASH2.md)) |
 | `--dflash2-block` | `N` | `0` (checkpoint default, `8`) | DFlash2 block size (`2..8`; proposes `N - 1` draft tokens) |
+| `--dflash2-q8` | `all\|proj\|codebook\|off` | `off` | on-the-fly block-32 Q8 (`Q8_32`) quantization of DFlash2 projections (`proj`, DP4A GEMM with FP32 output) and/or candidate-selector codebooks (`codebook`/`cb`); `all` enables both (~47% DFlash2 weight VRAM reduction) |
 | `--hybrid-mode` | `auto\|dflash2\|mtp\|long-ctx` | `auto` | primary drafter selection when both `--dflash2` and `--mtp` are loaded (`auto` = online `tok/ms` arbitration via `DraftPolicy`; `long-ctx` = DFlash2 below `--spec-long-ctx` / 2048, MTP at or above) |
 | `--spec` | `N` | `0` (plain decode; `2` on Metal) | verify window size: the last accepted token plus `N-1` drafts |
 | `--spec-min-p` | `P` | `0` (always `--spec-1` drafts) | the draft layer's probability floor for another guess; setup writes `0.5` |

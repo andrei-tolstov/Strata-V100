@@ -60,6 +60,8 @@ struct DFlash2Config {
     int top_k = 16;                   ///< checkpoint `dflash_config.selector_top_k`
     float rms_eps = 1e-6f;
     float rope_theta = 10000.0f;
+    bool q8_proj = false;             ///< --dflash2-q8 proj|all: quantize projection weights to Q8_32 on load
+    bool q8_codebook = false;         ///< --dflash2-q8 codebook|all: quantize selector codebooks to Q8_32 on load
 };
 
 /// Full-vocabulary logits of `n_rows` device fp32 rows (`[n_rows, cfg.draft_hidden]`) into `logits`,

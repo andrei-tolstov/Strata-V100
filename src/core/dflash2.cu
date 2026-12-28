@@ -654,6 +654,119 @@ __global__ void f32_to_f16_kernel(const float* __restrict__ in, __half* __restri
         out[i] = __float2half(in[i]);
 }
 
+__device__ __forceinline__ int df2_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int sum = c;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int8_t ak = (int8_t)((a >> (8 * k)) & 0xFF);
+        const int8_t bk = (int8_t)((b >> (8 * k)) & 0xFF);
+        sum += (int)ak * (int)bk;
+    }
+    return sum;
+#endif
+}
+
+/// Block-32 symmetric Q8 quantization of fp32 activations: one warp per 32-element block.
+__global__ void quantize_f32_to_q8_kernel(const float* __restrict__ in, int8_t* __restrict__ out_q,
+                                          float* __restrict__ out_s, int64_t n_blocks) {
+    const int64_t blk = ((int64_t)blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (blk >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float v = in[blk * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    out_q[blk * 32 + lane] = (int8_t)qi;
+    if (lane == 0) out_s[blk] = scale;
+}
+
+/// Fused SwiGLU straight into block-32 Q8 activation operands for Q8 down_proj.
+__global__ void swiglu_q8_kernel(const float* __restrict__ gate_up, int8_t* __restrict__ out_q,
+                                 float* __restrict__ out_s, int inter, int row_stride) {
+    const int row = blockIdx.x;
+    const int nb = inter >> 5;
+    const int blk = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (blk >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const int col = (blk << 5) + lane;
+    const float* g = gate_up + (size_t)row * row_stride;
+    const float* u = g + inter;
+    const float x = g[col];
+    const float v = u[col] * (x / (1.0f + __expf(-x)));
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    out_q[(size_t)row * inter + col] = (int8_t)qi;
+    if (lane == 0) out_s[(size_t)row * nb + blk] = scale;
+}
+
+/// Block-32 Q8 DP4A GEMM: Y[n_tok, n_out] = dequant(X_q, X_s) * dequant(W_q, W_s)^T in fp32.
+/// 4 warps/block (1 output row per warp), 4 tokens/tile, 4 threads per 32-byte weight block (coalesced int2 loads).
+__global__ void gemm_q8_dp4a_kernel(const int8_t* __restrict__ W_q, const __half* __restrict__ W_s,
+                                    const int8_t* __restrict__ X_q, const float* __restrict__ X_s,
+                                    float* __restrict__ Y, int n_out, int n_in, int n_tok) {
+    constexpr int kTileM = 4;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    const int t0 = blockIdx.y * kTileM;
+    if (row >= n_out || t0 >= n_tok) return;
+    const int tc = min(kTileM, n_tok - t0);
+    const int nb = n_in >> 5;
+    const int sub = lane & 3;       // 0..3: 8 bytes (2 int32 words) inside a 32-byte block
+    const int grp = lane >> 2;      // 0..7: 8 blocks per warp step
+
+    const int2* w_row2 = reinterpret_cast<const int2*>(W_q + (size_t)row * n_in);
+    const __half* ws_row = W_s + (size_t)row * nb;
+
+    float acc[kTileM] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int blk = grp; blk < nb; blk += 8) {
+        const int idx2 = (blk << 2) + sub;
+        const int2 w2 = w_row2[idx2];
+        const float ws = __half2float(ws_row[blk]);
+#pragma unroll
+        for (int t = 0; t < kTileM; ++t) {
+            if (t < tc) {
+                const int2* x_row2 = reinterpret_cast<const int2*>(X_q + (size_t)(t0 + t) * n_in);
+                const int2 x2 = x_row2[idx2];
+                int dp = df2_dp4a(w2.x, x2.x, 0);
+                dp = df2_dp4a(w2.y, x2.y, dp);
+                const float xs = X_s[(size_t)(t0 + t) * nb + blk];
+                acc[t] = fmaf((float)dp, ws * xs, acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kTileM; ++t) {
+        if (t < tc) {
+            float s = warp_sum_f(acc[t]);
+            if (lane == 0) Y[(size_t)(t0 + t) * n_out + row] = s;
+        }
+    }
+}
+
+/// Dequantize-gather from Q8_32 codebook `[vocab, rank]` directly into `__half` rows for `selector_kernel`.
+__global__ void gather_rows_q8_kernel(const int8_t* __restrict__ table_q, const __half* __restrict__ table_s,
+                                      const int32_t* __restrict__ ids, __half* __restrict__ out, int rank) {
+    const int64_t row = blockIdx.x;
+    const int64_t id = (int64_t)ids[row];
+    const int64_t src_q = id * rank;
+    const int64_t src_s = id * (rank >> 5);
+    for (int j = threadIdx.x; j < rank; j += blockDim.x) {
+        const float sc = __half2float(table_s[src_s + (j >> 5)]);
+        out[row * rank + j] = __float2half((float)table_q[src_q + j] * sc);
+    }
+}
+
 /// RMSNorm over `cols` with the fused residual add the reference layers use: `res` is the residual
 /// row (in/out, may be null), `v = x (+ res)`, `res = v`, `out = rmsnorm(v) * w`.  `out` may alias
 /// `x` (the context path normalizes in place); `res` is read and written element-wise by one thread.
@@ -1132,6 +1245,17 @@ struct DFlash2Backend::Impl {
     int q_dim = 4096;                  ///< heads * hd: the q rows of the packed QKV weight
     int qkv_dim = 6144;                ///< q_dim + 2 * kv_dim: the packed QKV weight's rows
 
+    struct Q8Weight {
+        const int8_t* q = nullptr;
+        const __half* s = nullptr;
+        int n_in = 0;
+        bool valid() const { return q != nullptr && s != nullptr; }
+        Q8Weight slice_rows(int row_off) const {
+            if (!valid()) return {};
+            return {q + (size_t)row_off * n_in, s + (size_t)row_off * (n_in >> 5), n_in};
+        }
+    };
+
     struct Layer {
         const float *input_ln = nullptr, *post_ln = nullptr, *q_norm = nullptr, *k_norm = nullptr;
         const float *attn_base = nullptr, *mlp_base = nullptr;
@@ -1143,17 +1267,23 @@ struct DFlash2Backend::Impl {
         const __half* gate_up = nullptr;
         const __half* down = nullptr;
         const __half *attn_kproj = nullptr, *mlp_kproj = nullptr;
+        Q8Weight qkv_q8, o_q8, gate_up_q8, down_q8, attn_kproj_q8, mlp_kproj_q8;
         bool full_attn = false;
         bool no_rope = false;
     };
     std::vector<Layer> layers;
     const __half* fc = nullptr;
+    Q8Weight fc_q8;
     const float* hidden_norm_w = nullptr;
     const float* final_norm_w = nullptr;
     const __half* pred_cb = nullptr;
     const __half* succ_cb = nullptr;
+    Q8Weight pred_cb_q8, succ_cb_q8;
     const __half* hproj = nullptr;
+    Q8Weight hproj_q8;
     float* inv_freq = nullptr;
+    bool q8_proj = false;
+    bool q8_codebook = false;
 
     // context ring: K/V are GEMM outputs and stay fp32 (the reference keeps them fp32)
     std::vector<float*> ring_k, ring_v;
@@ -1179,6 +1309,8 @@ struct DFlash2Backend::Impl {
     float *ctx_f = nullptr, *ctx_hidden = nullptr, *tmp_kv = nullptr;
     __half* x16 = nullptr;                ///< the fp16 copy of a GEMM operand (the reference's cast), and
                                           ///< the down projection's operand once the SwiGLU wrote it
+    int8_t* x_q8 = nullptr;               ///< --dflash2-q8: quantized block-32 GEMM operand
+    float*  x_q8_s = nullptr;             ///< --dflash2-q8: block-32 fp32 scales for x_q8
     float *delta = nullptr, *delta2 = nullptr, *H = nullptr, *logits = nullptr;
     int32_t* cand_ids = nullptr;
     float* cand_vals = nullptr;
@@ -1247,6 +1379,31 @@ struct DFlash2Backend::Impl {
                                     CUDA_R_16F, n_in, x16_operand, CUDA_R_16F, n_in, &zero, y, CUDA_R_32F,
                                     n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                        what, err);
+    }
+
+    bool gemm_q8_quantized(const Q8Weight& W, int n_out, int n_in, int n_tok, float* y,
+                           const char* what, std::string& err) {
+        if (n_tok <= 0 || n_out <= 0) return true;
+        const dim3 grid((unsigned)((n_out + 3) / 4), (unsigned)((n_tok + 3) / 4));
+        gemm_q8_dp4a_kernel<<<grid, 128, 0, stream>>>(W.q, W.s, x_q8, x_q8_s, y, n_out, n_in, n_tok);
+        return cuda_ok(cudaGetLastError(), what, err);
+    }
+
+    bool gemm_q8(const Q8Weight& W, int n_out, int n_in, const float* x, int n_tok, float* y,
+                 const char* what, std::string& err) {
+        const int64_t n_blocks = ((int64_t)n_tok * n_in) >> 5;
+        if (n_blocks > 0) {
+            constexpr int kWarpsPerBlock = 8;
+            const unsigned blocks = (unsigned)((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+            quantize_f32_to_q8_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, x_q8, x_q8_s, n_blocks);
+        }
+        return gemm_q8_quantized(W, n_out, n_in, n_tok, y, what, err);
+    }
+
+    bool gemm_any(const __half* W16, const Q8Weight& W8, int n_out, int n_in, const float* x, int n_tok,
+                  float* y, const char* what, std::string& err) {
+        if (W8.valid()) return gemm_q8(W8, n_out, n_in, x, n_tok, y, what, err);
+        return gemm(W16, n_out, n_in, x, n_tok, y, what, err);
     }
 
     bool load(const DFlash2Config& c, std::string& err);
@@ -1407,14 +1564,103 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         return convert(n, dims, false, base, elem_off, nullptr, err);
     };
 
+    q8_proj = cfg.q8_proj;
+    q8_codebook = cfg.q8_codebook;
+    uint64_t q8_saved_bytes = 0;
+    uint64_t q8_actual_bytes = 0;
+
+    // On-the-fly BF16 -> Q8_32 (symmetric block-32 int8 + fp16 scale).
+    // Requires last dim (n_in) to be a multiple of 32; falls back to FP16 if not.
+    auto convert_q8 = [&](const std::string& name, int64_t n_out, int64_t n_in,
+                          void* base_q, void* base_s, size_t row_off, Q8Weight* dst, std::string& e) -> bool {
+        const StTensor* t = st.find(name);
+        if (t == nullptr) { e = "dflash2: the checkpoint has no tensor '" + name + "'"; return false; }
+        if (t->dtype != "BF16") { e = "dflash2: '" + name + "' is " + t->dtype + ", expected BF16"; return false; }
+        const int64_t want = n_out * n_in;
+        if (t->shape.size() != 2 || t->shape[0] != n_out || t->shape[1] != n_in || t->numel != want) {
+            e = "dflash2: '" + name + "' shape mismatch for Q8_32";
+            return false;
+        }
+        const int64_t nb = n_in >> 5;
+        if (base_q == nullptr) {
+            if (!alloc(&base_q, (size_t)want, (name + " q8").c_str(), e)) return false;
+            if (!alloc(&base_s, (size_t)(n_out * nb) * sizeof(__half), (name + " q8_s").c_str(), e)) return false;
+        }
+        int8_t* out_q = static_cast<int8_t*>(base_q) + row_off * (size_t)n_in;
+        __half* out_s = static_cast<__half*>(base_s) + row_off * (size_t)nb;
+
+        std::vector<int8_t> qbuf((size_t)std::min<int64_t>(want, 1 << 21));
+        std::vector<uint16_t> sbuf((size_t)std::min<int64_t>(want >> 5, (1 << 21) >> 5));
+        int64_t done = 0;
+        int64_t bad = 0;
+        bool ok = st.stream(*t, [&](const uint16_t* src, int64_t n) {
+            if ((n & 31) != 0) { e = "dflash2: unaligned Q8 chunk for '" + name + "'"; return false; }
+            const int64_t chunks32 = n >> 5;
+            for (int64_t b = 0; b < chunks32; ++b) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const uint32_t u = (uint32_t)src[b * 32 + j] << 16;
+                    float x;
+                    std::memcpy(&x, &u, sizeof x);
+                    if (!std::isfinite(x)) ++bad;
+                    vals[j] = x;
+                    amax = std::max(amax, std::fabs(x));
+                }
+                const float raw_s = amax * (1.0f / 127.0f);
+                const __half hs = __float2half_rn(raw_s);
+                const float s_eff = __half2float(hs);
+                const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
+                sbuf[(size_t)b] = (uint16_t)__half_as_ushort(hs);
+                for (int j = 0; j < 32; ++j) {
+                    const int qi = (int)std::lrintf(vals[j] * inv);
+                    qbuf[(size_t)(b * 32 + j)] = (int8_t)std::max(-127, std::min(127, qi));
+                }
+            }
+            if (cudaMemcpyAsync(out_q + done, qbuf.data(), (size_t)n, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(out_s + (done >> 5), sbuf.data(), (size_t)chunks32 * sizeof(__half),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                e = "dflash2: uploading Q8 '" + name + "' failed";
+                return false;
+            }
+            done += n;
+            return true;
+        }, e);
+        if (!ok) return false;
+        if (bad > 0) {
+            e = "dflash2: '" + name + "' contains " + std::to_string(bad) + " non-finite values";
+            return false;
+        }
+        const uint64_t fp16_b = (uint64_t)want * 2u;
+        const uint64_t q8_b = (uint64_t)want + (uint64_t)(n_out * nb) * 2u;
+        q8_actual_bytes += q8_b;
+        q8_saved_bytes += (fp16_b > q8_b) ? (fp16_b - q8_b) : 0u;
+        if (dst != nullptr) {
+            dst->q = static_cast<const int8_t*>(base_q);
+            dst->s = static_cast<const __half*>(base_s);
+            dst->n_in = (int)n_in;
+        }
+        return true;
+    };
+
+    auto load_proj = [&](const std::string& n, const __half** dst16, Q8Weight* dst8, int64_t n_out, int64_t n_in) {
+        if (q8_proj && (n_in % 32 == 0)) return convert_q8(n, n_out, n_in, nullptr, nullptr, 0, dst8, err);
+        return load_f16(n, dst16, {n_out, n_in});
+    };
+
     // fc's width is the tap count's fail-fast check: taps x the target's per-stream hidden
-    if (!load_f16("fc.weight", &fc, {hidden, (int64_t) taps * thid})) return false;
+    if (!load_proj("fc.weight", &fc, &fc_q8, hidden, (int64_t) taps * thid)) return false;
     if (!load_f32("hidden_norm.weight", &hidden_norm_w, {hidden})) return false;
     if (!load_f32("norm.weight", &final_norm_w, {hidden})) return false;
-    if (!load_f16("candidate_selector.hidden_projection.weight", &hproj, {rank, hidden})) return false;
+    if (!load_proj("candidate_selector.hidden_projection.weight", &hproj, &hproj_q8, rank, hidden)) return false;
     // The two codebooks are stored WITHOUT `.weight`.
-    if (!load_f16("candidate_selector.predecessor_codebook", &pred_cb, {vocab, rank})) return false;
-    if (!load_f16("candidate_selector.successor_codebook", &succ_cb, {vocab, rank})) return false;
+    if (q8_codebook && (rank % 32 == 0)) {
+        if (!convert_q8("candidate_selector.predecessor_codebook", vocab, rank, nullptr, nullptr, 0, &pred_cb_q8, err)) return false;
+        if (!convert_q8("candidate_selector.successor_codebook", vocab, rank, nullptr, nullptr, 0, &succ_cb_q8, err)) return false;
+    } else {
+        if (!load_f16("candidate_selector.predecessor_codebook", &pred_cb, {vocab, rank})) return false;
+        if (!load_f16("candidate_selector.successor_codebook", &succ_cb, {vocab, rank})) return false;
+    }
 
     layers.resize((size_t) n_layers);
     for (int li = 0; li < n_layers; ++li) {
@@ -1426,36 +1672,53 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         if (!load_f32(p + "post_attention_layernorm.weight", &L.post_ln, {hidden})) return false;
         if (!load_f32(p + "self_attn.q_norm.weight", &L.q_norm, {hd})) return false;
         if (!load_f32(p + "self_attn.k_norm.weight", &L.k_norm, {hd})) return false;
-        // The QKV weight is packed once, in ONE allocation: q's rows first, then k's, then v's.  A single
-        // GEMM over the packed operand produces all three (propose), and the k/v rows are also the context
-        // K/V projection's operand (append).  The packed tensor takes exactly the bytes the three
-        // separate tensors took.
-        void* wqkv = nullptr;
-        if (!alloc(&wqkv, (size_t) qkv_dim * hidden * 2, "qkv weight", err)) return false;
-        L.qkv = (const __half*) wqkv;
-        if (!load_f16_into(p + "self_attn.q_proj.weight", wqkv, 0, {q_dim, hidden})) return false;
-        if (!load_f16_into(p + "self_attn.k_proj.weight", wqkv, (size_t) q_dim * hidden, {kv_dim, hidden}))
-            return false;
-        if (!load_f16_into(p + "self_attn.v_proj.weight", wqkv, (size_t) (q_dim + kv_dim) * hidden,
-                           {kv_dim, hidden}))
-            return false;
-        if (!load_f16(p + "self_attn.o_proj.weight", &L.o, {hidden, q_dim})) return false;
+        // The QKV weight is packed once, in ONE allocation: q's rows first, then k's, then v's.
+        if (q8_proj && (hidden % 32 == 0)) {
+            void *wq = nullptr, *ws = nullptr;
+            if (!alloc(&wq, (size_t) qkv_dim * hidden, "qkv q8", err)) return false;
+            if (!alloc(&ws, (size_t) qkv_dim * (hidden >> 5) * sizeof(__half), "qkv q8_s", err)) return false;
+            L.qkv_q8 = {static_cast<const int8_t*>(wq), static_cast<const __half*>(ws), hidden};
+            if (!convert_q8(p + "self_attn.q_proj.weight", q_dim, hidden, wq, ws, 0, nullptr, err)) return false;
+            if (!convert_q8(p + "self_attn.k_proj.weight", kv_dim, hidden, wq, ws, (size_t)q_dim, nullptr, err)) return false;
+            if (!convert_q8(p + "self_attn.v_proj.weight", kv_dim, hidden, wq, ws, (size_t)(q_dim + kv_dim), nullptr, err)) return false;
+        } else {
+            void* wqkv = nullptr;
+            if (!alloc(&wqkv, (size_t) qkv_dim * hidden * 2, "qkv weight", err)) return false;
+            L.qkv = (const __half*) wqkv;
+            if (!load_f16_into(p + "self_attn.q_proj.weight", wqkv, 0, {q_dim, hidden})) return false;
+            if (!load_f16_into(p + "self_attn.k_proj.weight", wqkv, (size_t) q_dim * hidden, {kv_dim, hidden})) return false;
+            if (!load_f16_into(p + "self_attn.v_proj.weight", wqkv, (size_t) (q_dim + kv_dim) * hidden, {kv_dim, hidden})) return false;
+        }
+        if (!load_proj(p + "self_attn.o_proj.weight", &L.o, &L.o_q8, hidden, q_dim)) return false;
         // gate/up the same way: one packed operand, one GEMM, both SwiGLU operands.
-        void* wgate_up = nullptr;
-        if (!alloc(&wgate_up, (size_t) 2 * inter * hidden * 2, "gate/up weight", err)) return false;
-        L.gate_up = (const __half*) wgate_up;
-        if (!load_f16_into(p + "mlp.gate_proj.weight", wgate_up, 0, {inter, hidden})) return false;
-        if (!load_f16_into(p + "mlp.up_proj.weight", wgate_up, (size_t) inter * hidden, {inter, hidden}))
-            return false;
-        if (!load_f16(p + "mlp.down_proj.weight", &L.down, {hidden, inter})) return false;
+        if (q8_proj && (hidden % 32 == 0)) {
+            void *wq = nullptr, *ws = nullptr;
+            if (!alloc(&wq, (size_t) 2 * inter * hidden, "gate/up q8", err)) return false;
+            if (!alloc(&ws, (size_t) 2 * inter * (hidden >> 5) * sizeof(__half), "gate/up q8_s", err)) return false;
+            L.gate_up_q8 = {static_cast<const int8_t*>(wq), static_cast<const __half*>(ws), hidden};
+            if (!convert_q8(p + "mlp.gate_proj.weight", inter, hidden, wq, ws, 0, nullptr, err)) return false;
+            if (!convert_q8(p + "mlp.up_proj.weight", inter, hidden, wq, ws, (size_t)inter, nullptr, err)) return false;
+        } else {
+            void* wgate_up = nullptr;
+            if (!alloc(&wgate_up, (size_t) 2 * inter * hidden * 2, "gate/up weight", err)) return false;
+            L.gate_up = (const __half*) wgate_up;
+            if (!load_f16_into(p + "mlp.gate_proj.weight", wgate_up, 0, {inter, hidden})) return false;
+            if (!load_f16_into(p + "mlp.up_proj.weight", wgate_up, (size_t) inter * hidden, {inter, hidden})) return false;
+        }
+        if (!load_proj(p + "mlp.down_proj.weight", &L.down, &L.down_q8, hidden, inter)) return false;
         // the conv base kernels are [2 (pre/post side), conv taps, hidden]; the projections
         // [2 * conv taps * groups, hidden]
         if (!load_f32(p + "attention_conv.base_kernel", &L.attn_base, {2, ctaps, hidden})) return false;
-        if (!load_f16(p + "attention_conv.kernel_projection.weight", &L.attn_kproj,
-                      {2 * (int64_t) ctaps * groups, hidden})) return false;
+        if (!load_proj(p + "attention_conv.kernel_projection.weight", &L.attn_kproj, &L.attn_kproj_q8,
+                       2 * (int64_t) ctaps * groups, hidden)) return false;
         if (!load_f32(p + "mlp_conv.base_kernel", &L.mlp_base, {2, ctaps, hidden})) return false;
-        if (!load_f16(p + "mlp_conv.kernel_projection.weight", &L.mlp_kproj,
-                      {2 * (int64_t) ctaps * groups, hidden})) return false;
+        if (!load_proj(p + "mlp_conv.kernel_projection.weight", &L.mlp_kproj, &L.mlp_kproj_q8,
+                       2 * (int64_t) ctaps * groups, hidden)) return false;
+    }
+    if (q8_proj || q8_codebook) {
+        std::fprintf(stderr, "dflash2: --dflash2-q8 (proj=%d, codebook=%d): Q8_32 weights %.1f MiB (saved %.1f MiB vs FP16)\n",
+                     (int)q8_proj, (int)q8_codebook,
+                     (double)q8_actual_bytes / 1048576.0, (double)q8_saved_bytes / 1048576.0);
     }
 
     // rope frequencies
@@ -1494,9 +1757,13 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     if (!alloc_t(&ctx_f, (size_t) kChunkRows * taps * thid, "ctx features", err)) return false;
     if (!alloc_t(&ctx_hidden, (size_t) kChunkRows * hidden, "ctx hidden", err)) return false;
     if (!alloc_t(&tmp_kv, (size_t) kChunkRows * 2 * kv_dim, "ctx kv", err)) return false;
-    // the largest GEMM operand: the context's fc input, or the fused SwiGLU's own fp16 output
+    // the largest GEMM operand: the context's fc input, or the fused SwiGLU's own output
     const size_t x16_n = std::max((size_t) kChunkRows * taps * thid, bb * inter);
     if (!alloc_t(&x16, x16_n, "gemm operand", err)) return false;
+    if (q8_proj) {
+        if (!alloc_t(&x_q8, x16_n, "q8 operand", err)) return false;
+        if (!alloc_t(&x_q8_s, (x16_n + 31) >> 5, "q8 operand scales", err)) return false;
+    }
     if (!alloc_t(&H, (size_t) slots * rank, "H", err)) return false;
     if (!alloc_t(&logits, (size_t) slots * (size_t) vocab, "logits", err)) return false;
     if (!alloc_t(&cand_ids, (size_t) slots * top_k, "cand ids", err)) return false;
@@ -1567,7 +1834,7 @@ bool DFlash2Backend::Impl::append(const float* dev_tap_rows, int64_t n_rows, int
         const int m = (int) std::min<int64_t>(kChunkRows, n_rows - off);
         build_ctx_features_kernel<<<m, kThreads, 0, stream>>>(dev_tap_rows, ctx_f, taps, hc, thid,
                                                               (int) stride, (int) off);
-        if (!gemm(fc, hidden, taps * thid, ctx_f, m, ctx_hidden, "fc", err)) return false;
+        if (!gemm_any(fc, fc_q8, hidden, taps * thid, ctx_f, m, ctx_hidden, "fc", err)) return false;
         rmsnorm_res_kernel<<<m, kThreads, 0, stream>>>(ctx_hidden, nullptr, hidden_norm_w, ctx_hidden,
                                                        hidden, eps, 0);
         const int64_t pos0 = base_pos + off;
@@ -1575,8 +1842,9 @@ bool DFlash2Backend::Impl::append(const float* dev_tap_rows, int64_t n_rows, int
             const Layer& L = layers[(size_t) li];
             // One GEMM over the packed weight's k/v rows: k lands in the first kv_dim columns of a
             // [m, 2*kv_dim] row and v in the second, so both are views of one output buffer.
-            if (!gemm(L.qkv + (size_t) q_dim * hidden, kv2, hidden, ctx_hidden, m, tmp_kv, "ctx kv_proj",
-                      err)) return false;
+            if (!gemm_any(L.qkv ? (L.qkv + (size_t) q_dim * hidden) : nullptr,
+                          L.qkv_q8.slice_rows(q_dim), kv2, hidden, ctx_hidden, m, tmp_kv, "ctx kv_proj",
+                          err)) return false;
             float* tmp_k = tmp_kv;
             float* tmp_v = tmp_kv + kv_dim_;
             head_rmsnorm_kernel<<<dim3((unsigned) m, (unsigned) kv_heads), 128, 0, stream>>>(
@@ -1628,10 +1896,10 @@ bool DFlash2Backend::Impl::propose(int32_t anchor_id, int64_t start_pos, const f
     for (int li = 0; li < n_layers; ++li) {
         const Layer& L = layers[(size_t) li];
         rmsnorm_res_kernel<<<bb, kThreads, 0, stream>>>(lin, res, L.input_ln, h, hh, eps, li == 0 ? 0 : 1);
-        if (!gemm(L.attn_kproj, 2 * ctaps * groups, hh, h, bb, delta, "attn conv proj", err)) return false;
+        if (!gemm_any(L.attn_kproj, L.attn_kproj_q8, 2 * ctaps * groups, hh, h, bb, delta, "attn conv proj", err)) return false;
         grouped_conv_kernel<<<bb, kThreads, 0, stream>>>(h, delta, L.attn_base, conv_pre, hh, ctaps, group,
                                                          B, 0);
-        if (!gemm(L.qkv, qkv_dim, hh, conv_pre, bb, qkv, "qkv_proj", err)) return false;
+        if (!gemm_any(L.qkv, L.qkv_q8, qkv_dim, hh, conv_pre, bb, qkv, "qkv_proj", err)) return false;
         head_rmsnorm_kernel<<<dim3((unsigned) bb, (unsigned) nq), 128, 0, stream>>>(q, L.q_norm, hd_,
                                                                                    qkv_dim, eps);
         head_rmsnorm_kernel<<<dim3((unsigned) bb, (unsigned) nkv), 128, 0, stream>>>(blk_k, L.k_norm,
@@ -1649,20 +1917,28 @@ bool DFlash2Backend::Impl::propose(int32_t anchor_id, int64_t start_pos, const f
             q, ring_k[(size_t) li], ring_v[(size_t) li], blk_k, blk_v, attn_out, bb, nq, nkv, hd_, qkv_dim,
             qkv_dim, ring_start, cap, (int) ctx_len, next_pos - ctx_len, start_pos,
             L.full_attn ? 0 : window, scale, causal);
-        if (!gemm(L.o, hh, nq * hd_, attn_out, bb, attn_proj, "o_proj", err)) return false;
+        if (!gemm_any(L.o, L.o_q8, hh, nq * hd_, attn_out, bb, attn_proj, "o_proj", err)) return false;
         grouped_conv_kernel<<<bb, kThreads, 0, stream>>>(attn_proj, delta, L.attn_base, attn_fin, hh, ctaps,
                                                          group, B, 1);
         rmsnorm_res_kernel<<<bb, kThreads, 0, stream>>>(attn_fin, res, L.post_ln, h2, hh, eps, 1);
 
-        if (!gemm(L.mlp_kproj, 2 * ctaps * groups, hh, h2, bb, delta2, "mlp conv proj", err)) return false;
+        if (!gemm_any(L.mlp_kproj, L.mlp_kproj_q8, 2 * ctaps * groups, hh, h2, bb, delta2, "mlp conv proj", err)) return false;
         grouped_conv_kernel<<<bb, kThreads, 0, stream>>>(h2, delta2, L.mlp_base, attn_pre, hh, ctaps, group,
                                                          B, 0);
-        if (!gemm(L.gate_up, 2 * inter, hh, attn_pre, bb, gate_up, "gate/up_proj", err)) return false;
-        // the SwiGLU writes the down projection's fp16 operand (x16) itself: no fp32 `act` row buffer, no
-        // separate operand cast, and the down projection reads the same operands it read before
-        swiglu_f16_kernel<<<dim3((unsigned) bb, (unsigned) ((inter + kThreads - 1) / kThreads)), kThreads, 0,
-                            stream>>>(gate_up, x16, inter, 2 * inter);
-        if (!gemm16(L.down, hh, inter, x16, bb, mlp_out, "down_proj", err)) return false;
+        if (!gemm_any(L.gate_up, L.gate_up_q8, 2 * inter, hh, attn_pre, bb, gate_up, "gate/up_proj", err)) return false;
+        if (L.down_q8.valid()) {
+            const int nb = inter >> 5;
+            constexpr int kWarpsPerBlock = 8;
+            swiglu_q8_kernel<<<dim3((unsigned) bb, (unsigned) ((nb + kWarpsPerBlock - 1) / kWarpsPerBlock)),
+                               kWarpsPerBlock * 32, 0, stream>>>(gate_up, x_q8, x_q8_s, inter, 2 * inter);
+            if (!gemm_q8_quantized(L.down_q8, hh, inter, bb, mlp_out, "down_proj", err)) return false;
+        } else {
+            // the SwiGLU writes the down projection's fp16 operand (x16) itself: no fp32 `act` row buffer, no
+            // separate operand cast, and the down projection reads the same operands it read before
+            swiglu_f16_kernel<<<dim3((unsigned) bb, (unsigned) ((inter + kThreads - 1) / kThreads)), kThreads, 0,
+                                stream>>>(gate_up, x16, inter, 2 * inter);
+            if (!gemm16(L.down, hh, inter, x16, bb, mlp_out, "down_proj", err)) return false;
+        }
         grouped_conv_kernel<<<bb, kThreads, 0, stream>>>(mlp_out, delta2, L.mlp_base, lout, hh, ctaps, group,
                                                          B, 1);
         std::swap(lin, lout);
@@ -1683,11 +1959,16 @@ bool DFlash2Backend::Impl::propose(int32_t anchor_id, int64_t start_pos, const f
         topk_merge_kernel<<<(unsigned) slots, kMergeThreads, 0, stream>>>(part_ids, part_vals, kSelShards,
                                                                           top_k, cand_ids, cand_vals);
     }
-    if (!gemm(hproj, rank, hh, final_h + hh, slots, H, "hidden_projection", err)) return false;
+    if (!gemm_any(hproj, hproj_q8, rank, hh, final_h + hh, slots, H, "hidden_projection", err)) return false;
     pred_ids_kernel<<<(unsigned) ((slots * top_k + 127) / 128), 128, 0, stream>>>(cand_ids, anchor_id, slots,
                                                                                   top_k, pred_ids);
-    gather_rows_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(pred_cb, pred_ids, a_rows, rank);
-    gather_rows_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(succ_cb, cand_ids, b_rows, rank);
+    if (pred_cb_q8.valid()) {
+        gather_rows_q8_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(pred_cb_q8.q, pred_cb_q8.s, pred_ids, a_rows, rank);
+        gather_rows_q8_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(succ_cb_q8.q, succ_cb_q8.s, cand_ids, b_rows, rank);
+    } else {
+        gather_rows_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(pred_cb, pred_ids, a_rows, rank);
+        gather_rows_kernel<<<(unsigned) (slots * top_k), kThreads, 0, stream>>>(succ_cb, cand_ids, b_rows, rank);
+    }
     if (!cuda_ok(cudaGetLastError(), "selector kernels", err)) return false;
 
     // the selector's uniforms (host -> device, `slots` floats) and the walk itself, on the device

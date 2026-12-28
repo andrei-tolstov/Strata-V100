@@ -44,6 +44,7 @@ struct NcEngineOpts {
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true (--mtp-max-t N sets mtp_depth = N - 1)
     std::string dflash2_dir;            // --dflash2 DIR: optional DFlash2 block-diffusion drafter checkpoint dir
     int dflash2_block = 0;              // --dflash2-block N: block size override (0 = checkpoint default, 2..16)
+    std::string dflash2_q8;             // --dflash2-q8 all|proj|codebook|off: on-the-fly Q8_32 quantization of DFlash2 weights
     int spec = 0;                       // --spec N: max verify window size (0 = auto, 1 = disable spec, 2..16 = cap)
     double spec_min_p = 0.0;            // --spec-min-p F: confidence gate truncating draft tails (0.0 = off)
     int64_t spec_long_ctx = 0;          // --spec-long-ctx N: long-context switch / cap threshold (0 = off)
