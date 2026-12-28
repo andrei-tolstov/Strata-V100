@@ -6684,6 +6684,19 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 }
             };
             if (!impl_->run_segment(gl, tkey, tail_body, err)) return false;
+            if (impl_->df2_loaded) {
+                if (impl_->df2_tap_final >= 0) {
+                    float* dst = gl.d_df2_taps + (size_t)impl_->df2_tap_final * (size_t)impl_->df2_tap_stride * (size_t)H;
+                    nc_bf16_to_f32_copy(gl.d_final_h, dst, (int64_t)chunk * H, gl.stream);
+                }
+                if (!impl_->df2_defer_append) {
+                    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                    const int64_t chunk_pos0 = (int64_t)(cur_pos_ - chunk);
+                    if (!impl_->df2->append_features(gl.d_df2_taps, chunk, impl_->df2_tap_stride, chunk_pos0, err)) {
+                        return false;
+                    }
+                }
+            }
             done += chunk;
             for (int ci = 0; ci < chunk; ++ci) {
                 active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);

@@ -745,10 +745,29 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
+            if (std::getenv("STRATA_DECODE_TIMING") != nullptr &&
+                (st.dflash2_steps + st.mtp_steps + st.lookup_steps) > 0) {
+                std::fprintf(stderr,
+                             "[nc] hybrid draft (mode=%s): dflash2=%llu(%llu/%llu) mtp=%llu(%llu/%llu) "
+                             "suffix=%llu(%llu/%llu) chain=%llu(%llu/%llu) | "
+                             "dt_draft=%.1fms dt_run=%.1fms dt_commit=%.1fms\n",
+                             opts.hybrid_mode.c_str(),
+                             (unsigned long long)st.dflash2_steps, (unsigned long long)st.dflash2_accepted,
+                             (unsigned long long)st.dflash2_drafted,
+                             (unsigned long long)st.mtp_steps, (unsigned long long)st.mtp_accepted,
+                             (unsigned long long)st.mtp_drafted,
+                             (unsigned long long)st.lookup_steps, (unsigned long long)st.lookup_accepted,
+                             (unsigned long long)st.lookup_drafted,
+                             (unsigned long long)st.chain_steps, (unsigned long long)st.chain_accepted,
+                             (unsigned long long)st.chain_drafted,
+                             st.dt_draft_ms, st.dt_run_ms, st.dt_commit_ms);
+            }
+            const uint64_t total_spec_acc = st.mtp_accepted + st.dflash2_accepted + st.lookup_accepted + st.chain_accepted;
+            const uint64_t total_spec_drf = st.mtp_drafted + st.dflash2_drafted + st.lookup_drafted + st.chain_drafted;
             std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
                         gen_cnt, effective_prompt_tokens, pp_ms, tg_ms, finish,
-                        (unsigned long long)st.mtp_accepted,
-                        (unsigned long long)st.mtp_drafted,
+                        (unsigned long long)total_spec_acc,
+                        (unsigned long long)total_spec_drf,
                         reused,
                         (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                         (unsigned long long)st.total_expert_lookups);
