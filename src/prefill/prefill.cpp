@@ -2333,6 +2333,7 @@ void peer_had_signs(PeerPrefill& P) {
 bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
     Impl& m = *impl_;
     m.help_pp.reset();
+    helper_ = nullptr;
     if (helper == nullptr || helper == this || !split_help_env()) return true;
     const Impl& h = *helper->impl_;
     if (m.device < 0 || h.device < 0 || h.device == m.device || !mmq_plan().any) return true;
@@ -5919,6 +5920,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (nm.device >= 0 && nm.device != m.device && nm.R != nullptr && m.R != nullptr &&
                     T <= nm.T && (next_->force_chunk_ == 0 || T <= next_->force_chunk_)) {
                     if (split_p2p_state_ < 0) {
+                        // Drain any in-flight next-stage chunk before probing P2P on nm.device.
+                        if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                        next_err_.clear();
                         std::string why;
                         split_p2p_state_ = core::enable_p2p_pair(m.device, nm.device, why) ? 1 : 0;
                         if (split_p2p_state_ == 1)
@@ -5929,8 +5933,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                  "(STRATA_SPLIT_P2P: %s)\n", m.device, nm.device, why.c_str());
                     }
                     if (split_p2p_state_ == 1) {
-                        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                            err = std::string("prefill: the layer split's P2P hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                        const cudaError_t sync_err = cudaStreamSynchronize(m.cs);
+                        if (sync_err != cudaSuccess) {
+                            err = std::string("prefill: the layer split's P2P hand-off: ") + cudaGetErrorString(sync_err);
                             return false;
                         }
                         if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;

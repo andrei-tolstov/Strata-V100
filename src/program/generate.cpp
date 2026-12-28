@@ -5303,7 +5303,7 @@ int main(int argc, char** argv) {
         on = false;
 #endif
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
-        on = on && !o.mtp.empty() && o.spec >= 2 && o.batch == 0 && o.peer_device < 0 && !helpers_a && !o.adapt_async;
+        on = on && !o.mtp.empty() && o.dflash2.empty() && o.spec >= 2 && o.batch == 0 && o.peer_device < 0 && !helpers_a && !o.adapt_async;
         o.pipeline_windows = on ? 2 : 0;
         if (on)
             std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
@@ -18210,13 +18210,9 @@ int main(int argc, char** argv) {
                     if (chain_n > 0 && !chain_fixed) {
                         double p_prim = 1.0;
                         if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
-                            // Greedy DFlash2 fills dprob with 1.0 (point mass); approximate full-block pass
-                            // probability from EMA mean acceptance (sampled mode uses per-slot dprob[i] below).
-                            const double mean_acc = std::clamp(
-                                (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
-                                    (double) std::max(1, T - 1),
-                                0.0, 1.0);
-                            p_prim = std::pow(mean_acc, T - 1);
+                            // Greedy DFlash2 fills dprob with 1.0 (point mass); use the directly observed
+                            // full-block pass rate EMA (sampled mode uses per-slot dprob[i] below).
+                            p_prim = policy.primary_full_pass_rate(strata::spec::Drafter::DFlash2, T);
                         } else {
                             for (int i = 0; i < T - 1; ++i) p_prim *= dprob[(size_t) i];
                         }
@@ -18528,10 +18524,11 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
+                const bool done_after_round = eos || produced_n >= max_new;
                 // Observe the completed round BEFORE choosing next_primary: each drafter's round_ms pairs its own
                 // draft time (from the previous round) with this round's verify + commit time, avoiding cross-drafter
-                // timing contamination and off-by-one probe/stale counts.
-                if (timed_round && !eos) {
+                // timing contamination and off-by-one probe/stale counts. Skip the truncated final round (eos / max_new).
+                if (timed_round && !done_after_round) {
                     const double owned_round_ms =
                         prev_draft_ms + std::chrono::duration<double, std::milli>(tw2 - round0).count();
                     if (chain_n == 0)
@@ -18541,7 +18538,6 @@ int main(int argc, char** argv) {
                         policy.observe_chain(active_primary, T_mtp, chain_n, a, cm, owned_round_ms);
                 }
                 const strata::spec::Drafter next_primary = pick_next_primary(p + a + 1);
-                const bool done_after_round = eos || produced_n >= max_new;
                 bool drafted = true;
                 if (done_after_round) {
                     if (use_mtp) {
@@ -20027,10 +20023,11 @@ int main(int argc, char** argv) {
 #endif
             // DFlash2: no block has been proposed before the first window, so it holds one row (the token the prompt
             // path left); the block for the window after it is proposed at the end of this round.
-            if (active_primary == strata::spec::Drafter::DFlash2 && rounds == 0) T = 1;
+            const bool no_prior_draft = first_window || (active_primary == strata::spec::Drafter::DFlash2 && rounds == 0);
+            if (no_prior_draft) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
-            if (o.suffix_draft > 0 && !first_window) {
+            if (o.suffix_draft > 0 && !no_prior_draft) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!has_primary || sbuf[0] == drafts[0])) {
@@ -20045,7 +20042,7 @@ int main(int argc, char** argv) {
             T = std::min(T, room);
             // --lookup-chain: what followed an earlier occurrence of the context + the primary drafts, after them
             int chain_n = 0, cm = 0;
-            if (o.lookup_chain > 0 && has_primary && !first_window && !from_sfx && T < room) {
+            if (o.lookup_chain > 0 && has_primary && !no_prior_draft && !from_sfx && T < room) {
                 int csrc = -1;
                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -20054,13 +20051,9 @@ int main(int argc, char** argv) {
                 if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
                     double p_prim = 1.0;
                     if (active_primary == strata::spec::Drafter::DFlash2 && !d2_sampled) {
-                        // Greedy DFlash2 fills dprob with 1.0 (point mass); approximate full-block pass
-                        // probability from EMA mean acceptance (sampled mode uses per-slot dprob[i] below).
-                        const double mean_acc = std::clamp(
-                            (policy.primary_tokens(strata::spec::Drafter::DFlash2, T) - 1.0) /
-                                (double) std::max(1, T - 1),
-                            0.0, 1.0);
-                        p_prim = std::pow(mean_acc, T - 1);
+                        // Greedy DFlash2 fills dprob with 1.0 (point mass); use the directly observed
+                        // full-block pass rate EMA (sampled mode uses per-slot dprob[i] below).
+                        p_prim = policy.primary_full_pass_rate(strata::spec::Drafter::DFlash2, T);
                     } else {
                         for (int i = 0; i < T - 1; ++i) p_prim *= dprob[(size_t) i];
                     }
@@ -20069,7 +20062,7 @@ int main(int argc, char** argv) {
             }
             const int T_mtp = T;
             T += chain_n;
-            const bool timed_round = !first_window;
+            const bool timed_round = !no_prior_draft;
             ++window_hist[(size_t) T];
             if (p + T > o.max_context) {
                 std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);

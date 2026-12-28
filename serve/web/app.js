@@ -136,9 +136,10 @@ const pctText = (v, d = 0) => (v == null ? "–" : `${fmt(v, d)}%`);
 const reqPrefill = (r) => (r && r.prompt_ms > 0 ? Math.max(0, (r.prompt_tokens || 0) - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
 
 function sparkPaths(values, max) {
-  const v = (values || []).map((x) => (x == null ? 0 : x));
-  if (v.length < 2) return {line: "", area: ""};
-  const top = Math.max(max || 0, ...v, 1);
+  const raw = values || [];
+  if (raw.length < 2) return {line: "", area: ""};
+  const v = raw.map((x) => (typeof x === "number" && Number.isFinite(x) ? x : 0));
+  const top = Math.max(typeof max === "number" && Number.isFinite(max) ? max : 0, ...v, 1);
   const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
   const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
   return {line, area: `${line}L100,32L0,32Z`};
@@ -150,9 +151,11 @@ function sparkSvg(cls, path, tone) {
     ` vector-effect="non-scaling-stroke" d="${path.line}"/></svg>`;
 }
 function multiSparkSvg(cls, series, max) {
-  const flat = series.flatMap((s) => (s.values || []).map((x) => (x == null ? 0 : x)));
-  const top = Math.max(max || 0, ...flat, 1);
+  const finiteOf = (arr) => (arr || []).filter((x) => typeof x === "number" && Number.isFinite(x));
+  const flat = series.flatMap((s) => finiteOf(s.values));
+  const top = Math.max(typeof max === "number" && Number.isFinite(max) ? max : 0, ...flat, 1);
   const paths = series.map((s) => {
+    if (!finiteOf(s.values).length) return "";
     const p = sparkPaths(s.values, top);
     if (!p.line) return "";
     return `<g style="color:${s.color}">` +

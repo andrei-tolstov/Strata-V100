@@ -136,10 +136,10 @@ main { flex: 1; min-height: 0; display: flex; }
 .gpu-spark { display: block; width: 100%; height: 26px; color: var(--st-accent); overflow: visible; }
 .gpu-spark[data-tone="warn"] { color: var(--st-warn); }
 .gpu-spark[data-tone="info"] { color: var(--st-info); }
-.gpu-pcie { display: flex; justify-content: space-between; align-items: center; gap: var(--st-s-2); font-size: var(--st-fs-xs); color: var(--st-ink-muted);
+.gpu-pcie { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--st-s-2); font-size: var(--st-fs-xs); color: var(--st-ink-muted);
             font-variant-numeric: tabular-nums; padding-top: 2px; }
 .gpu-pcie b { color: var(--st-ink-soft); font-weight: var(--st-fw-bold); }
-.gpu-pcie__rates { display: inline-flex; align-items: center; gap: 4px; }
+.gpu-pcie__rates { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .gpu-pcie__dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; flex: none; }
 
 /* machine card */

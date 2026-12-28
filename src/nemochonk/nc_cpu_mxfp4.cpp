@@ -690,12 +690,16 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
 
 CpuMxfp4Pool::~CpuMxfp4Pool() {
     wait_groups_async();
-    stop_.store(true, std::memory_order_release);
+    stop_.store(true, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> lk(worker_mu_);
         epoch_.store((++epoch_seq_ << 16) | static_cast<uint64_t>(num_threads_ & 0xFFFF), std::memory_order_release);
     }
     worker_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(park_mu_);
+    }
+    park_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(async_mu_);
         async_epoch_.fetch_add(1, std::memory_order_release);
@@ -788,9 +792,9 @@ void CpuMxfp4Pool::set_active_threads(int n) {
     if (max_active_threads_.load(std::memory_order_acquire) == v) return;
     wait_groups_async();
     const int prev = max_active_threads_.exchange(v, std::memory_order_seq_cst);
-    if (v > prev && sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
-        std::lock_guard<std::mutex> lk(worker_mu_);
-        worker_cv_.notify_all();
+    if (v > prev && parked_workers_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(park_mu_);
+        park_cv_.notify_all();
     }
 }
 
@@ -799,13 +803,13 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     while (true) {
         if (tid >= max_active_threads_.load(std::memory_order_acquire)) {
             if (stop_.load(std::memory_order_acquire)) break;
-            std::unique_lock<std::mutex> lk(worker_mu_);
-            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-            worker_cv_.wait(lk, [&]() {
+            std::unique_lock<std::mutex> lk(park_mu_);
+            parked_workers_.fetch_add(1, std::memory_order_seq_cst);
+            park_cv_.wait(lk, [&]() {
                 return tid < max_active_threads_.load(std::memory_order_seq_cst) ||
                        stop_.load(std::memory_order_seq_cst);
             });
-            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+            parked_workers_.fetch_sub(1, std::memory_order_relaxed);
             if (stop_.load(std::memory_order_acquire)) break;
             // Do not overwrite `seen` with the current epoch here: the caller may already have
             // published a new decode epoch requiring this worker, while any older prefill epoch

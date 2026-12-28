@@ -242,6 +242,8 @@ struct NcxCpuExpertPool::Impl {
     int total_items = 0;
     alignas(64) std::atomic<uint32_t> wake_gen{0};
     std::atomic<int> sleepers{0};
+    alignas(64) std::atomic<uint32_t> park_gen{0};
+    std::atomic<int> parked{0};
     std::atomic<bool> stop{false};
     alignas(64) std::atomic<int> done{0};
 
@@ -381,20 +383,20 @@ struct NcxCpuExpertPool::Impl {
     void worker_main(int tidx) {
         uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
-            // Workers beyond the active count sleep immediately (no spin), so shrinking the pool
-            // during prefill costs zero CPU while decode can wake all workers instantly.
+            // Workers beyond the active count sleep immediately (no spin) on a dedicated park_gen,
+            // so submit() does not wake parked workers during prefill while decode wakes them instantly.
             if (tidx >= active_workers.load(std::memory_order_acquire)) {
-                sleepers.fetch_add(1, std::memory_order_seq_cst);
-                if (wake_gen.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_seq_cst))
-                    wake_gen.wait(seen, std::memory_order_seq_cst);
-                sleepers.fetch_sub(1, std::memory_order_seq_cst);
+                const uint32_t pg = park_gen.load(std::memory_order_acquire);
+                parked.fetch_add(1, std::memory_order_seq_cst);
+                if (tidx >= active_workers.load(std::memory_order_seq_cst) &&
+                    park_gen.load(std::memory_order_seq_cst) == pg &&
+                    !stop.load(std::memory_order_seq_cst))
+                    park_gen.wait(pg, std::memory_order_seq_cst);
+                parked.fetch_sub(1, std::memory_order_relaxed);
                 if (stop.load(std::memory_order_acquire)) return;
                 // Do not fast-forward `seen` if we are now active: a concurrent submit() may have
                 // already opened a batch with a newer wake_gen that this worker can help drain.
-                if (tidx >= active_workers.load(std::memory_order_acquire)) {
-                    seen = wake_gen.load(std::memory_order_acquire);
-                    continue;
-                }
+                if (tidx >= active_workers.load(std::memory_order_acquire)) continue;
             }
             // spin, then sleep on wake_gen
             auto t0 = std::chrono::steady_clock::now();
@@ -452,16 +454,22 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
     I.stop.store(true, std::memory_order_seq_cst);
     I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
     I.wake_gen.notify_all();
+    I.park_gen.fetch_add(1, std::memory_order_seq_cst);
+    I.park_gen.notify_all();
     for (auto& t : I.workers) t.join();
 }
 
 int NcxCpuExpertPool::threads() const { return p_->nthreads; }
 void NcxCpuExpertPool::set_active(int n) {
     Impl& I = *p_;
+    if (I.pending) I.finish();
     const int v = std::max(1, std::min(I.nthreads, n));
-    if (I.active_workers.exchange(v, std::memory_order_acq_rel) == v) return;
-    I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
-    if (I.sleepers.load(std::memory_order_seq_cst) > 0) I.wake_gen.notify_all();
+    const int prev = I.active_workers.exchange(v, std::memory_order_seq_cst);
+    if (prev == v) return;
+    if (v > prev) {
+        I.park_gen.fetch_add(1, std::memory_order_seq_cst);
+        if (I.parked.load(std::memory_order_seq_cst) > 0) I.park_gen.notify_all();
+    }
 }
 int NcxCpuExpertPool::active() const { return p_->active_workers.load(std::memory_order_acquire); }
 const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }

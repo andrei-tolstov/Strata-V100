@@ -216,6 +216,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_PF_WMMA_LEAN` | off | lean buffers on the direct WMMA plan: it stops allocating the MMQ-only prompt buffers the direct plan never reads. With `STRATA_PF_WMMA=1` on a dual V100-PCIE-16GB / UD-IQ3_XXS it read prompts **+4.0 % at 8K, +2.2 % at 32K, +1.7 % at 64K** (A-B-A-B, [NVIDIA_V100.md](NVIDIA_V100.md#the-fp16-prompt-expert-path-on-ud-iq3_xxs-2026-11-18)) |
 | `STRATA_PF_XMX` | off | grouped FP16 XMX GEMM for the A770 prompt path |
 | `STRATA_PF_XMX_GU_MAX` | 250 | mean rows per expert below which gate/up runs on XMX |
+| `STRATA_GDN_NORM_WARP` | off | opt-in sm_70 (Volta) warp-per-head GDN output norm kernel (4 heads/CTA, FP16 output) |
 
 ### Expert routing and the adaptive tier
 
@@ -332,6 +333,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_SSD_KEEPALIVE_WINDOW` | 60 | seconds after the last row request that the keepalive goes on |
 | `STRATA_READ_AHEAD` | engine default | read-ahead distance of the memory-mapped arena |
 | `STRATA_FILL_AHEAD` | on | advise the next pairs so their mapped reads overlap; `0` off |
+| `STRATA_EVICT_VRAM_PAGE_CACHE` | off | Linux opt-in: `madvise`/`posix_fadvise(DONTNEED)` on mmap pages of experts already resident in VRAM |
 
 ### KV cache and attention
 
@@ -636,6 +638,8 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_REFILL_SERIAL` | off | refill stage after stage, as 0.1.30 did |
 | `STRATA_LAYER_SPLIT_GATE` | off | debug: print the layer split's gate decisions |
 | `STRATA_LAYER_SPLIT_PROBE` | on | probe the links at start; `0` skips it |
+| `STRATA_PREFILL_HELP_P2P` | off | opt-in direct GPU-to-GPU peer copies (NVLink/P2P) for layer-split prompt helper |
+| `STRATA_SPLIT_P2P` | off | opt-in direct GPU-to-GPU residual hand-off (NVLink/P2P) between layer-split prefill stages |
 | `STRATA_GFX12_CHUNK` | 8192 | prompt chunk ceiling on gfx12; `0` keeps 8192 |
 | `STRATA_EARLY_REMOTE_CONTEXTS` | off | create every secondary context at start (WSL2 workaround) |
 | `STRATA_INPUT_ANCHOR_DEFER` | on | deferred anchor save; `0` = the synchronous save |

@@ -1,6 +1,6 @@
 # План тестирования и поиска максимальной скорости генерации (`DFlash2 + MTP + Suffix`)
 
-Документ описывает набор тестов и бенчмарков для валидации гибридного спекулятивного декодирования **`DFlash2 + MTP + Suffix`** в `Strata-V100` и систематического поиска конфигурации с максимальной скоростью генерации (`tok/s`) на **Tesla V100 32GB** (`192.168.50.38`).
+Документ описывает набор тестов и бенчмарков для валидации гибридного спекулятивного декодирования **`DFlash2 + MTP + Suffix`** в `Strata-V100` и систематического поиска конфигурации с максимальной скоростью генерации (`tok/s`) на **Tesla V100 32GB** (`<v100-host>`).
 
 ---
 
@@ -49,21 +49,21 @@
    ctest --test-dir build-v100 --output-on-failure \
      -R "dflash2_attention_test|dflash2_overflow_test|spec_verify_parity"
    ```
-3. **Greedy Bit-Exact Parity (CLI, `--temp 0`, 256+ токенов):**
-   - База: `--spec 1 --temp 0` (без драфтеров).
+3. **Greedy Bit-Exact Parity (CLI, `--temperature 0`, 256+ токенов):**
+   - База: `--spec 1 --temperature 0` (без драфтеров).
    - Сравнить выход бит-в-бит с:
-     - `--dflash2 <D2> --mtp <MTP> --spec 8 --suffix-draft 3 --lookup-chain 2 --hybrid-mode auto --temp 0`
+     - `--dflash2 <D2> --mtp <MTP> --spec 8 --suffix-draft 3 --lookup-chain 2 --hybrid-mode auto --temperature 0`
      - `--hybrid-mode dflash2`, `--hybrid-mode mtp`, `--hybrid-mode long-ctx --spec-long-ctx 128`
    - Критерий: 100% совпадение всех токенов, `0` ошибок `dflash2: append_features at position ...`.
 4. **Forced-Switch Stress Test (`STRATA_HYBRID_ALTERNATE=1`):**
    - Запуск с `STRATA_HYBRID_ALTERNATE=1` (принудительное чередование `DFlash2 ↔ MTP` каждый раунд) на 256+ токенах в CLI и в `--serve` (минимум 2 хода диалога с resume из conversation cache и `merged` первым окном).
    - Критерий: 100% битовое совпадение с greedy baseline и стабильный acceptance rate у обоих драфтеров.
 5. **Stochastic Sampling Parity:**
-   - Прогон с `--temp 0.7`, `STRATA_SPEC_COUPLED=1`, `STRATA_SPEC_PROB=1`, `STRATA_HYBRID_ALTERNATE=1`.
+   - Прогон с `--temperature 0.7`, `STRATA_SPEC_COUPLED=1`, `STRATA_SPEC_PROB=1`, `STRATA_HYBRID_ALTERNATE=1`.
    - Критерий: отсутствие `NaN`, ошибок CUDA и деградации acceptance.
 6. **Регрессия протокола `--serve`:**
    ```bash
-   python3 -m unittest serve/test_server.py
+   python3 -m unittest serve.test_server
    ```
 
 ---
@@ -110,7 +110,7 @@
 ### 3.2. Порог уверенности (`--spec-min-p`)
 Обрезает «хвост» неуверенных драфтов до запуска `ver.run(...)`, экономя время верификации и CPU/PCIe-экспертов.
 - Перебрать: `--spec-min-p` ∈ `{0.0, 0.25, 0.40, 0.50, 0.65, 0.75}`.
-- Проверить отдельно для greedy (`--temp 0`) и sampled (`--temp 0.7`, `STRATA_SPEC_COUPLED=1`, `STRATA_SPEC_PROB=1`).
+- Проверить отдельно для greedy (`--temperature 0`) и sampled (`--temperature 0.7`, `STRATA_SPEC_COUPLED=1`, `STRATA_SPEC_PROB=1`).
 - *Примечание:* в greedy DFlash2 вероятности слотов равны `1.0`, поэтому `--spec-min-p` влияет на DFlash2 только в sampled-режиме (`STRATA_SPEC_COUPLED=1`), а на MTP — всегда.
 
 ### 3.3. Тюнинг Suffix и Lookup-Chain (`--suffix-draft`, `--lookup-chain`, `--lookup-chain-min`)
@@ -138,7 +138,7 @@
 - **Ключевой вопрос эксперимента:** перевешивает ли рост acceptance от гибрида потерю ~1.3 GiB VRAM под эксперты на конкретной квантизации модели (Q2_0 / IQ3_S / Q4)?
 
 ### 3.7. Режимы семплинга и `--serve`
-- Прогнать лучший пресет из пп. 3.1–3.6 в `--serve` через `bench/run_dflash2_bench.py --suite short`:
+- Прогнать лучший пресет из пп. 3.1–3.6 в `--serve` через `bench/run_v100_bench.py` (или OpenAI-совместимые HTTP-запросы к `--serve`):
   - Greedy: `temperature=0`
   - Sampled: `temperature=0.7, top_p=0.95` с `STRATA_SPEC_COUPLED=1 STRATA_SPEC_PROB=1`
 - Прогнать мульти-турн диалог (3–5 ходов с включённым conversation cache) и убедиться, что `hybrid draft` не деградирует после resume (где DFlash2 сбрасывает кольцо, а MTP восстанавливает K/V — здесь гибрид должен дать дополнительное преимущество на первых раундах после resume!).

@@ -2337,8 +2337,9 @@ uint64_t FileExpertSource::evict_vram_resident_page_cache(
     if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = 0;
 #if defined(__linux__)
     if (unmapped_) return 0;
-    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
-    if (page == 0) return 0;
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0 || (ps & (ps - 1)) != 0) return 0;
+    const uint64_t page = (uint64_t) ps;
 
     struct Range {
         int fd;
@@ -2393,14 +2394,17 @@ uint64_t FileExpertSource::evict_vram_resident_page_cache(
         const uint64_t b = (r.off + r.len) & ~(page - 1);
         if (b <= a) continue;
         const uint64_t len = b - a;
+        bool ok_any = false;
         if (r.base != nullptr) {
-            (void) madvise((void*) (r.base + (size_t) a), (size_t) len, MADV_DONTNEED);
+            if (madvise((void*) (r.base + (size_t) a), (size_t) len, MADV_DONTNEED) == 0) ok_any = true;
         }
         if (r.fd >= 0) {
-            (void) posix_fadvise(r.fd, (off_t) a, (off_t) len, POSIX_FADV_DONTNEED);
+            if (posix_fadvise(r.fd, (off_t) a, (off_t) len, POSIX_FADV_DONTNEED) == 0) ok_any = true;
         }
-        released += len;
-        ++n_ranges;
+        if (ok_any) {
+            released += len;
+            ++n_ranges;
+        }
     }
     if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = n_ranges;
     return released;

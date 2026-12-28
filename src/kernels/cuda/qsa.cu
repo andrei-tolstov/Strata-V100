@@ -651,6 +651,7 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
                      const QsaShapes& s, void* stream, const KvHostPools* host) {
     validate(s, "kv_append_steps");
     if (n_tokens <= 0) return;
+    if (step_stride < 0 || cur_stride < 0) fail("kv_append_steps: negative stride");
     if (steps == nullptr) fail("kv_append_steps: steps is null");
     if (n_tokens == 1) {
         kv_append_step(k_pool, v_pool, page_table, steps, kcur, vcur, s, stream, host);

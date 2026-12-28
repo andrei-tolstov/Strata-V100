@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -123,6 +124,8 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 }  // namespace
 
 bool enable_p2p_pair(int a, int b, std::string& why) {
+    static std::mutex p2p_mu;
+    std::lock_guard<std::mutex> lk(p2p_mu);
     why.clear();
     if (a == b) { why = "same CUDA device"; return false; }
     if (a < 0 || b < 0) { why = "invalid CUDA device"; return false; }

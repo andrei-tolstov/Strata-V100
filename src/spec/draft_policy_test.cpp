@@ -217,6 +217,64 @@ int main() {
         check(p.choose_primary(5, 4, true, true) == Drafter::DFlash2,
               "hybrid: observe_chain satisfies initial probing and picks faster primary");
     }
+    {
+        // Regression: stale re-probe must NOT flip the hysteresis leader to a slower drafter.
+        using strata::spec::Drafter;
+        DraftPolicy p(8, 0.03);
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::DFlash2, 8, 4, 0, 25.0);  // 5 / 25 = 0.200 tok/ms
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::Mtp, 4, 3, 0, 20.2);      // 4 / 20.2 = 0.198 tok/ms (within 3%)
+        check(p.choose_primary(8, 4, true, true) == Drafter::DFlash2,
+              "hybrid hysteresis: faster DFlash2 leads after probing");
+        bool reprobed = false;
+        for (int i = 0; i < 70; ++i) {
+            const Drafter d = p.choose_primary(8, 4, true, true);
+            if (d == Drafter::Mtp) {
+                reprobed = true;
+                p.observe(Drafter::Mtp, 4, 3, 0, 20.2);  // still slower than DFlash2
+                break;
+            }
+            p.observe(Drafter::DFlash2, 8, 4, 0, 25.0);
+        }
+        check(reprobed, "hybrid hysteresis: stale MTP is re-probed");
+        check(p.choose_primary(8, 4, true, true) == Drafter::DFlash2,
+              "hybrid hysteresis: single stale re-probe does not hand hysteresis to slower MTP");
+    }
+    {
+        // Regression: warmup EMA prevents a single round-0 graph-capture spike from dominating after 4 probes.
+        using strata::spec::Drafter;
+        DraftPolicy p(8, 0.03);
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::DFlash2, 8, 4, 0, 25.0);  // 5 / 25 = 0.20 tok/ms
+        p.observe(Drafter::Mtp, 4, 3, 0, 40.0);                                  // 1st probe: graph-capture spike
+        for (int i = 0; i < 3; ++i) p.observe(Drafter::Mtp, 4, 3, 0, 10.0);      // steady: 4 / 10 = 0.40 -> avg ms = 17.5 -> 0.228 > 0.20*1.03
+        check(p.choose_primary(8, 4, true, true) == Drafter::Mtp,
+              "hybrid warmup EMA: faster steady MTP beats DFlash2 despite 1st-round capture spike");
+    }
+    {
+        // Edge cases: both unavailable, both stale after Lookup stretch, symmetric DFlash2 re-probe, reverse shift,
+        // round_ms <= 0 safety, and primary_full_pass_rate.
+        using strata::spec::Drafter;
+        DraftPolicy p(8);
+        check(p.choose_primary(8, 4, false, false) == Drafter::Mtp,
+              "hybrid edge: both unavailable falls back to MTP");
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::DFlash2, 8, 1, 0, 25.0);  // 2 / 25 = 0.08
+        for (int i = 0; i < 4; ++i) p.observe(Drafter::Mtp, 4, 3, 0, 20.0);      // 4 / 20 = 0.20
+        check(p.choose_primary(8, 4, true, true) == Drafter::Mtp,
+              "hybrid edge: faster MTP wins after probing");
+        // Both go stale during a long Lookup stretch -> picks least recently used (DFlash2).
+        for (int i = 0; i < 70; ++i) p.observe(Drafter::Lookup, 6, 5, 30, 22.0);
+        check(p.choose_primary(8, 4, true, true) == Drafter::DFlash2,
+              "hybrid edge: when both stale, picks least recently used drafter");
+        p.observe(Drafter::DFlash2, 8, 1, 0, 0.0);  // round_ms <= 0 must not corrupt EMA
+        check(p.choose_primary(8, 4, true, true) == Drafter::Mtp,
+              "hybrid edge: stale MTP picked next and round_ms <= 0 does not break arbitration");
+        p.observe(Drafter::Mtp, 4, 3, 0, 20.0);     // satisfy the stale MTP re-probe
+        // Reverse shift MTP -> DFlash2
+        for (int i = 0; i < 40; ++i) p.observe(Drafter::DFlash2, 8, 7, 0, 20.0);  // 8 / 20 = 0.40
+        check(p.choose_primary(8, 4, true, true) == Drafter::DFlash2,
+              "hybrid edge: reverse regime shift switches back to DFlash2");
+        check(p.primary_full_pass_rate(Drafter::DFlash2, 8) > 0.7,
+              "hybrid edge: primary_full_pass_rate tracks full-block acceptance directly");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

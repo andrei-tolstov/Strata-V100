@@ -2021,12 +2021,14 @@ static bool gdn_out_norm_volta_enabled() {
     thread_local int cached_dev = -1;
     thread_local bool volta = false;
     int dev;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     if (dev != cached_dev) {
         int major, minor;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
+        }
         cached_dev = dev;
         volta = major == 7 && minor == 0;
     }

@@ -136,6 +136,9 @@ private:
     std::atomic<int> sleeping_workers_{0};
     std::mutex worker_mu_;
     std::condition_variable worker_cv_;
+    std::atomic<int> parked_workers_{0};
+    std::mutex park_mu_;
+    std::condition_variable park_cv_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;

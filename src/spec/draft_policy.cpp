@@ -99,6 +99,27 @@ double DraftPolicy::primary_tokens(Drafter primary, int t) const {
     return primary == Drafter::DFlash2 ? dflash2_tokens(t) : mtp_tokens(t);
 }
 
+double DraftPolicy::primary_full_pass_rate(Drafter primary, int t) const {
+    t = std::clamp(t, 1, kMaxT);
+    if (t <= 1) return 1.0;
+    const auto& fp = (primary == Drafter::DFlash2) ? d2_full_ : mtp_full_;
+    const auto& fn = (primary == Drafter::DFlash2) ? d2_full_n_ : mtp_full_n_;
+    if (fn[t] > 0.0) return std::clamp(fp[t], 0.0, 1.0);
+    return 0.5;
+}
+
+void DraftPolicy::update_leader_primary() {
+    if (d2_rounds_ < kDrafterProbes || mtp_rounds_ < kDrafterProbes) return;
+    if (d2_avg_ms_n_ <= 0.0 || d2_avg_ms_ <= 0.0 || mtp_avg_ms_n_ <= 0.0 || mtp_avg_ms_ <= 0.0) return;
+    const double rate_d2 = d2_avg_tok_ / d2_avg_ms_;
+    const double rate_mtp = mtp_avg_tok_ / mtp_avg_ms_;
+    if (last_primary_ == Drafter::DFlash2) {
+        if (rate_mtp > rate_d2 * (1.0 + margin_)) last_primary_ = Drafter::Mtp;
+    } else {
+        if (rate_d2 > rate_mtp * (1.0 + margin_)) last_primary_ = Drafter::DFlash2;
+    }
+}
+
 Drafter DraftPolicy::choose_primary(int t_d2, int t_mtp, bool d2_avail, bool mtp_avail) const {
     if (d2_avail && !mtp_avail) return Drafter::DFlash2;
     if (!d2_avail && mtp_avail) return Drafter::Mtp;
@@ -185,28 +206,46 @@ void DraftPolicy::observe(Drafter src, int t, int accepted, int match, double ro
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else if (src == Drafter::DFlash2) {
         const double got = accepted + 1.0;
-        d2_tok_[t] = d2_n_[t] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t] + kTokAlpha * got : got;
+        const double at_t = std::max(kTokAlpha, 1.0 / (d2_n_[t] + 1.0));
+        d2_tok_[t] = d2_n_[t] > 0 ? (1.0 - at_t) * d2_tok_[t] + at_t * got : got;
         d2_n_[t] += 1.0;
-        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - kTokAlpha) * d2_avg_tok_ + kTokAlpha * got : got;
+        if (t > 1) {
+            const double fp = accepted >= t - 1 ? 1.0 : 0.0;
+            const double af = std::max(kTokAlpha, 1.0 / (d2_full_n_[t] + 1.0));
+            d2_full_[t] = d2_full_n_[t] > 0 ? (1.0 - af) * d2_full_[t] + af * fp : fp;
+            d2_full_n_[t] += 1.0;
+        }
+        const double at = std::max(kTokAlpha, 1.0 / (d2_rounds_ + 1.0));
+        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - at) * d2_avg_tok_ + at * got : got;
         if (round_ms > 0) {
-            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * d2_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            const double am = std::max(kCostAlpha, 1.0 / (d2_avg_ms_n_ + 1.0));
+            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - am) * d2_avg_ms_ + am * round_ms : round_ms;
             d2_avg_ms_n_ += 1.0;
         }
         d2_rounds_ += 1.0;
         d2_last_used_ = rounds_;
-        last_primary_ = Drafter::DFlash2;
+        update_leader_primary();
     } else {
         const double got = accepted + 1.0;
-        mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
+        const double at_t = std::max(kTokAlpha, 1.0 / (mtp_n_[t] + 1.0));
+        mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - at_t) * mtp_tok_[t] + at_t * got : got;
         mtp_n_[t] += 1.0;
-        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - kTokAlpha) * mtp_avg_tok_ + kTokAlpha * got : got;
+        if (t > 1) {
+            const double fp = accepted >= t - 1 ? 1.0 : 0.0;
+            const double af = std::max(kTokAlpha, 1.0 / (mtp_full_n_[t] + 1.0));
+            mtp_full_[t] = mtp_full_n_[t] > 0 ? (1.0 - af) * mtp_full_[t] + af * fp : fp;
+            mtp_full_n_[t] += 1.0;
+        }
+        const double at = std::max(kTokAlpha, 1.0 / (mtp_rounds_ + 1.0));
+        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - at) * mtp_avg_tok_ + at * got : got;
         if (round_ms > 0) {
-            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * mtp_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            const double am = std::max(kCostAlpha, 1.0 / (mtp_avg_ms_n_ + 1.0));
+            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - am) * mtp_avg_ms_ + am * round_ms : round_ms;
             mtp_avg_ms_n_ += 1.0;
         }
         mtp_rounds_ += 1.0;
         mtp_last_used_ = rounds_;
-        last_primary_ = Drafter::Mtp;
+        update_leader_primary();
     }
 }
 
@@ -276,27 +315,45 @@ void DraftPolicy::observe_chain(Drafter primary, int t_primary, int k, int accep
     const double got = prim_acc + 1.0;
     const double full_got = accepted + 1.0;
     if (primary == Drafter::DFlash2) {
-        d2_tok_[t_primary] = d2_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * d2_tok_[t_primary] + kTokAlpha * got : got;
+        const double at_t = std::max(kTokAlpha, 1.0 / (d2_n_[t_primary] + 1.0));
+        d2_tok_[t_primary] = d2_n_[t_primary] > 0 ? (1.0 - at_t) * d2_tok_[t_primary] + at_t * got : got;
         d2_n_[t_primary] += 1.0;
-        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - kTokAlpha) * d2_avg_tok_ + kTokAlpha * full_got : full_got;
+        if (t_primary > 1) {
+            const double fp = accepted >= t_primary - 1 ? 1.0 : 0.0;
+            const double af = std::max(kTokAlpha, 1.0 / (d2_full_n_[t_primary] + 1.0));
+            d2_full_[t_primary] = d2_full_n_[t_primary] > 0 ? (1.0 - af) * d2_full_[t_primary] + af * fp : fp;
+            d2_full_n_[t_primary] += 1.0;
+        }
+        const double at = std::max(kTokAlpha, 1.0 / (d2_rounds_ + 1.0));
+        d2_avg_tok_ = d2_rounds_ > 0 ? (1.0 - at) * d2_avg_tok_ + at * full_got : full_got;
         if (round_ms > 0) {
-            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * d2_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            const double am = std::max(kCostAlpha, 1.0 / (d2_avg_ms_n_ + 1.0));
+            d2_avg_ms_ = d2_avg_ms_n_ > 0 ? (1.0 - am) * d2_avg_ms_ + am * round_ms : round_ms;
             d2_avg_ms_n_ += 1.0;
         }
         d2_rounds_ += 1.0;
         d2_last_used_ = rounds_;
-        last_primary_ = Drafter::DFlash2;
+        update_leader_primary();
     } else {
-        mtp_tok_[t_primary] = mtp_n_[t_primary] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_primary] + kTokAlpha * got : got;
+        const double at_t = std::max(kTokAlpha, 1.0 / (mtp_n_[t_primary] + 1.0));
+        mtp_tok_[t_primary] = mtp_n_[t_primary] > 0 ? (1.0 - at_t) * mtp_tok_[t_primary] + at_t * got : got;
         mtp_n_[t_primary] += 1.0;
-        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - kTokAlpha) * mtp_avg_tok_ + kTokAlpha * full_got : full_got;
+        if (t_primary > 1) {
+            const double fp = accepted >= t_primary - 1 ? 1.0 : 0.0;
+            const double af = std::max(kTokAlpha, 1.0 / (mtp_full_n_[t_primary] + 1.0));
+            mtp_full_[t_primary] = mtp_full_n_[t_primary] > 0 ? (1.0 - af) * mtp_full_[t_primary] + af * fp : fp;
+            mtp_full_n_[t_primary] += 1.0;
+        }
+        const double at = std::max(kTokAlpha, 1.0 / (mtp_rounds_ + 1.0));
+        mtp_avg_tok_ = mtp_rounds_ > 0 ? (1.0 - at) * mtp_avg_tok_ + at * full_got : full_got;
         if (round_ms > 0) {
-            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - kCostAlpha) * mtp_avg_ms_ + kCostAlpha * round_ms : round_ms;
+            const double am = std::max(kCostAlpha, 1.0 / (mtp_avg_ms_n_ + 1.0));
+            mtp_avg_ms_ = mtp_avg_ms_n_ > 0 ? (1.0 - am) * mtp_avg_ms_ + am * round_ms : round_ms;
             mtp_avg_ms_n_ += 1.0;
         }
         mtp_rounds_ += 1.0;
         mtp_last_used_ = rounds_;
-        last_primary_ = Drafter::Mtp;
+        update_leader_primary();
     }
     if (accepted < t_primary - 1) return;   // the chain was never reached: it says nothing about the lookup
     const int b = bucket(match), ok = accepted - (t_primary - 1);

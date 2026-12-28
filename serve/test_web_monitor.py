@@ -25,9 +25,9 @@ class WebMonitorGpuCards(unittest.TestCase):
     def setUpClass(cls):
         src = APP.read_text(encoding="utf-8")
         cls.helpers = slice_between(src, "const esc =", "const store =")
-        cls.pct = slice_between(src, "const pctText =", "// the prompt reading speed")
+        cls.pct = slice_between(src, "const pctText =", "const reqPrefill =")
         cls.sparks = slice_between(src, "function sparkPaths", "function spark(")
-        cls.gpu_cards = slice_between(src, "function gpuCards", "// ---- the machine card")
+        cls.gpu_cards = slice_between(src, "function gpuCards", "const lastOf =")
 
     def render_cards(self, hw: dict, history: dict, static: dict) -> str:
         js = (
@@ -84,6 +84,54 @@ class WebMonitorGpuCards(unittest.TestCase):
         sparks = re.findall(r'<svg class="gpu-spark"[^>]*>(.*?)</svg>', html, flags=re.S)
         self.assertEqual(len(sparks), 5)
         self.assertEqual(sparks[-1], "")
+
+    def test_pcie_sparkline_skips_all_null_series_and_handles_asymmetric_tx_and_multi_gpu(self):
+        # All-null series of length >= 2 must render empty SVG instead of flat zero lines
+        hw_null = {"gpus": [{
+            "index": 0, "util": 0, "mem_used": 0, "mem_total": 32 << 30,
+            "temp": 40, "power": 50, "power_limit": 250,
+            "pcie_gen": 1, "pcie_gen_max": 3, "pcie_width": 16,
+            "pcie_rx_mb": None, "pcie_tx_mb": None,
+        }]}
+        html_null = self.render_cards(
+            hw_null,
+            {"gpu0_pcie_rx_mb": [None, None, None], "gpu0_pcie_tx_mb": [None, None]},
+            {"gpu_name": "GPU"},
+        )
+        self.assertIn("idle Gen1", html_null)
+        sparks_null = re.findall(r'<svg class="gpu-spark"[^>]*>(.*?)</svg>', html_null, flags=re.S)
+        self.assertEqual(sparks_null[-1], "")
+
+        # Multi-GPU isolation + tx > rx shared scale + asymmetric single series
+        hw_multi = {"gpus": [
+            {
+                "index": 0, "util": 10, "mem_used": 1 << 30, "mem_total": 32 << 30,
+                "temp": 45, "power": 80, "power_limit": 250,
+                "pcie_gen": 3, "pcie_gen_max": 3, "pcie_width": 16,
+                "pcie_rx_mb": 25.0, "pcie_tx_mb": 100.0,
+            },
+            {
+                "index": 1, "util": 20, "mem_used": 2 << 30, "mem_total": 32 << 30,
+                "temp": 50, "power": 90, "power_limit": 250,
+                "pcie_gen": 3, "pcie_gen_max": 3, "pcie_width": 16,
+                "pcie_rx_mb": 50.0, "pcie_tx_mb": None,
+            },
+        ]}
+        history_multi = {
+            "gpu0_pcie_rx_mb": [0, 25],
+            "gpu0_pcie_tx_mb": [0, 100],
+            "gpu1_pcie_rx_mb": [0, 50],
+            "gpu1_pcie_tx_mb": [None, None],
+        }
+        html_multi = self.render_cards(hw_multi, history_multi, {"gpu_name": "V100-A + V100-B"})
+        sparks_multi = re.findall(r'<svg class="gpu-spark"[^>]*>.*?</svg>', html_multi, flags=re.S)
+        self.assertEqual(len(sparks_multi), 10)  # 5 per GPU
+        # GPU 0: max(25, 100) = 100 -> rx peaks at 30 - 6.5 = 23.50, tx peaks at 4.00
+        g0_lines = re.findall(r'<path class="line"[^>]*d="([^"]+)"', sparks_multi[4])
+        self.assertEqual(g0_lines, ["M0.00,30.00L100.00,23.50", "M0.00,30.00L100.00,4.00"])
+        # GPU 1: only rx has finite values -> 1 path peaking at 4.00
+        g1_lines = re.findall(r'<path class="line"[^>]*d="([^"]+)"', sparks_multi[9])
+        self.assertEqual(g1_lines, ["M0.00,30.00L100.00,4.00"])
 
 
 if __name__ == "__main__":

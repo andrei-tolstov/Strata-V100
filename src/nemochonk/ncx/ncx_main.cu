@@ -2302,8 +2302,10 @@ void Engine::setup_experts() {
                     cpu_threads_prefill = std::max(1, thr - 2);
                 }
             }
-            if (const char* v = std::getenv("NCX_CPU_THREADS_PREFILL"))
-                cpu_threads_prefill = std::max(1, std::min(thr, std::atoi(v)));
+            if (const char* v = std::getenv("NCX_CPU_THREADS_PREFILL")) {
+                const int parsed = std::atoi(v);
+                if (parsed > 0) cpu_threads_prefill = std::min(thr, parsed);
+            }
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign(cpu_t * LAT, 0);
@@ -2793,7 +2795,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
-    if (cpool) cpool->set_active(cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads());
+    if (cpool && n_tokens > 8) cpool->set_active(cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads());
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }

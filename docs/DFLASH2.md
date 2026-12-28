@@ -98,10 +98,11 @@ They do not change the draft algorithm or the FP32 accumulation rules.
 
 - This path requires the native Flash-Next target and its output projection.
 - Use one request at a time. Batch slots are not supported by this draft path.
-- `--dflash2` can be combined with `--mtp` in serial mode (`--batch 1`,
-  `--pipeline-windows 0` or `1`) for hybrid `DFlash2 + MTP + Suffix`
-  speculative decoding (see below). `--batch-mtp`, `--batch >= 2`, and
-  `--loop-adapter` remain unsupported with `--dflash2`.
+- `--dflash2` can be combined with `--mtp` in serial mode (without `--batch` /
+  `--batch 0`, `--pipeline-windows 0` or `1`) for hybrid `DFlash2 + MTP + Suffix`
+  speculative decoding (see below). `--batch-mtp`, `--batch >= 1` (with
+  `--spec-long-ctx`), `--batch >= 2`, and `--loop-adapter` remain unsupported
+  with `--dflash2`.
 - `--pipeline-windows 2` uses an MTP-specific, teacher-forced draft chain.
   DFlash2 does not use that chain. An incompatible combination fails at startup.
 - A layer split can capture the required features on both cards. Accepted
@@ -125,7 +126,8 @@ approved model and pipeline settings after the test.
 ## Hybrid DFlash2 + MTP + Suffix
 
 `--dflash2 DIR` and `--mtp DIR` can be loaded together in one process (both CLI
-and `--serve` with `--batch 1`) alongside `--suffix-draft` and `--lookup-chain`.
+and `--serve` in serial mode, without `--batch` / `--batch 0`) alongside
+`--suffix-draft` and `--lookup-chain`.
 
 ### Arbitration (`--hybrid-mode`)
 

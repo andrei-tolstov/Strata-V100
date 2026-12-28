@@ -59,11 +59,14 @@ public:
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
     double cost_ms(Drafter src, int t) const;
     double primary_tokens(Drafter primary, int t) const;
+    /// Measured EMA probability that all (t - 1) drafts of `primary` at window size `t` are accepted.
+    double primary_full_pass_rate(Drafter primary, int t) const;
 
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
     double dflash2_tokens(int t) const;
+    void update_leader_primary();
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
     bool stale_for(Drafter src, int t) const;
     double cost_n_for(Drafter src, int t) const;
@@ -77,6 +80,8 @@ private:
     std::array<double, kMaxT + 1> d2_cost_{}, d2_cost_n_{};      // DFlash2 round ms by window size
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};          // tokens committed by MTP windows of that size
     std::array<double, kMaxT + 1> d2_tok_{}, d2_n_{};            // tokens committed by DFlash2 windows of that size
+    std::array<double, kMaxT + 1> d2_full_{}, d2_full_n_{};      // full-block pass rate EMA for DFlash2 windows
+    std::array<double, kMaxT + 1> mtp_full_{}, mtp_full_n_{};    // full-block pass rate EMA for MTP windows
     std::array<double, kBuckets> ok_{}, bad_{};                  // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};                // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                          // rounds observed so far
@@ -84,7 +89,7 @@ private:
     double mtp_last_used_ = 0, d2_last_used_ = 0;                // round at which each primary drafter was last used
     double mtp_avg_tok_ = 0, mtp_avg_ms_ = 0, mtp_avg_ms_n_ = 0; // aggregate EMA across all window sizes (for --spec-min-p)
     double d2_avg_tok_ = 0, d2_avg_ms_ = 0, d2_avg_ms_n_ = 0;    // aggregate EMA across all window sizes (for --spec-min-p)
-    Drafter last_primary_ = Drafter::DFlash2;
+    Drafter last_primary_ = Drafter::DFlash2;                    // current hysteresis leader (not overwritten by stale re-probe)
     std::array<double, kMaxT + 1> last_{};                       // round at which each size was last measured (shared)
     std::array<double, kMaxT + 1> mtp_last_{};                   // round at which each MTP size was last measured
     std::array<double, kMaxT + 1> d2_last_{};                    // round at which each DFlash2 size was last measured
