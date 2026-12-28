@@ -341,8 +341,12 @@ bool read_geometry(const std::string& dir, const DFlash2Config& cfg, Geom& g, st
             return bad("unsupported draft layer_type '" + t.str + "' (expected 'sliding_attention' or 'full_attention')");
         }
     }
-    if (!flag(&root, "use_sliding_window", b) || (any_sliding && !b))
-        return bad("'use_sliding_window' must be true when any draft layer uses sliding_attention");
+    if (any_sliding) {
+        if (!flag(&root, "use_sliding_window", b) || !b)
+            return bad("'use_sliding_window' must be true when any draft layer uses sliding_attention");
+    } else if (const JVal* usw = root.find("use_sliding_window")) {
+        if (usw->kind != JVal::Bool) return bad("'use_sliding_window' is not a bool");
+    }
 
     g.no_rope.assign((size_t) g.layers, false);
     if (const JVal* nrl = root.find("no_rope_layers")) {

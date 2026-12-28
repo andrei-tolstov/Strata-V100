@@ -764,7 +764,7 @@ struct NcEngine::Impl {
     bool defer_final_sync = false;  // MTP / DFlash2 verify: forward_tokens leaves the last stream sync to the caller
 
     // DFlash2 block-diffusion drafter state (hosted on gl = gpus.back())
-    strata::core::DFlash2Backend df2;
+    std::unique_ptr<strata::core::DFlash2Backend> df2;
     bool df2_loaded = false;
     bool df2_defer_append = false;
     uint64_t hybrid_alt_step = 0;
@@ -4137,6 +4137,15 @@ void NcEngine::unload() {
     impl_->gdp_states.clear();
     impl_->dsa_caches.clear();
     impl_->mtp = MtpWeights{};
+    impl_->df2.reset();
+    impl_->df2_loaded = false;
+    impl_->df2_defer_append = false;
+    impl_->df2_n_taps = 0;
+    impl_->df2_tap_stride = 0;
+    impl_->df2_tap_for_next_block.clear();
+    impl_->df2_tap_final = -1;
+    impl_->df2_head_ctx = {};
+    impl_->hybrid_alt_step = 0;
     impl_->tok_emb_raw.reset();
     impl_->tok_emb_f32_tmp.clear();
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
@@ -4318,10 +4327,10 @@ static bool nc_parse_dflash2_config(const std::string& dir, int block_override, 
         }
         out.block_size = (int)n;
     }
-    if (block_override >= 2) {
-        if (block_override > strata::core::kDFlash2MaxSlots + 1) {
-            err = "dflash2: --dflash2-block (" + std::to_string(block_override) + ") exceeds max " +
-                  std::to_string(strata::core::kDFlash2MaxSlots + 1);
+    if (block_override != 0) {
+        if (block_override < 2 || block_override > strata::core::kDFlash2MaxSlots + 1) {
+            err = "dflash2: --dflash2-block (" + std::to_string(block_override) + ") must be in [2, " +
+                  std::to_string(strata::core::kDFlash2MaxSlots + 1) + "]";
             return false;
         }
         out.block_size = block_override;
@@ -4425,15 +4434,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (use_df2) {
         if (!nc_parse_dflash2_config(opts.dflash2_dir, opts.dflash2_block, cfg_, df2_cfg, err)) return false;
     }
-    {
-        int max_win = 0;
-        if (use_df2) max_win = std::max(max_win, df2_cfg.block_size);
-        if (opts.load_mtp && cfg_.has_mtp) max_win = std::max(max_win, std::clamp(opts.mtp_depth + 1, 2, 6));
-        if (opts.lookup_min_match > 0) max_win = std::max(max_win, std::clamp(opts.lookup_max_t + 1, 2, 8));
-        if (opts.lookup_chain > 0 && max_win >= 2) max_win = std::min(16, max_win + opts.lookup_chain);
-        if (opts.spec >= 2 && max_win > opts.spec) max_win = opts.spec;
-        impl_->gdp_hist_slots = (opts.spec != 1 && max_win >= 2) ? std::max(6, max_win) : 0;
-    }
     if (opts.load_mtp && !opts.mtp_dir.empty()) {
         if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
             if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
@@ -4483,6 +4483,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 cfg_.mtp_shortcut_moe = true;
             }
         }
+    }
+
+    {
+        int max_win = 0;
+        if (use_df2) max_win = std::max(max_win, df2_cfg.block_size);
+        if (opts.load_mtp && cfg_.has_mtp) max_win = std::max(max_win, std::clamp(opts.mtp_depth + 1, 2, 6));
+        if (opts.lookup_min_match > 0) max_win = std::max(max_win, std::clamp(opts.lookup_max_t + 1, 2, 8));
+        if (opts.lookup_chain > 0 && max_win >= 2) max_win = std::min(16, max_win + opts.lookup_chain);
+        if (opts.spec >= 2 && max_win > opts.spec) max_win = opts.spec;
+        int slots = (opts.spec != 1 && max_win >= 2) ? std::max(6, max_win) : 0;
+        if (slots > 0) {
+            if (const char* he = std::getenv("STRATA_GDP_HIST_SLOTS"); he && *he) {
+                slots = std::clamp(std::atoi(he), 2, 16);
+            }
+        }
+        impl_->gdp_hist_slots = slots;
     }
 
     impl_->eb.w1_packed = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 2);
@@ -4901,14 +4917,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 if (impl_->gdp_hist_slots > 0) {
-                    if (!use_df2) {
-                        const char* he = std::getenv("STRATA_GDP_HIST_SLOTS");
-                        if (he && *he) {
-                            impl_->gdp_hist_slots = std::clamp(std::atoi(he), 2, 6);
-                        } else if (!opts.load_mtp && opts.lookup_max_t > 0) {
-                            impl_->gdp_hist_slots = std::clamp(opts.lookup_max_t, 2, 6);
-                        }
-                    }
                     const size_t hs = (size_t)impl_->gdp_hist_slots;
                     if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_q_dim() * 3, err))) return false;
                     if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>(hs * cfg_.gdp_k_dim() * 3, err))) return false;
@@ -5006,7 +5014,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         if (use_df2) {
             df2_cfg.device = gl.dev_id;
-            if (!impl_->df2.load(df2_cfg, err)) return false;
+            impl_->df2 = std::make_unique<strata::core::DFlash2Backend>();
+            if (!impl_->df2->load(df2_cfg, err)) { impl_->df2.reset(); return false; }
             impl_->df2_n_taps = df2_cfg.n_taps;
             impl_->df2_tap_stride = Tmax;
             impl_->df2_tap_for_next_block.assign((size_t)n_blocks, -1);
@@ -5021,11 +5030,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
             if (!(gl.d_df2_taps      = gl.dev_alloc<float>((size_t)df2_cfg.n_taps * (size_t)Tmax * (size_t)H, err))) return false;
             if (!(gl.d_df2_block_emb = gl.dev_alloc<float>((size_t)df2_cfg.block_size * (size_t)H, err))) return false;
-            if (!(gl.d_df2_head_bf16 = gl.dev_alloc<__nv_bfloat16>((size_t)impl_->df2.slots() * (size_t)H, err))) return false;
+            if (!(gl.d_df2_head_bf16 = gl.dev_alloc<__nv_bfloat16>((size_t)impl_->df2->slots() * (size_t)H, err))) return false;
             NC_CUDA_CHECK(cudaMallocHost(&gl.h_df2_anchor_f32, (size_t)H * sizeof(float)));
 
             // Pre-populate rows 1..block_size-1 of d_df2_block_emb with the checkpoint's mask token embedding.
-            const int mask_id = (int)impl_->df2.mask_token_id();
+            const int mask_id = (int)impl_->df2->mask_token_id();
             std::vector<uint16_t> mask_bf16((size_t)H);
             impl_->stage_token_embeddings(&mask_id, 1, H, cfg_.vocab_size, mask_bf16.data());
             std::vector<float> mask_f32((size_t)H);
@@ -5054,15 +5063,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
 
             impl_->df2_head_ctx = {&gl, H};
-            impl_->df2.set_target_head(&Impl::df2_head_callback, &impl_->df2_head_ctx);
+            impl_->df2->set_target_head(&Impl::df2_head_callback, &impl_->df2_head_ctx);
             impl_->df2_loaded = true;
             placement_.dflash2_loaded = true;
             placement_.dflash2_block = df2_cfg.block_size;
             if (!opts.quiet) {
                 std::fprintf(stderr, "[nc] DFlash2 loaded: %s (block=%d, slots=%d, top_k=%d, taps=%d, mask=%d, %.2f GiB VRAM)\n",
-                             opts.dflash2_dir.c_str(), df2_cfg.block_size, impl_->df2.slots(),
-                             impl_->df2.top_k(), df2_cfg.n_taps, mask_id,
-                             (double)impl_->df2.device_bytes() / (1024.0 * 1024.0 * 1024.0));
+                             opts.dflash2_dir.c_str(), df2_cfg.block_size, impl_->df2->slots(),
+                             impl_->df2->top_k(), df2_cfg.n_taps, mask_id,
+                             (double)impl_->df2->device_bytes() / (1024.0 * 1024.0 * 1024.0));
             }
         }
 
@@ -5647,7 +5656,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     if (opts.lookup_min_match > 0 || opts.lookup_chain > 0) {
-        const int min_m = std::max(3, opts.lookup_min_match > 0 ? opts.lookup_min_match : opts.lookup_chain_min);
+        const int min_m = std::max(2, opts.lookup_min_match > 0 ? opts.lookup_min_match : opts.lookup_chain_min);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
             min_m, 32, (size_t)std::max(opts.max_ctx, 16384));
         impl_->suffix_drafter->configure_from_env();
@@ -5723,7 +5732,7 @@ void NcEngine::reset_state() {
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
-    if (impl_->df2_loaded) impl_->df2.reset();
+    if (impl_->df2_loaded && impl_->df2) impl_->df2->reset();
     impl_->hybrid_alt_step = 0;
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
@@ -6182,7 +6191,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             impl_->active_conv_id = pc.conv_id;
             cur_pos_ = restore_pos;
             if (impl_->mtp.loaded) impl_->mtp.pos = restore_mtp_pos;
-            if (impl_->df2_loaded) impl_->df2.reset();
+            if (impl_->df2_loaded && impl_->df2) impl_->df2->reset();
             active_tokens_ = cp.tokens;
             if (impl_->suffix_drafter) {
                 impl_->suffix_drafter->reset();
@@ -6255,7 +6264,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
 
     cur_pos_ = best->pos;
     if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
-    if (impl_->df2_loaded) impl_->df2.reset();
+    if (impl_->df2_loaded && impl_->df2) impl_->df2->reset();
     active_tokens_ = best->tokens;
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
@@ -6617,10 +6626,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         const size_t tbytes = (size_t)chunk * (size_t)H * sizeof(float);
                         if (impl_->p2p_ok) {
                             NC_CUDA_CHECK(cudaMemcpyPeerAsync(dst, gl_dst.dev_id, g.d_df2_tap_stage, g.dev_id, tbytes, gl_dst.stream));
+                            NC_CUDA_CHECK(cudaSetDevice(gl_dst.dev_id));
+                            NC_CUDA_CHECK(cudaStreamSynchronize(gl_dst.stream));
+                            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                         } else {
                             NC_CUDA_CHECK(cudaMemcpy(impl_->h_streams_bridge, g.d_df2_tap_stage, tbytes, cudaMemcpyDeviceToHost));
                             NC_CUDA_CHECK(cudaSetDevice(gl_dst.dev_id));
                             NC_CUDA_CHECK(cudaMemcpyAsync(dst, impl_->h_streams_bridge, tbytes, cudaMemcpyHostToDevice, gl_dst.stream));
+                            NC_CUDA_CHECK(cudaStreamSynchronize(gl_dst.stream));
                             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                         }
                     }
@@ -6707,7 +6720,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             if (!impl_->df2_defer_append) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
                 const int64_t chunk_pos0 = (int64_t)(cur_pos_ - chunk);
-                if (!impl_->df2.append_features(gl.d_df2_taps, chunk, impl_->df2_tap_stride, chunk_pos0, err)) {
+                if (!impl_->df2->append_features(gl.d_df2_taps, chunk, impl_->df2_tap_stride, chunk_pos0, err)) {
                     return false;
                 }
             }
@@ -7164,7 +7177,7 @@ bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::m
         }
     }
     const bool mtp_avail = mtp_on && req_mtp_depth > 0 && (!temp_pos || opts_.mtp_sample);
-    const int d2_slots_cap = d2_on ? std::min(impl_->df2.slots(), max_verify) : 0;
+    const int d2_slots_cap = d2_on ? std::min(impl_->df2->slots(), max_verify) : 0;
     const bool d2_avail = d2_on && d2_slots_cap > 0;
 
     // 1. Choose primary neural drafter (DFlash2 vs MTP in hybrid mode)
@@ -7256,11 +7269,11 @@ bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::m
             const bool greedy = !temp_pos;
             if (!greedy && rng != nullptr) {
                 std::uniform_real_distribution<float> udist(0.0f, 1.0f);
-                for (int e = 0; e < impl_->df2.slots(); ++e) uniforms[e] = udist(*rng);
+                for (int e = 0; e < impl_->df2->slots(); ++e) uniforms[e] = udist(*rng);
             }
             const float prop_temp = greedy ? 1.0f : sp->temp;
-            if (!impl_->df2.propose((int32_t)last_token, (int64_t)saved_pos, gl.d_df2_block_emb,
-                                    prop_temp, greedy, greedy ? nullptr : uniforms, prop, err)) {
+            if (!impl_->df2->propose((int32_t)last_token, (int64_t)saved_pos, gl.d_df2_block_emb,
+                                     prop_temp, greedy, greedy ? nullptr : uniforms, prop, err)) {
                 return false;
             }
             int n_d2 = std::min(prop.n_slots, d2_slots_cap);
@@ -7554,8 +7567,8 @@ bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::m
     if (d2_on) {
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        if (!impl_->df2.append_features(gl.d_df2_taps, (int64_t)(accepted + 1),
-                                        impl_->df2_tap_stride, (int64_t)saved_pos, err)) {
+        if (!impl_->df2->append_features(gl.d_df2_taps, (int64_t)(accepted + 1),
+                                         impl_->df2_tap_stride, (int64_t)saved_pos, err)) {
             return false;
         }
     }

@@ -4529,13 +4529,22 @@ static bool test_dflash2_spec_sampling() {
     for (int i = 0; i < M; ++i) h_in[i] = (float)(i - 256) * 0.25f;
     float *d_in = nullptr, *d_out = nullptr;
     __nv_bfloat16* d_bf = nullptr;
-    cudaMalloc(&d_in, M * sizeof(float));
-    cudaMalloc(&d_out, M * sizeof(float));
-    cudaMalloc(&d_bf, M * sizeof(__nv_bfloat16));
-    cudaMemcpy(d_in, h_in.data(), M * sizeof(float), cudaMemcpyHostToDevice);
+    auto cu_ok = [&](cudaError_t ce, const char* what) -> bool {
+        if (ce == cudaSuccess) return true;
+        std::printf("[FAIL] dflash2_spec_sampling %s: %s\n", what, cudaGetErrorString(ce));
+        if (d_in) cudaFree(d_in);
+        if (d_out) cudaFree(d_out);
+        if (d_bf) cudaFree(d_bf);
+        return false;
+    };
+    if (!cu_ok(cudaMalloc(&d_in, M * sizeof(float)), "cudaMalloc d_in")) return false;
+    if (!cu_ok(cudaMalloc(&d_out, M * sizeof(float)), "cudaMalloc d_out")) return false;
+    if (!cu_ok(cudaMalloc(&d_bf, M * sizeof(__nv_bfloat16)), "cudaMalloc d_bf")) return false;
+    if (!cu_ok(cudaMemcpy(d_in, h_in.data(), M * sizeof(float), cudaMemcpyHostToDevice), "H2D")) return false;
     nc_f32_to_bf16_copy(d_in, d_bf, M, nullptr);
     nc_bf16_to_f32_copy(d_bf, d_out, M, nullptr);
-    cudaMemcpy(h_out.data(), d_out, M * sizeof(float), cudaMemcpyDeviceToHost);
+    if (!cu_ok(cudaGetLastError(), "copy kernels")) return false;
+    if (!cu_ok(cudaMemcpy(h_out.data(), d_out, M * sizeof(float), cudaMemcpyDeviceToHost), "D2H")) return false;
     cudaFree(d_in);
     cudaFree(d_out);
     cudaFree(d_bf);

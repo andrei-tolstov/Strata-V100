@@ -772,6 +772,7 @@ int main(int argc, char** argv) {
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
     bool peer_auto = false;
+    int mtp_max_t_arg = -1;
     int num_gpus_flag = -1;
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
@@ -867,7 +868,7 @@ int main(int argc, char** argv) {
             else { opts.mtp_dir = mv; opts.load_mtp = true; }
         }
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
-        else if (a == "--mtp-max-t") opts.mtp_depth = std::clamp(std::atoi(nx().c_str()) - 1, 1, 5);
+        else if (a == "--mtp-max-t") mtp_max_t_arg = std::atoi(nx().c_str());
         else if (a == "--mtp-depth") opts.mtp_depth = std::clamp(std::atoi(nx().c_str()), 1, 5);
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dflash2") opts.dflash2_dir = nx();
@@ -910,6 +911,11 @@ int main(int argc, char** argv) {
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();
         for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
+    }
+    if (mtp_max_t_arg == 0) {
+        opts.mtp_depth = std::clamp(opts.spec >= 2 ? (opts.spec - 1) : 3, 1, 5);
+    } else if (mtp_max_t_arg > 0) {
+        opts.mtp_depth = std::clamp(mtp_max_t_arg - 1, 1, 5);
     }
 
     // --peer-auto (opt-in): Peer-Direct puts every dense layer, the KV cache, the LRU promotions and the per-layer
@@ -1073,12 +1079,6 @@ int main(int argc, char** argv) {
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
-    if (st.dflash2_steps > 0) {
-        std::fprintf(stderr, "[nc] DFlash2: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
-                     100.0 * (double)st.dflash2_accepted / std::max<double>(1.0, (double)st.dflash2_drafted),
-                     (double)(st.dflash2_accepted + st.dflash2_steps) / (double)st.dflash2_steps);
-    }
     if (st.dflash2_steps > 0) {
         std::fprintf(stderr, "[nc] DFlash2: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
