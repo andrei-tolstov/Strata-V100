@@ -98,6 +98,8 @@ public:
     bool loaded() const;
     /// Drops the context ring (features and their K/V) and the step counters; the weights stay.
     void reset();
+    /// Rolls back the tail of the context ring to `new_pos` (for early-stop rollback after a spec step).
+    void truncate(int64_t new_pos);
 
     int slots() const;                 ///< block_size - 1 (the number of proposed tokens)
     int block_size() const;

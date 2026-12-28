@@ -401,6 +401,320 @@ bool test_q8_multiblock_parity() {
     return true;
 }
 
+/// Edge-case regressions for Q8_32 + public backend API:
+///  1. Asymmetric geometry (hidden=320, target_hidden=8, taps=1, inter=32, B=6) with m=256 context rows
+///     verifying scratch buffer sizing (x_q8/x_q8_s >= 256*320) + truncate() ring rollback.
+///  2. Large codebook value (65536.0f) rejected cleanly by Q8 codebook loader (no fp16 Inf/NaN).
+///  3. Tiny nonzero block (amax=1e-6f) preserved by FP32 weight scales (no fp16 scale underflow to 0).
+bool test_q8_edge_cases() {
+    auto write_st = [](const std::filesystem::path& dir, const std::vector<Tensor>& ts,
+                       const std::string& cfg_json, std::string& err) -> bool {
+        std::string hdr = "{", blob;
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const Tensor& t = ts[i];
+            const uint64_t bytes = (uint64_t) t.data.size() * 2;
+            if (i != 0) hdr += ",";
+            hdr += "\"" + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+            for (size_t d = 0; d < t.dims.size(); ++d) hdr += (d ? "," : "") + std::to_string(t.dims[d]);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+            blob.append(reinterpret_cast<const char*>(t.data.data()), (size_t) bytes);
+        }
+        hdr += "}";
+        std::string file;
+        const uint64_t n = hdr.size();
+        file.append(reinterpret_cast<const char*>(&n), 8);
+        file += hdr;
+        file += blob;
+        return write_file(dir / "model.safetensors", file, err) && write_file(dir / "config.json", cfg_json, err);
+    };
+
+    struct TempDir {
+        std::filesystem::path path;
+        ~TempDir() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    };
+    const auto stamp = (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    std::string err;
+
+    // --- 1. Asymmetric scratch sizing (hidden=320, target_hidden=8, inter=32, B=6, m=256) + truncate()
+    {
+        constexpr int aH = 320, aTH = 8, aInter = 32, aBlock = 6, aCtx = 256;
+        TempDir tmp{std::filesystem::temp_directory_path() / ("strata_df2_asym_" + std::to_string(stamp))};
+        std::error_code ec;
+        std::filesystem::create_directories(tmp.path, ec);
+
+        std::vector<Tensor> ts;
+        add_zeros(ts, "fc.weight", {aH, aTH});
+        add_ones(ts, "hidden_norm.weight", aH);
+        add_ones(ts, "norm.weight", aH);
+        add_zeros(ts, "candidate_selector.hidden_projection.weight", {kRank, aH});
+        add_zeros(ts, "candidate_selector.predecessor_codebook", {kVocab, kRank});
+        add_zeros(ts, "candidate_selector.successor_codebook", {kVocab, kRank});
+        const std::string p = "layers.0.";
+        add_ones(ts, p + "input_layernorm.weight", aH);
+        add_ones(ts, p + "post_attention_layernorm.weight", aH);
+        add_ones(ts, p + "self_attn.q_norm.weight", 64);
+        add_ones(ts, p + "self_attn.k_norm.weight", 64);
+        add_zeros(ts, p + "self_attn.q_proj.weight", {aH, aH});
+        add_zeros(ts, p + "self_attn.k_proj.weight", {64, aH});
+        add_zeros(ts, p + "self_attn.v_proj.weight", {64, aH});
+        add_zeros(ts, p + "self_attn.o_proj.weight", {aH, aH});
+        add_zeros(ts, p + "mlp.gate_proj.weight", {aInter, aH});
+        add_zeros(ts, p + "mlp.up_proj.weight", {aInter, aH});
+        add_zeros(ts, p + "mlp.down_proj.weight", {aH, aInter});
+        for (const char* conv : {"attention_conv", "mlp_conv"}) {
+            std::vector<float> base((size_t) 2 * kCtaps * aH, 0.0f);
+            for (int side = 0; side < 2; ++side)
+                for (int ch = 0; ch < aH; ++ch) base[(size_t) side * kCtaps * aH + ch] = 1.0f;
+            add(ts, (p + conv + ".base_kernel").c_str(), {2, kCtaps, aH}, base);
+            add_zeros(ts, p + conv + ".kernel_projection.weight", {2 * kCtaps * (aH / kGroup), aH});
+        }
+        const std::string cfg_json =
+            "{\"architectures\":[\"DFlash2DraftModel\"],\"attention_bias\":false,"
+            "\"dflash_config\":{\"block_size\":6,\"conv_group_size\":16,\"conv_kernel_size\":2,"
+            "\"mask_token_id\":1,\"selector_rank\":256,\"selector_top_k\":16,\"target_layer_ids\":[1]},"
+            "\"dtype\":\"bfloat16\",\"head_dim\":64,\"hidden_act\":\"silu\",\"hidden_size\":320,"
+            "\"intermediate_size\":32,\"is_causal\":false,\"layer_types\":[\"sliding_attention\"],"
+            "\"model_type\":\"qwen3\",\"num_attention_heads\":5,\"num_hidden_layers\":1,"
+            "\"num_key_value_heads\":1,\"num_target_layers\":48,\"rms_norm_eps\":1e-06,"
+            "\"rope_parameters\":{\"rope_theta\":10000,\"rope_type\":\"default\"},"
+            "\"sliding_window\":2048,\"use_sliding_window\":true,\"vocab_size\":32}";
+        if (!write_st(tmp.path, ts, cfg_json, err)) { std::fprintf(stderr, "asym fixture: %s\n", err.c_str()); return false; }
+
+        strata::core::DFlash2Config cfg;
+        cfg.model_dir = tmp.path.string();
+        cfg.device = 0;
+        cfg.block_size = aBlock;
+        cfg.n_taps = 1;
+        cfg.tap_layers = {1};
+        cfg.target_hidden = aTH;
+        cfg.hc_streams = 1;
+        cfg.draft_hidden = aH;
+        cfg.vocab = kVocab;
+        cfg.max_context = 2047;
+        cfg.sliding_window = 2048;
+        cfg.top_k = kTopK;
+        cfg.q8_proj = true;
+        cfg.q8_codebook = true;
+
+        strata::core::DFlash2Backend b;
+        if (!b.load(cfg, err)) { std::fprintf(stderr, "asym load: %s\n", err.c_str()); return false; }
+        b.set_target_head(head_fn, nullptr);
+        float *d_emb = nullptr, *d_feats = nullptr;
+        if (cudaMalloc(&d_emb, (size_t) aBlock * aH * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_feats, (size_t) aCtx * aTH * sizeof(float)) != cudaSuccess) {
+            if (d_emb) cudaFree(d_emb);
+            if (d_feats) cudaFree(d_feats);
+            return false;
+        }
+        cudaMemset(d_emb, 0, (size_t) aBlock * aH * sizeof(float));
+        cudaMemset(d_feats, 0, (size_t) aCtx * aTH * sizeof(float));
+        bool ok = b.append_features(d_feats, aCtx, 0, 0, err);
+        if (ok) {
+            b.truncate(250);
+            if (b.next_pos() != 250 || b.ctx_len() != 250) {
+                std::fprintf(stderr, "truncate failed: next_pos=%lld ctx_len=%lld\n",
+                             (long long) b.next_pos(), (long long) b.ctx_len());
+                ok = false;
+            }
+        }
+        strata::core::DFlash2Proposal pr;
+        if (ok) ok = b.append_features(d_feats, 4, 0, 250, err);
+        if (ok) ok = b.propose(0, 254, d_emb, 1.0f, true, nullptr, pr, err);
+        cudaFree(d_emb);
+        cudaFree(d_feats);
+        if (!ok) { std::fprintf(stderr, "asym/truncate test failed: %s\n", err.c_str()); return false; }
+    }
+
+    // --- 2. Large codebook value (65536.0f) must be rejected cleanly by Q8 codebook loader
+    {
+        TempDir tmp{std::filesystem::temp_directory_path() / ("strata_df2_bigcb_" + std::to_string(stamp))};
+        std::error_code ec;
+        std::filesystem::create_directories(tmp.path, ec);
+        if (!write_fixture(tmp.path, err)) return false;
+        // Overwrite fixture with predecessor_codebook containing 65536.0f
+        std::vector<Tensor> ts;
+        add_identity(ts, "fc.weight", kH, 1.0f);
+        add_ones(ts, "hidden_norm.weight", kH);
+        add_ones(ts, "norm.weight", kH);
+        add_zeros(ts, "candidate_selector.hidden_projection.weight", {kRank, kH});
+        std::vector<float> big_cb((size_t) kVocab * kRank, 0.0f);
+        big_cb[0] = 65536.0f;
+        add(ts, "candidate_selector.predecessor_codebook", {kVocab, kRank}, big_cb);
+        add_zeros(ts, "candidate_selector.successor_codebook", {kVocab, kRank});
+        for (int li = 0; li < kLayers; ++li) {
+            const std::string p = "layers." + std::to_string(li) + ".";
+            add_ones(ts, p + "input_layernorm.weight", kH);
+            add_ones(ts, p + "post_attention_layernorm.weight", kH);
+            add_ones(ts, p + "self_attn.q_norm.weight", kHd);
+            add_ones(ts, p + "self_attn.k_norm.weight", kHd);
+            add_zeros(ts, p + "self_attn.q_proj.weight", {kHeads * kHd, kH});
+            add_zeros(ts, p + "self_attn.k_proj.weight", {kKv * kHd, kH});
+            add_zeros(ts, p + "self_attn.v_proj.weight", {kKv * kHd, kH});
+            add_zeros(ts, p + "self_attn.o_proj.weight", {kH, kHeads * kHd});
+            add_zeros(ts, p + "mlp.gate_proj.weight", {kInter, kH});
+            add_zeros(ts, p + "mlp.up_proj.weight", {kInter, kH});
+            add_zeros(ts, p + "mlp.down_proj.weight", {kH, kInter});
+            for (const char* conv : {"attention_conv", "mlp_conv"}) {
+                std::vector<float> base((size_t) 2 * kCtaps * kH, 0.0f);
+                for (int side = 0; side < 2; ++side)
+                    for (int ch = 0; ch < kH; ++ch) base[(size_t) side * kCtaps * kH + ch] = 1.0f;
+                add(ts, (p + conv + ".base_kernel").c_str(), {2, kCtaps, kH}, base);
+                add_zeros(ts, p + conv + ".kernel_projection.weight", {2 * kCtaps * kGroups, kH});
+            }
+        }
+        // Keep config.json written by write_fixture, overwrite model.safetensors
+        std::string hdr = "{", blob;
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const Tensor& t = ts[i];
+            const uint64_t bytes = (uint64_t) t.data.size() * 2;
+            if (i != 0) hdr += ",";
+            hdr += "\"" + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+            for (size_t d = 0; d < t.dims.size(); ++d) hdr += (d ? "," : "") + std::to_string(t.dims[d]);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+            blob.append(reinterpret_cast<const char*>(t.data.data()), (size_t) bytes);
+        }
+        hdr += "}";
+        std::string file;
+        const uint64_t n = hdr.size();
+        file.append(reinterpret_cast<const char*>(&n), 8);
+        file += hdr;
+        file += blob;
+        if (!write_file(tmp.path / "model.safetensors", file, err)) return false;
+
+        strata::core::DFlash2Config cfg;
+        cfg.model_dir = tmp.path.string();
+        cfg.device = 0;
+        cfg.block_size = kBlock;
+        cfg.n_taps = kTaps;
+        cfg.tap_layers = {1};
+        cfg.target_hidden = kTH;
+        cfg.hc_streams = kHC;
+        cfg.draft_hidden = kH;
+        cfg.vocab = kVocab;
+        cfg.max_context = 2047;
+        cfg.sliding_window = 2048;
+        cfg.top_k = kTopK;
+        cfg.q8_codebook = true;
+
+        strata::core::DFlash2Backend b;
+        std::string load_err;
+        if (b.load(cfg, load_err)) {
+            std::fprintf(stderr, "big codebook (65536.0f) should have been rejected by Q8 loader\n");
+            return false;
+        }
+    }
+
+    // --- 3. Tiny nonzero block (amax = 1e-6f): FP32 weight scales must NOT underflow to zero
+    {
+        TempDir tmp{std::filesystem::temp_directory_path() / ("strata_df2_tiny_" + std::to_string(stamp))};
+        std::error_code ec;
+        std::filesystem::create_directories(tmp.path, ec);
+        if (!write_fixture(tmp.path, err)) return false;
+        std::vector<Tensor> ts;
+        add_identity(ts, "fc.weight", kH, 1.0f);
+        add_ones(ts, "hidden_norm.weight", kH);
+        add_ones(ts, "norm.weight", kH);
+        add_zeros(ts, "candidate_selector.hidden_projection.weight", {kRank, kH});
+        add_zeros(ts, "candidate_selector.predecessor_codebook", {kVocab, kRank});
+        add_zeros(ts, "candidate_selector.successor_codebook", {kVocab, kRank});
+        for (int li = 0; li < kLayers; ++li) {
+            const std::string p = "layers." + std::to_string(li) + ".";
+            add_ones(ts, p + "input_layernorm.weight", kH);
+            add_ones(ts, p + "post_attention_layernorm.weight", kH);
+            add_ones(ts, p + "self_attn.q_norm.weight", kHd);
+            add_ones(ts, p + "self_attn.k_norm.weight", kHd);
+            add_zeros(ts, p + "self_attn.q_proj.weight", {kHeads * kHd, kH});
+            add_zeros(ts, p + "self_attn.k_proj.weight", {kKv * kHd, kH});
+            // Layer 0: v_proj = 1e-6 * I, o_proj = 1e6 * I -> product = I (would be 0 if 1e-6 scale underflowed!)
+            add_identity(ts, p + "self_attn.v_proj.weight", kH, li == 0 ? 1e-6f : 0.0f);
+            add_identity(ts, p + "self_attn.o_proj.weight", kH, li == 0 ? 1e6f : 0.0f);
+            add_zeros(ts, p + "mlp.gate_proj.weight", {kInter, kH});
+            add_zeros(ts, p + "mlp.up_proj.weight", {kInter, kH});
+            add_zeros(ts, p + "mlp.down_proj.weight", {kH, kInter});
+            for (const char* conv : {"attention_conv", "mlp_conv"}) {
+                std::vector<float> base((size_t) 2 * kCtaps * kH, 0.0f);
+                for (int side = 0; side < 2; ++side)
+                    for (int ch = 0; ch < kH; ++ch) base[(size_t) side * kCtaps * kH + ch] = 1.0f;
+                add(ts, (p + conv + ".base_kernel").c_str(), {2, kCtaps, kH}, base);
+                add_zeros(ts, p + conv + ".kernel_projection.weight", {2 * kCtaps * kGroups, kH});
+            }
+        }
+        std::string hdr = "{", blob;
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const Tensor& t = ts[i];
+            const uint64_t bytes = (uint64_t) t.data.size() * 2;
+            if (i != 0) hdr += ",";
+            hdr += "\"" + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+            for (size_t d = 0; d < t.dims.size(); ++d) hdr += (d ? "," : "") + std::to_string(t.dims[d]);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+            blob.append(reinterpret_cast<const char*>(t.data.data()), (size_t) bytes);
+        }
+        hdr += "}";
+        std::string file;
+        const uint64_t n = hdr.size();
+        file.append(reinterpret_cast<const char*>(&n), 8);
+        file += hdr;
+        file += blob;
+        if (!write_file(tmp.path / "model.safetensors", file, err)) return false;
+
+        strata::core::DFlash2Config cfg;
+        cfg.model_dir = tmp.path.string();
+        cfg.device = 0;
+        cfg.block_size = kBlock;
+        cfg.n_taps = kTaps;
+        cfg.tap_layers = {1};
+        cfg.target_hidden = kTH;
+        cfg.hc_streams = kHC;
+        cfg.draft_hidden = kH;
+        cfg.vocab = kVocab;
+        cfg.max_context = 2047;
+        cfg.sliding_window = 2048;
+        cfg.top_k = kTopK;
+        cfg.q8_proj = true;
+
+        strata::core::DFlash2Backend b;
+        if (!b.load(cfg, err)) { std::fprintf(stderr, "tiny load: %s\n", err.c_str()); return false; }
+        b.set_target_head(head_fn, nullptr);
+        // Distinct emb vs feats: emb = [1, 1, ..., 1], feats = [1..32].
+        // With v_proj=1e-6*I and o_proj=1e6*I, residual = emb + attn_out (nonzero shift along [1..32]/rms).
+        // If 1e-6 underflowed to 0, pred_hidden would be flat [1, 1, ..., 1] (zero variance!).
+        std::vector<float> emb((size_t) kBlock * kH, 1.0f);
+        std::vector<float> feats((size_t) kTaps * kCtx * kHC * kTH);
+        for (size_t i = 0; i < feats.size(); ++i) feats[i] = (float) ((int) (i % kTH) + 1);
+        float *d_emb = nullptr, *d_feats = nullptr;
+        if (cudaMalloc(&d_emb, emb.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_feats, feats.size() * sizeof(float)) != cudaSuccess) {
+            if (d_emb) cudaFree(d_emb);
+            if (d_feats) cudaFree(d_feats);
+            return false;
+        }
+        cudaMemcpy(d_emb, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_feats, feats.data(), feats.size() * sizeof(float), cudaMemcpyHostToDevice);
+        strata::core::DFlash2Proposal pr;
+        bool ok = b.append_features(d_feats, kCtx, 0, 0, err) &&
+                  b.propose(0, kCtx, d_emb, 1.0f, true, nullptr, pr, err);
+        std::vector<float> ph((size_t) b.slots() * kH);
+        if (ok) ok = b.copy_pred_hidden(ph.data(), err);
+        cudaFree(d_emb);
+        cudaFree(d_feats);
+        if (!ok) { std::fprintf(stderr, "tiny run failed: %s\n", err.c_str()); return false; }
+        const float spread = std::fabs(ph[kH - 1] - ph[0]);
+        if (!std::isfinite(spread) || spread < 0.1f) {
+            std::fprintf(stderr, "tiny nonzero block (1e-6) underflowed! spread=%.6g\n", spread);
+            return false;
+        }
+    }
+
+    std::puts("dflash2 q8_32 edge cases (asym scratch + truncate + big codebook + tiny 1e-6 block): ok");
+    return true;
+}
+
 /// The fixture's target head: logits[r][v] = (v * 13 + r) % 32 - 32 distinct values per row, so the
 /// top-16 is unambiguous and recomputable here (nothing about the proposal is echoed from the backend).
 float head_logit(int r, int v) { return (float) ((v * 13 + r) % kVocab); }
@@ -675,6 +989,7 @@ int main() {
     cudaFree(d_emb);
     cudaFree(d_feats);
     if (rc == 0 && !test_q8_multiblock_parity()) rc = 1;
+    if (rc == 0 && !test_q8_edge_cases()) rc = 1;
     if (rc == 0) std::puts("dflash2 overflow + q8_32 regression: ok");
     return rc;
 }

@@ -774,6 +774,54 @@ struct NcEngine::Impl {
     int pp_saved_df2_tap_stride = 0;
     std::vector<int> df2_tap_for_next_block;
     int df2_tap_final = -1;
+
+    // Metadata for early-stop rollback after step_spec_impl (truncate_last_spec)
+    bool last_spec_valid = false;
+    int last_spec_saved_pos = 0;
+    int last_spec_accepted = 0;
+    int last_spec_saved_mtp_pos = 0;
+    bool last_spec_d2_on = false;
+
+    bool rollback_gdp_to(int slot_idx, const NcConfig& cfg, std::string& err) {
+        const size_t q_sz = (size_t)cfg.gdp_q_dim() * 3;
+        const size_t k_sz = (size_t)cfg.gdp_k_dim() * 3;
+        const size_t v_sz = (size_t)cfg.gdp_v_dim() * 3;
+        const size_t s_sz = (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
+        for (int gi = 0; gi < (int)gpus.size(); ++gi) {
+            auto& g = gpus[(size_t)gi];
+            cudaError_t ce = cudaSetDevice(g.dev_id);
+            if (ce != cudaSuccess) { err = std::string("rollback cudaSetDevice: ") + cudaGetErrorString(ce); return false; }
+            if (g.d_rb_desc == nullptr) {
+                std::vector<NcRollbackDesc> descs;
+                for (int b = 0; b < (int)blocks.size(); ++b) {
+                    const auto& bw = blocks[(size_t)b];
+                    if (bw.spec.mixer != MixerKind::GDP || bw.gpu_slot != gi) continue;
+                    auto& gs = gdp_states[(size_t)bw.spec.gdp_idx];
+                    descs.push_back({gs.q_conv, gs.q_conv_hist, (unsigned long long)(q_sz * 2)});
+                    descs.push_back({gs.k_conv, gs.k_conv_hist, (unsigned long long)(k_sz * 2)});
+                    descs.push_back({gs.v_conv, gs.v_conv_hist, (unsigned long long)(v_sz * 2)});
+                    descs.push_back({gs.ssm,    gs.ssm_hist,    (unsigned long long)(s_sz * 4)});
+                }
+                if (descs.empty()) continue;
+                NcRollbackDesc* d_tmp = nullptr;
+                cudaError_t de = cudaMalloc(&d_tmp, descs.size() * sizeof(NcRollbackDesc));
+                if (de == cudaSuccess)
+                    de = cudaMemcpy(d_tmp, descs.data(), descs.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice);
+                if (de != cudaSuccess) {
+                    if (d_tmp) cudaFree(d_tmp);
+                    err = std::string("Spec rollback descriptors: ") + cudaGetErrorString(de);
+                    return false;
+                }
+                g.d_rb_desc = d_tmp;
+                g.n_rb_desc = (int)descs.size();
+                g.rb_max_bytes = std::max({q_sz * 2, k_sz * 2, v_sz * 2, s_sz * 4});
+            }
+            nc_rollback_copy(g.d_rb_desc, g.n_rb_desc, slot_idx, g.rb_max_bytes, g.stream);
+            ce = cudaGetLastError();
+            if (ce != cudaSuccess) { err = std::string("nc_rollback_copy: ") + cudaGetErrorString(ce); return false; }
+        }
+        return true;
+    }
     struct Df2HeadCtx {
         GpuCtx* gl = nullptr;
         int H = 0;
@@ -4166,6 +4214,7 @@ void NcEngine::unload() {
     impl_->df2_n_taps = 0;
     impl_->df2_tap_stride = 0;
     impl_->pp_saved_df2_tap_stride = 0;
+    impl_->last_spec_valid = false;
     impl_->df2_tap_for_next_block.clear();
     impl_->df2_tap_final = -1;
     impl_->df2_head_ctx = {};
@@ -5739,6 +5788,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 void NcEngine::reset_state() {
     cur_pos_ = 0;
     active_tokens_.clear();
+    impl_->last_spec_valid = false;
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
@@ -5855,6 +5905,7 @@ int NcEngine::current_vram_experts() const {
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+    impl_->last_spec_valid = false;
     // STRATA_TRACE_RESUME=1: log every reuse_prefix decision (cached once, consistent with main engine).
     static const bool trace = []() {
         const char* e = std::getenv("STRATA_TRACE_RESUME");
@@ -6450,6 +6501,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
                                   std::string& err) {
+    impl_->last_spec_valid = false;
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -6883,8 +6935,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     int lookup_match_len = 0;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
-        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, max_hist_drafts);
-        int32_t lbuf[5] = {};
+        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk),
+                                     1, std::min(max_hist_drafts, 8));
+        int32_t lbuf[8] = {};
         const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
         lookup_match_len = impl_->suffix_drafter->last_match();
         if (ln > 0 && saved_pos + 1 + ln < opts_.max_ctx) {
@@ -7527,43 +7580,12 @@ bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::m
 
     // 7. GDP rollback + synchronized state update for BOTH DFlash2 and MTP
     if (accepted < (int)draft_ids.size()) {
-        const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
-        const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
-        const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
-        const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
-        for (int gi = 0; gi < (int)impl_->gpus.size(); ++gi) {
-            auto& g = impl_->gpus[(size_t)gi];
-            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-            if (g.d_rb_desc == nullptr) {
-                std::vector<NcRollbackDesc> descs;
-                for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-                    const auto& bw = impl_->blocks[(size_t)b];
-                    if (bw.spec.mixer != MixerKind::GDP || bw.gpu_slot != gi) continue;
-                    auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
-                    descs.push_back({gs.q_conv, gs.q_conv_hist, (unsigned long long)(q_sz * 2)});
-                    descs.push_back({gs.k_conv, gs.k_conv_hist, (unsigned long long)(k_sz * 2)});
-                    descs.push_back({gs.v_conv, gs.v_conv_hist, (unsigned long long)(v_sz * 2)});
-                    descs.push_back({gs.ssm,    gs.ssm_hist,    (unsigned long long)(s_sz * 4)});
-                }
-                if (descs.empty()) continue;
-                NcRollbackDesc* d_tmp = nullptr;
-                cudaError_t de = cudaMalloc(&d_tmp, descs.size() * sizeof(NcRollbackDesc));
-                if (de == cudaSuccess)
-                    de = cudaMemcpy(d_tmp, descs.data(), descs.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice);
-                if (de != cudaSuccess) {
-                    if (d_tmp) cudaFree(d_tmp);
-                    err = std::string("Spec rollback descriptors: ") + cudaGetErrorString(de);
-                    return false;
-                }
-                g.d_rb_desc = d_tmp;
-                g.n_rb_desc = (int)descs.size();
-                g.rb_max_bytes = std::max({q_sz * 2, k_sz * 2, v_sz * 2, s_sz * 4});
-            }
-            nc_rollback_copy(g.d_rb_desc, g.n_rb_desc, accepted, g.rb_max_bytes, g.stream);
-            NC_CUDA_CHECK(cudaGetLastError());
-        }
+        if (!impl_->rollback_gdp_to(accepted, cfg_, err)) return false;
         cur_pos_ = saved_pos + accepted + 1;
         active_tokens_.resize((size_t)cur_pos_);
+        if ((int)impl_->prefix_kv.kv_tokens.size() > cur_pos_) {
+            impl_->prefix_kv.kv_tokens.resize((size_t)cur_pos_);
+        }
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2,
                         cudaMemcpyDeviceToDevice, gl.stream);
@@ -7673,6 +7695,54 @@ bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::m
             }
         }
     }
+    impl_->last_spec_valid = true;
+    impl_->last_spec_saved_pos = saved_pos;
+    impl_->last_spec_accepted = accepted;
+    impl_->last_spec_saved_mtp_pos = saved_mtp_pos;
+    impl_->last_spec_d2_on = d2_on;
+    return true;
+}
+
+bool NcEngine::truncate_last_spec(int keep_accepted, std::string& err) {
+    if (!impl_ || !impl_->last_spec_valid) return true;
+    if (keep_accepted >= impl_->last_spec_accepted) {
+        impl_->last_spec_valid = false;
+        return true;
+    }
+    if (keep_accepted < 0) keep_accepted = 0;
+
+    if (!impl_->rollback_gdp_to(keep_accepted, cfg_, err)) {
+        impl_->last_spec_valid = false;
+        return false;
+    }
+
+    const int new_pos = impl_->last_spec_saved_pos + keep_accepted + 1;
+    cur_pos_ = new_pos;
+    if ((int)active_tokens_.size() > new_pos) active_tokens_.resize((size_t)new_pos);
+    if ((int)impl_->prefix_kv.kv_tokens.size() > new_pos) impl_->prefix_kv.kv_tokens.resize((size_t)new_pos);
+
+    auto& gl = impl_->gpus.back();
+    const int H = cfg_.dim;
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)keep_accepted * H, (size_t)H * 2,
+                    cudaMemcpyDeviceToDevice, gl.stream);
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    }
+
+    if (impl_->mtp.loaded) {
+        const int target_mtp = std::min(impl_->mtp.pos, impl_->last_spec_saved_mtp_pos + keep_accepted + 1);
+        impl_->mtp.pos = std::max(0, target_mtp);
+        if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > impl_->mtp.pos) {
+            impl_->prefix_kv.mtp_kv_tokens.resize((size_t)impl_->mtp.pos);
+        }
+    }
+    if (impl_->last_spec_d2_on && impl_->df2_loaded && impl_->df2) {
+        impl_->df2->truncate((int64_t)new_pos);
+    }
+
+    impl_->last_spec_valid = false;
     return true;
 }
 

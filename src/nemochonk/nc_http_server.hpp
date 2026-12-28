@@ -1200,10 +1200,17 @@ inline int run_openai_http_server(NcEngine& eng,
                     break;
                 }
                 bool keep_going = true;
+                int kept_accepted = 0;
                 for (size_t si = 0; si + 1 < step_toks.size() && client_alive; ++si) {
-                    if (!consume_token(step_toks[si])) { keep_going = false; break; }
+                    const bool cont = consume_token(step_toks[si]);
+                    kept_accepted++;
+                    if (!cont) { keep_going = false; break; }
                 }
-                if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
+                if (!keep_going || !client_alive || gen_cnt >= max_tokens) {
+                    std::string rb_err;
+                    (void)eng.truncate_last_spec(kept_accepted, rb_err);
+                    break;
+                }
                 next_id = step_toks.back();
             } else {
                 if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {

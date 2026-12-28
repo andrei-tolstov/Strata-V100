@@ -387,6 +387,10 @@ public:
     bool step_spec_greedy(int last_token, std::vector<int>& out_tokens, std::string& err);
     bool step_spec_sample(int last_token, const NcSamplingParams& sp, std::mt19937_64& rng,
                           std::vector<int>& out_tokens, std::string& err);
+    // Rolls back the last speculative step when the caller stops early (EOS / max_new / STOP / disconnect)
+    // after consuming only `keep_accepted` of the accepted draft tokens (`0 <= keep_accepted < accepted`).
+    // Synchronizes trunk KV/token map, GDP states, MTP KV, DFlash2 ring, saved hidden, cur_pos_, active_tokens_.
+    bool truncate_last_spec(int keep_accepted, std::string& err);
 
     // Optional DFlash2 block-diffusion draft + target verification step (when dflash2_dir is loaded).
     bool step_dflash2_greedy(int last_token, std::vector<int>& out_tokens, std::string& err);

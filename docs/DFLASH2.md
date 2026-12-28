@@ -120,9 +120,9 @@ They do not change the draft algorithm or the FP32 accumulation rules.
   not replace them. Conversion from BF16 to FP16 can round or underflow small
   weights. This path is not bitwise equivalent to the reference's BF16 compute.
 - **On-the-fly Q8_32 quantization (`--dflash2-q8 all|proj|codebook|off`):**
-  quantizes DFlash2 weights from BF16 to block-32 symmetric INT8 + FP16 scales
-  at load time (analogous to `--mtp-q4`), halving DFlash2 weight VRAM
-  (e.g. `1.84 GiB -> ~0.98 GiB` on NemoChonk, freeing ~870 MiB for the MoE
+  quantizes DFlash2 weights from BF16 to block-32 symmetric INT8 + FP32 scales
+  at load time (analogous to `--mtp-q4`), nearly halving DFlash2 weight VRAM
+  (e.g. `1.84 GiB -> ~1.03 GiB` on NemoChonk, freeing ~800 MiB for the MoE
   expert VRAM cache). `proj` quantizes all linear projections (`fc`, `qkv`,
   `o_proj`, `gate_up`, `down_proj`, `attn_kproj`, `mlp_kproj`, `hidden_proj`)
   and runs fused block-32

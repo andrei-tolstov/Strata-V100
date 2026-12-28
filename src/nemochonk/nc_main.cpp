@@ -699,10 +699,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     if (is_stopped()) {
+                        std::string rb_err;
+                        (void)eng.truncate_last_spec(0, rb_err);
                         finish = "stopped";
                         break;
                     }
                     bool stop_loop = false;
+                    int kept_accepted = 0;
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
@@ -714,6 +717,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             std::printf("T %d\n", tid);
                             std::fflush(stdout);
                             gen_cnt++;
+                            kept_accepted++;
                             if (tid == TekkenTokenizer::ID_EOS) {
                                 finish = "stop";
                                 stop_loop = true;
@@ -728,7 +732,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             next_id = tid;
                         }
                     }
-                    if (stop_loop) break;
+                    if (stop_loop) {
+                        std::string rb_err;
+                        (void)eng.truncate_last_spec(kept_accepted, rb_err);
+                        break;
+                    }
                 } else {
                     if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
@@ -1262,6 +1270,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "\nERROR in spec decode: %s\n", err.c_str());
                 return 1;
             }
+            int kept_accepted = 0;
             for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
                 int tid = step_toks[si];
                 gen_ids.push_back(tid);
@@ -1269,9 +1278,14 @@ int main(int argc, char** argv) {
                 std::fwrite(sp.data(), 1, sp.size(), stdout);
                 std::fflush(stdout);
                 gen_cnt++;
+                kept_accepted++;
                 if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
             }
-            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
+            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) {
+                std::string rb_err;
+                (void)eng.truncate_last_spec(kept_accepted, rb_err);
+                break;
+            }
             next_id = step_toks.back();
         } else {
             if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {

@@ -711,7 +711,7 @@ __global__ void swiglu_q8_kernel(const float* __restrict__ gate_up, int8_t* __re
 
 /// Block-32 Q8 DP4A GEMM: Y[n_tok, n_out] = dequant(X_q, X_s) * dequant(W_q, W_s)^T in fp32.
 /// 4 warps/block (1 output row per warp), 4 tokens/tile, 4 threads per 32-byte weight block (coalesced int2 loads).
-__global__ void gemm_q8_dp4a_kernel(const int8_t* __restrict__ W_q, const __half* __restrict__ W_s,
+__global__ void gemm_q8_dp4a_kernel(const int8_t* __restrict__ W_q, const float* __restrict__ W_s,
                                     const int8_t* __restrict__ X_q, const float* __restrict__ X_s,
                                     float* __restrict__ Y, int n_out, int n_in, int n_tok) {
     constexpr int kTileM = 4;
@@ -726,13 +726,13 @@ __global__ void gemm_q8_dp4a_kernel(const int8_t* __restrict__ W_q, const __half
     const int grp = lane >> 2;      // 0..7: 8 blocks per warp step
 
     const int2* w_row2 = reinterpret_cast<const int2*>(W_q + (size_t)row * n_in);
-    const __half* ws_row = W_s + (size_t)row * nb;
+    const float* ws_row = W_s + (size_t)row * nb;
 
     float acc[kTileM] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int blk = grp; blk < nb; blk += 8) {
         const int idx2 = (blk << 2) + sub;
         const int2 w2 = w_row2[idx2];
-        const float ws = __half2float(ws_row[blk]);
+        const float ws = ws_row[blk];
 #pragma unroll
         for (int t = 0; t < kTileM; ++t) {
             if (t < tc) {
@@ -755,14 +755,14 @@ __global__ void gemm_q8_dp4a_kernel(const int8_t* __restrict__ W_q, const __half
 }
 
 /// Dequantize-gather from Q8_32 codebook `[vocab, rank]` directly into `__half` rows for `selector_kernel`.
-__global__ void gather_rows_q8_kernel(const int8_t* __restrict__ table_q, const __half* __restrict__ table_s,
+__global__ void gather_rows_q8_kernel(const int8_t* __restrict__ table_q, const float* __restrict__ table_s,
                                       const int32_t* __restrict__ ids, __half* __restrict__ out, int rank) {
     const int64_t row = blockIdx.x;
     const int64_t id = (int64_t)ids[row];
     const int64_t src_q = id * rank;
     const int64_t src_s = id * (rank >> 5);
     for (int j = threadIdx.x; j < rank; j += blockDim.x) {
-        const float sc = __half2float(table_s[src_s + (j >> 5)]);
+        const float sc = table_s[src_s + (j >> 5)];
         out[row * rank + j] = __float2half((float)table_q[src_q + j] * sc);
     }
 }
@@ -1247,7 +1247,7 @@ struct DFlash2Backend::Impl {
 
     struct Q8Weight {
         const int8_t* q = nullptr;
-        const __half* s = nullptr;
+        const float* s = nullptr;
         int n_in = 0;
         bool valid() const { return q != nullptr && s != nullptr; }
         Q8Weight slice_rows(int row_off) const {
@@ -1570,10 +1570,14 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     uint64_t q8_saved_bytes = 0;
     uint64_t q8_actual_bytes = 0;
 
-    // On-the-fly BF16 -> Q8_32 (symmetric block-32 int8 + fp16 scale).
+    // On-the-fly BF16 -> Q8_32 (symmetric block-32 int8 + fp32 scale).
+    // FP32 scales preserve tiny subnormal blocks without underflow and eliminate scale overflow.
     // Requires last dim (n_in) to be a multiple of 32; falls back to FP16 if not.
+    // When `check_fp16_deq` is true (codebooks gathered into fp16 rows), rejects values whose
+    // dequantized representation overflows fp16 (matching the fp16 loader's contract).
     auto convert_q8 = [&](const std::string& name, int64_t n_out, int64_t n_in,
-                          void* base_q, void* base_s, size_t row_off, Q8Weight* dst, std::string& e) -> bool {
+                          void* base_q, void* base_s, size_t row_off, Q8Weight* dst,
+                          bool check_fp16_deq, std::string& e) -> bool {
         const StTensor* t = st.find(name);
         if (t == nullptr) { e = "dflash2: the checkpoint has no tensor '" + name + "'"; return false; }
         if (t->dtype != "BF16") { e = "dflash2: '" + name + "' is " + t->dtype + ", expected BF16"; return false; }
@@ -1585,13 +1589,13 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         const int64_t nb = n_in >> 5;
         if (base_q == nullptr) {
             if (!alloc(&base_q, (size_t)want, (name + " q8").c_str(), e)) return false;
-            if (!alloc(&base_s, (size_t)(n_out * nb) * sizeof(__half), (name + " q8_s").c_str(), e)) return false;
+            if (!alloc(&base_s, (size_t)(n_out * nb) * sizeof(float), (name + " q8_s").c_str(), e)) return false;
         }
         int8_t* out_q = static_cast<int8_t*>(base_q) + row_off * (size_t)n_in;
-        __half* out_s = static_cast<__half*>(base_s) + row_off * (size_t)nb;
+        float* out_s = static_cast<float*>(base_s) + row_off * (size_t)nb;
 
         std::vector<int8_t> qbuf((size_t)std::min<int64_t>(want, 1 << 21));
-        std::vector<uint16_t> sbuf((size_t)std::min<int64_t>(want >> 5, (1 << 21) >> 5));
+        std::vector<float> sbuf((size_t)std::min<int64_t>(want >> 5, (1 << 21) >> 5));
         int64_t done = 0;
         int64_t bad = 0;
         bool ok = st.stream(*t, [&](const uint16_t* src, int64_t n) {
@@ -1608,19 +1612,18 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
                     vals[j] = x;
                     amax = std::max(amax, std::fabs(x));
                 }
-                const float raw_s = amax * (1.0f / 127.0f);
-                const __half hs = __float2half_rn(raw_s);
-                const float s_eff = __half2float(hs);
+                const float s_eff = amax * (1.0f / 127.0f);
                 if (!std::isfinite(s_eff)) ++bad;
                 const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
-                sbuf[(size_t)b] = (uint16_t)__half_as_ushort(hs);
+                sbuf[(size_t)b] = s_eff;
                 for (int j = 0; j < 32; ++j) {
-                    const int qi = (int)std::lrintf(vals[j] * inv);
-                    qbuf[(size_t)(b * 32 + j)] = (int8_t)std::max(-127, std::min(127, qi));
+                    const int qi = std::max(-127, std::min(127, (int)std::lrintf(vals[j] * inv)));
+                    if (check_fp16_deq && std::fabs((float)qi * s_eff) > 65504.0f) ++bad;
+                    qbuf[(size_t)(b * 32 + j)] = (int8_t)qi;
                 }
             }
             if (cudaMemcpyAsync(out_q + done, qbuf.data(), (size_t)n, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(out_s + (done >> 5), sbuf.data(), (size_t)chunks32 * sizeof(__half),
+                cudaMemcpyAsync(out_s + (done >> 5), sbuf.data(), (size_t)chunks32 * sizeof(float),
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess) {
                 e = "dflash2: uploading Q8 '" + name + "' failed";
                 return false;
@@ -1630,23 +1633,24 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         }, e);
         if (!ok) return false;
         if (bad > 0) {
-            e = "dflash2: '" + name + "' contains " + std::to_string(bad) + " non-finite values";
+            e = "dflash2: '" + name + "' contains " + std::to_string(bad) +
+                (check_fp16_deq ? " non-finite or fp16-out-of-range values" : " non-finite values");
             return false;
         }
         const uint64_t fp16_b = (uint64_t)want * 2u;
-        const uint64_t q8_b = (uint64_t)want + (uint64_t)(n_out * nb) * 2u;
+        const uint64_t q8_b = (uint64_t)want + (uint64_t)(n_out * nb) * sizeof(float);
         q8_actual_bytes += q8_b;
         q8_saved_bytes += (fp16_b > q8_b) ? (fp16_b - q8_b) : 0u;
         if (dst != nullptr) {
             dst->q = static_cast<const int8_t*>(base_q);
-            dst->s = static_cast<const __half*>(base_s);
+            dst->s = static_cast<const float*>(base_s);
             dst->n_in = (int)n_in;
         }
         return true;
     };
 
     auto load_proj = [&](const std::string& n, const __half** dst16, Q8Weight* dst8, int64_t n_out, int64_t n_in) {
-        if (q8_proj && (n_in % 32 == 0)) return convert_q8(n, n_out, n_in, nullptr, nullptr, 0, dst8, err);
+        if (q8_proj && (n_in % 32 == 0)) return convert_q8(n, n_out, n_in, nullptr, nullptr, 0, dst8, false, err);
         return load_f16(n, dst16, {n_out, n_in});
     };
 
@@ -1657,8 +1661,8 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     if (!load_proj("candidate_selector.hidden_projection.weight", &hproj, &hproj_q8, rank, hidden)) return false;
     // The two codebooks are stored WITHOUT `.weight`.
     if (q8_codebook && (rank % 32 == 0)) {
-        if (!convert_q8("candidate_selector.predecessor_codebook", vocab, rank, nullptr, nullptr, 0, &pred_cb_q8, err)) return false;
-        if (!convert_q8("candidate_selector.successor_codebook", vocab, rank, nullptr, nullptr, 0, &succ_cb_q8, err)) return false;
+        if (!convert_q8("candidate_selector.predecessor_codebook", vocab, rank, nullptr, nullptr, 0, &pred_cb_q8, true, err)) return false;
+        if (!convert_q8("candidate_selector.successor_codebook", vocab, rank, nullptr, nullptr, 0, &succ_cb_q8, true, err)) return false;
     } else {
         if (!load_f16("candidate_selector.predecessor_codebook", &pred_cb, {vocab, rank})) return false;
         if (!load_f16("candidate_selector.successor_codebook", &succ_cb, {vocab, rank})) return false;
@@ -1678,11 +1682,11 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         if (q8_proj && (hidden % 32 == 0)) {
             void *wq = nullptr, *ws = nullptr;
             if (!alloc(&wq, (size_t) qkv_dim * hidden, "qkv q8", err)) return false;
-            if (!alloc(&ws, (size_t) qkv_dim * (hidden >> 5) * sizeof(__half), "qkv q8_s", err)) return false;
-            L.qkv_q8 = {static_cast<const int8_t*>(wq), static_cast<const __half*>(ws), hidden};
-            if (!convert_q8(p + "self_attn.q_proj.weight", q_dim, hidden, wq, ws, 0, nullptr, err)) return false;
-            if (!convert_q8(p + "self_attn.k_proj.weight", kv_dim, hidden, wq, ws, (size_t)q_dim, nullptr, err)) return false;
-            if (!convert_q8(p + "self_attn.v_proj.weight", kv_dim, hidden, wq, ws, (size_t)(q_dim + kv_dim), nullptr, err)) return false;
+            if (!alloc(&ws, (size_t) qkv_dim * (hidden >> 5) * sizeof(float), "qkv q8_s", err)) return false;
+            L.qkv_q8 = {static_cast<const int8_t*>(wq), static_cast<const float*>(ws), hidden};
+            if (!convert_q8(p + "self_attn.q_proj.weight", q_dim, hidden, wq, ws, 0, nullptr, false, err)) return false;
+            if (!convert_q8(p + "self_attn.k_proj.weight", kv_dim, hidden, wq, ws, (size_t)q_dim, nullptr, false, err)) return false;
+            if (!convert_q8(p + "self_attn.v_proj.weight", kv_dim, hidden, wq, ws, (size_t)(q_dim + kv_dim), nullptr, false, err)) return false;
         } else {
             void* wqkv = nullptr;
             if (!alloc(&wqkv, (size_t) qkv_dim * hidden * 2, "qkv weight", err)) return false;
@@ -1696,10 +1700,10 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
         if (q8_proj && (hidden % 32 == 0)) {
             void *wq = nullptr, *ws = nullptr;
             if (!alloc(&wq, (size_t) 2 * inter * hidden, "gate/up q8", err)) return false;
-            if (!alloc(&ws, (size_t) 2 * inter * (hidden >> 5) * sizeof(__half), "gate/up q8_s", err)) return false;
-            L.gate_up_q8 = {static_cast<const int8_t*>(wq), static_cast<const __half*>(ws), hidden};
-            if (!convert_q8(p + "mlp.gate_proj.weight", inter, hidden, wq, ws, 0, nullptr, err)) return false;
-            if (!convert_q8(p + "mlp.up_proj.weight", inter, hidden, wq, ws, (size_t)inter, nullptr, err)) return false;
+            if (!alloc(&ws, (size_t) 2 * inter * (hidden >> 5) * sizeof(float), "gate/up q8_s", err)) return false;
+            L.gate_up_q8 = {static_cast<const int8_t*>(wq), static_cast<const float*>(ws), hidden};
+            if (!convert_q8(p + "mlp.gate_proj.weight", inter, hidden, wq, ws, 0, nullptr, false, err)) return false;
+            if (!convert_q8(p + "mlp.up_proj.weight", inter, hidden, wq, ws, (size_t)inter, nullptr, false, err)) return false;
         } else {
             void* wgate_up = nullptr;
             if (!alloc(&wgate_up, (size_t) 2 * inter * hidden * 2, "gate/up weight", err)) return false;
@@ -1759,8 +1763,14 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     if (!alloc_t(&ctx_f, (size_t) kChunkRows * taps * thid, "ctx features", err)) return false;
     if (!alloc_t(&ctx_hidden, (size_t) kChunkRows * hidden, "ctx hidden", err)) return false;
     if (!alloc_t(&tmp_kv, (size_t) kChunkRows * 2 * kv_dim, "ctx kv", err)) return false;
-    // the largest GEMM operand: the context's fc input, or the fused SwiGLU's own output
-    const size_t x16_n = std::max((size_t) kChunkRows * taps * thid, bb * inter);
+    // the largest GEMM operand across all append() and propose() calls
+    const size_t x16_n = std::max({
+        (size_t) kChunkRows * (size_t) taps * (size_t) thid,
+        (size_t) kChunkRows * (size_t) hidden,
+        bb * (size_t) hidden,
+        bb * (size_t) q_dim,
+        bb * (size_t) inter,
+    });
     bool any_fp16_proj = !fc_q8.valid() || !hproj_q8.valid();
     bool any_q8_proj = fc_q8.valid() || hproj_q8.valid();
     for (const Layer& L : layers) {
@@ -2037,6 +2047,21 @@ void DFlash2Backend::reset() {
     impl_->ctx_len = 0;
     impl_->next_pos = 0;
     impl_->steps_ = 0;
+}
+
+void DFlash2Backend::truncate(int64_t new_pos) {
+    if (!impl_ || !impl_->loaded) return;
+    if (new_pos < 0) new_pos = 0;
+    if (new_pos >= impl_->next_pos) return;
+    const int64_t drop = impl_->next_pos - new_pos;
+    if (drop >= impl_->ctx_len) {
+        impl_->ring_start = 0;
+        impl_->ctx_len = 0;
+        impl_->next_pos = 0;
+    } else {
+        impl_->next_pos = new_pos;
+        impl_->ctx_len -= drop;
+    }
 }
 
 int DFlash2Backend::slots() const { return impl_->slots; }
