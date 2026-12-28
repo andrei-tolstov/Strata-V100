@@ -1583,7 +1583,13 @@ void nc_linear_f32(cublasHandle_t handle,
                    const uint8_t* A_act_img, uint8_t* act_scratch,
                    size_t scratch_elems) {
     if (M > 6 && W.bf16 != nullptr) {
-        nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
+        const int sm = current_device_sm();
+        const size_t bf16_need = (sm < 70)
+            ? (size_t)2 * ((size_t)W.N * (size_t)W.K + (size_t)M * (size_t)W.K)
+            : ((size_t)W.N * (size_t)W.K + (size_t)M * (size_t)W.K);
+        __nv_bfloat16* bf16_scr = (scratch != nullptr && (scratch_elems == 0 || scratch_elems >= bf16_need))
+                                  ? scratch : nullptr;
+        nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, bf16_scr);
         return;
     }
     if (M > 6 && W.f16_cache != nullptr && scratch != nullptr) {
@@ -1604,7 +1610,13 @@ void nc_linear_f32(cublasHandle_t handle,
         return;
     }
     if (!W.is_fp8 && W.qtype == NcQuantType::BF16) {
-        nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
+        const int sm = current_device_sm();
+        const size_t bf16_need = (sm < 70)
+            ? (size_t)2 * ((size_t)W.N * (size_t)W.K + (size_t)M * (size_t)W.K)
+            : ((size_t)W.N * (size_t)W.K + (size_t)M * (size_t)W.K);
+        __nv_bfloat16* bf16_scr = (scratch != nullptr && (scratch_elems == 0 || scratch_elems >= bf16_need))
+                                  ? scratch : nullptr;
+        nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, bf16_scr);
         return;
     }
     if (M == 1 && (W.K & 15) == 0) {
@@ -6219,6 +6231,30 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
     const size_t n16 = (max_bytes + 15) / 16;
     const unsigned gx = (unsigned)std::max<size_t>(1, std::min<size_t>(64, (n16 + 255) / 256));
     k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
+}
+
+__global__ void k_bf16_to_f32_copy(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = nc_bf16_to_f32_dev(src[i]);
+    }
+}
+
+__global__ void k_f32_to_bf16_copy(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = nc_f32_to_bf16_dev(src[i]);
+    }
+}
+
+void nc_bf16_to_f32_copy(const __nv_bfloat16* src, float* dst, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    const unsigned blocks = (unsigned)std::min<int64_t>(4096, (n + 255) / 256);
+    k_bf16_to_f32_copy<<<blocks, 256, 0, stream>>>(src, dst, n);
+}
+
+void nc_f32_to_bf16_copy(const float* src, __nv_bfloat16* dst, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    const unsigned blocks = (unsigned)std::min<int64_t>(4096, (n + 255) / 256);
+    k_f32_to_bf16_copy<<<blocks, 256, 0, stream>>>(src, dst, n);
 }
 
 #include "nc_trunk_fused.inc"

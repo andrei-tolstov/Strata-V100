@@ -42,6 +42,8 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
+    std::string dflash2_dir;            // --dflash2 DIR: optional DFlash2 block-diffusion drafter checkpoint dir
+    int dflash2_block = 0;              // --dflash2-block N: block size override (0 = checkpoint default, 2..16)
     int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay each GDP block's
                                         // decode / verify segment (T <= 6) as one CUDA graph instead of ~20 launches
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
@@ -72,6 +74,9 @@ struct NcStats {
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
+    uint64_t dflash2_drafted = 0;
+    uint64_t dflash2_accepted = 0;
+    uint64_t dflash2_steps = 0;
     uint64_t lookup_drafted = 0;
     uint64_t lookup_accepted = 0;
     uint64_t lookup_steps = 0;
@@ -82,6 +87,7 @@ struct NcStats {
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
+        dflash2_drafted = dflash2_accepted = dflash2_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = prefill_borrows = 0;
     }
@@ -105,6 +111,8 @@ struct NcPlacementSummary {
     int total_peer_experts = 0;
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
+    bool dflash2_loaded = false;
+    int dflash2_block = 0;
     bool eprof_loaded = false;
 };
 
@@ -353,6 +361,14 @@ public:
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
 
+    bool has_dflash2() const { return placement_.dflash2_loaded; }
+    int dflash2_block() const { return placement_.dflash2_block; }
+
+    // Optional DFlash2 block-diffusion draft + target verification step (when dflash2_dir is loaded).
+    bool step_dflash2_greedy(int last_token, std::vector<int>& out_tokens, std::string& err);
+    bool step_dflash2_sample(int last_token, const NcSamplingParams& sp, std::mt19937_64& rng,
+                             std::vector<int>& out_tokens, std::string& err);
+
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
@@ -364,6 +380,8 @@ public:
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
+    bool step_dflash2_impl(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng,
+                           std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,

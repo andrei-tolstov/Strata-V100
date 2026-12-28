@@ -169,4 +169,89 @@ inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const Nc
     return accepted;
 }
 
+// One speculative-sampling decision for a stochastic draft drawn from a sparse draft distribution `q`
+// over `n_cand` candidate IDs `cand[0..n_cand)` with probabilities `q_probs[0..n_cand)` (summing to 1).
+// Accepts `draft` with probability min(1, p(draft) / q(draft)), and on rejection samples from
+// normalize(max(0, p - q)). Returns the emitted token and sets `accepted`.
+inline int nc_spec_accept_or_resample_q(const NcSamplingDist& d, int draft,
+                                        const int32_t* cand, const float* q_probs, int n_cand,
+                                        std::mt19937_64& rng, bool& accepted) {
+    accepted = false;
+    if (d.greedy) {
+        accepted = (draft == d.ids[0]);
+        return d.ids[0];
+    }
+    const double inv_total = (d.total > 0.0) ? (1.0 / d.total) : 0.0;
+    double p_draft = 0.0;
+    for (size_t i = 0; i < d.ids.size(); ++i) {
+        if (d.ids[i] == draft) { p_draft = d.w[i] * inv_total; break; }
+    }
+    double q_draft = 0.0;
+    for (int c = 0; c < n_cand; ++c) {
+        if (cand[c] == draft && q_probs[c] > 0.0f) q_draft += (double)q_probs[c];
+    }
+    if (p_draft > 0.0) {
+        const double alpha = (q_draft > 0.0) ? std::min(1.0, p_draft / q_draft) : 1.0;
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        if (u(rng) < alpha) { accepted = true; return draft; }
+    }
+
+    // Residual distribution: normalize(max(0, p(x) - q(x))) over support of p (d.ids).
+    std::vector<double> rem(d.ids.size(), 0.0);
+    double rem_sum = 0.0;
+    for (size_t i = 0; i < d.ids.size(); ++i) {
+        const int id = d.ids[i];
+        double qx = 0.0;
+        for (int c = 0; c < n_cand; ++c) {
+            if (cand[c] == id && q_probs[c] > 0.0f) qx += (double)q_probs[c];
+        }
+        const double diff = d.w[i] * inv_total - qx;
+        if (diff > 0.0) {
+            rem[i] = diff;
+            rem_sum += diff;
+        }
+    }
+    if (!(rem_sum > 0.0)) return nc_sample_dist(d, rng);
+    std::uniform_real_distribution<double> dist(0.0, rem_sum);
+    const double r = dist(rng);
+    double acc = 0.0;
+    int last = d.ids.back();
+    for (size_t i = 0; i < d.ids.size(); ++i) {
+        if (rem[i] <= 0.0) continue;
+        acc += rem[i];
+        last = d.ids[i];
+        if (r <= acc) return d.ids[i];
+    }
+    return last;
+}
+
+// Verifies a DFlash2 proposal (n_slots drafted tokens with per-slot sparse distributions q over n_cand
+// candidates) via exact lossless speculative sampling against target_logits(i).
+template <class TargetLogitsFn>
+inline int nc_spec_verify_dflash2(const int32_t* draft_tokens, const int32_t* cand, const float* q_probs,
+                                  int n_slots, int n_cand, int V, const NcSamplingParams& sp,
+                                  TargetLogitsFn&& target_logits, std::mt19937_64& rng,
+                                  std::vector<int>& out_tokens) {
+    NcSamplingDist d;
+    int accepted = 0;
+    for (int e = 0; e < n_slots; ++e) {
+        const float* lg = target_logits(e);
+        if (!lg) return -1;
+        nc_sampling_dist(lg, V, sp, d);
+        bool ok = false;
+        out_tokens.push_back(nc_spec_accept_or_resample_q(
+            d, (int)draft_tokens[e],
+            cand + (size_t)e * (size_t)n_cand,
+            q_probs + (size_t)e * (size_t)n_cand,
+            n_cand, rng, ok));
+        if (!ok) return accepted;
+        ++accepted;
+    }
+    const float* lg = target_logits(n_slots);
+    if (!lg) return -1;
+    nc_sampling_dist(lg, V, sp, d);
+    out_tokens.push_back(nc_sample_dist(d, rng));
+    return accepted;
+}
+
 }  // namespace strata::nemochonk

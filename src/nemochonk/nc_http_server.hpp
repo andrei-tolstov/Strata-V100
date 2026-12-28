@@ -705,10 +705,11 @@ inline int run_openai_http_server(NcEngine& eng,
     const bool bind_loopback = is_loopback_host(scfg.host);
     std::fprintf(stderr,
         "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
-        "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d\n"
+        "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) dflash2=%d (block=%d) max_ctx=%d vram_experts=%d/%d\n"
         "[nc-http] Strata Web UI: add OpenAI-compatible connection with base URL http://%s:%d/v1\n",
         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
-        (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
+        (int)pl.mtp_loaded, opts.mtp_depth, (int)pl.dflash2_loaded, pl.dflash2_block, opts.max_ctx,
+        pl.total_vram_experts, pl.total_moe_experts,
         scfg.host.c_str(), scfg.port);
     if (!bind_loopback) {
         std::fprintf(stderr,
@@ -769,6 +770,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"peer_direct\":" << opts.peer_direct_signal
                 << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
                 << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"dflash2\":" << (pl.dflash2_loaded ? "true" : "false")
+                << ",\"dflash2_block\":" << pl.dflash2_block
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
@@ -1185,7 +1188,23 @@ inline int run_openai_http_server(NcEngine& eng,
 
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
-            if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+            if (pl.dflash2_loaded) {
+                std::vector<int> step_toks;
+                const bool step_ok = temp <= 0.0f
+                    ? eng.step_dflash2_greedy(next_id, step_toks, err)
+                    : eng.step_dflash2_sample(next_id, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                              step_toks, err);
+                if (!step_ok) {
+                    std::fprintf(stderr, "[nc-http] DFlash2 step error: %s\n", err.c_str());
+                    break;
+                }
+                bool keep_going = true;
+                for (size_t si = 0; si + 1 < step_toks.size() && client_alive; ++si) {
+                    if (!consume_token(step_toks[si])) { keep_going = false; break; }
+                }
+                if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
+                next_id = step_toks.back();
+            } else if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
                 const bool step_ok = temp <= 0.0f
                     ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)

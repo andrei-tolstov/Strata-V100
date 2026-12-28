@@ -249,10 +249,12 @@ bool parse_json_file(const std::string& path, JVal& out, std::string& err) {
 struct Geom {
     int layers = 5, heads = 32, kv_heads = 8, hd = 128, inter = 7680, rank = 256, group = 16, taps = 2;
     int block = 8, window = 2048;
-    bool causal = false;              ///< Qwen4 / RadixArk: causal block attention; Flash-Next checkpoints: bidirectional
+    bool causal = false;              ///< Qwen4 / RadixArk: causal block attention; Flash-Next / NemoChonk: bidirectional
     int64_t vocab = 248320;
     float eps = 1e-6f, theta = 10000.0f;
     int32_t mask = 248077;
+    std::vector<bool> full_attn;      ///< per draft layer: true for "full_attention", false for "sliding_attention"
+    std::vector<bool> no_rope;        ///< per draft layer: true when listed in "no_rope_layers"
 };
 
 bool read_geometry(const std::string& dir, const DFlash2Config& cfg, Geom& g, std::string& err) {
@@ -292,7 +294,9 @@ bool read_geometry(const std::string& dir, const DFlash2Config& cfg, Geom& g, st
         return bad("no 'dflash_config' object: this is not a DFlash2 draft checkpoint");
 
     double v = 0;
-    if (!num(&root, "num_hidden_layers", v) || !same("num_hidden_layers", 5, v)) return false;
+    if (!num(&root, "num_hidden_layers", v) || v < 1 || v > 16 || v != std::floor(v))
+        return bad("'num_hidden_layers' must be an integer in 1..16");
+    g.layers = (int) v;
     if (!num(&root, "hidden_size", v) || !same("hidden_size", cfg.draft_hidden, v)) return false;
     if (!num(&root, "intermediate_size", v)) return false;
     if (v < 1 || v > (1 << 20)) return bad("'intermediate_size' is out of range");
@@ -320,25 +324,49 @@ bool read_geometry(const std::string& dir, const DFlash2Config& cfg, Geom& g, st
         if (ab != nullptr && (ab->kind != JVal::Bool || ab->b))
             return bad("'attention_bias' must be false (this architecture has no attention bias)");
     }
-    if (!flag(&root, "use_sliding_window", b) || b != true) return bad("'use_sliding_window' must be true");
-
     const JVal* lt = root.find("layer_types");
     if (lt == nullptr || lt->kind != JVal::Arr || lt->arr.size() != (size_t) g.layers)
         return bad("'layer_types' must hold one attention type per draft layer");
-    for (const JVal& t : lt->arr)
-        if (t.kind != JVal::Str || t.str != "sliding_attention")
-            return bad("every draft layer must be 'sliding_attention'");
+    g.full_attn.assign((size_t) g.layers, false);
+    bool any_sliding = false;
+    for (size_t li = 0; li < lt->arr.size(); ++li) {
+        const JVal& t = lt->arr[li];
+        if (t.kind != JVal::Str) return bad("'layer_types' entries must be strings");
+        if (t.str == "sliding_attention") {
+            g.full_attn[li] = false;
+            any_sliding = true;
+        } else if (t.str == "full_attention") {
+            g.full_attn[li] = true;
+        } else {
+            return bad("unsupported draft layer_type '" + t.str + "' (expected 'sliding_attention' or 'full_attention')");
+        }
+    }
+    if (!flag(&root, "use_sliding_window", b) || (any_sliding && !b))
+        return bad("'use_sliding_window' must be true when any draft layer uses sliding_attention");
+
+    g.no_rope.assign((size_t) g.layers, false);
+    if (const JVal* nrl = root.find("no_rope_layers")) {
+        if (nrl->kind != JVal::Arr) return bad("'no_rope_layers' must be an array");
+        for (const JVal& item : nrl->arr) {
+            if (item.kind != JVal::Num || item.num < 0 || item.num >= g.layers || item.num != std::floor(item.num))
+                return bad("'no_rope_layers' entries must be valid layer indices");
+            g.no_rope[(size_t) item.num] = true;
+        }
+    }
 
     const JVal* act = root.find("hidden_act");
     if (act == nullptr || act->kind != JVal::Str || act->str != "silu")
         return bad("'hidden_act' must be 'silu'");
 
     const JVal* rp = root.find("rope_parameters");
-    if (rp == nullptr) return bad("missing 'rope_parameters'");
-    if (!num(rp, "rope_theta", v) || !close_enough("rope_parameters.rope_theta", (double) cfg.rope_theta, v)) return false;
-    const JVal* rt = rp->find("rope_type");
-    if (rt != nullptr && (rt->kind != JVal::Str || rt->str != "default"))
-        return bad("'rope_parameters.rope_type' must be 'default'");
+    if (rp != nullptr) {
+        if (!num(rp, "rope_theta", v) || !close_enough("rope_parameters.rope_theta", (double) cfg.rope_theta, v)) return false;
+        const JVal* rt = rp->find("rope_type");
+        if (rt != nullptr && (rt->kind != JVal::Str || rt->str != "default"))
+            return bad("'rope_parameters.rope_type' must be 'default'");
+    } else {
+        if (!num(&root, "rope_theta", v) || !close_enough("rope_theta", (double) cfg.rope_theta, v)) return false;
+    }
 
     // Domino projectors (prefix_gru / embed_proj) would change the whole input path.
     if (root.find("projector_type") != nullptr) {
@@ -351,7 +379,9 @@ bool read_geometry(const std::string& dir, const DFlash2Config& cfg, Geom& g, st
     if (v < 2 || v > kDFlash2MaxSlots + 1)
         return bad("'dflash_config.block_size' is out of the supported range");
     g.block = cfg.block_size;   // upstream's set_block_size may override the checkpoint's value
-    if (!num(dc, "conv_kernel_size", v) || !same("dflash_config.conv_kernel_size", 2, v)) return false;
+    if (!num(dc, "conv_kernel_size", v) || v < 1 || v > 8 || v != std::floor(v))
+        return bad("'dflash_config.conv_kernel_size' must be an integer in 1..8");
+    g.taps = (int) v;
     if (!num(dc, "conv_group_size", v) || !same("dflash_config.conv_group_size", 16, v)) return false;
     if (!num(dc, "selector_rank", v) || !same("dflash_config.selector_rank", 256, v)) return false;
     if (!num(dc, "selector_top_k", v) || !same("dflash_config.selector_top_k", cfg.top_k, v)) return false;
@@ -769,8 +799,10 @@ __global__ void attn_kernel(const float* __restrict__ q, const float* __restrict
         }
         float s = -INFINITY;
         const int64_t d = qpos - kpos;                  // uniform across the warp: i depends on wid
-        const bool visible = causal ? (d >= 0 && d < (int64_t) window)
-                                    : (d < (int64_t) window && d > -(int64_t) window);
+        const bool visible = window <= 0
+                                 ? (causal ? (d >= 0) : true)
+                                 : (causal ? (d >= 0 && d < (int64_t) window)
+                                           : (d < (int64_t) window && d > -(int64_t) window));
         if (visible) {
             float4 a[kSlots];
 #pragma unroll
@@ -1107,6 +1139,8 @@ struct DFlash2Backend::Impl {
         const __half* gate_up = nullptr;
         const __half* down = nullptr;
         const __half *attn_kproj = nullptr, *mlp_kproj = nullptr;
+        bool full_attn = false;
+        bool no_rope = false;
     };
     std::vector<Layer> layers;
     const __half* fc = nullptr;
@@ -1381,6 +1415,8 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     layers.resize((size_t) n_layers);
     for (int li = 0; li < n_layers; ++li) {
         Layer& L = layers[(size_t) li];
+        L.full_attn = g.full_attn[(size_t) li];
+        L.no_rope = g.no_rope[(size_t) li];
         const std::string p = "layers." + std::to_string(li) + ".";
         if (!load_f32(p + "input_layernorm.weight", &L.input_ln, {hidden})) return false;
         if (!load_f32(p + "post_attention_layernorm.weight", &L.post_ln, {hidden})) return false;
@@ -1541,8 +1577,10 @@ bool DFlash2Backend::Impl::append(const float* dev_tap_rows, int64_t n_rows, int
             float* tmp_v = tmp_kv + kv_dim_;
             head_rmsnorm_kernel<<<dim3((unsigned) m, (unsigned) kv_heads), 128, 0, stream>>>(
                 tmp_k, L.k_norm, hd, kv2, eps);
-            rope_kernel<<<dim3((unsigned) m, (unsigned) kv_heads), (unsigned) (hd / 2), 0, stream>>>(
-                tmp_k, hd, kv2, pos0, inv_freq);
+            if (!L.no_rope) {
+                rope_kernel<<<dim3((unsigned) m, (unsigned) kv_heads), (unsigned) (hd / 2), 0, stream>>>(
+                    tmp_k, hd, kv2, pos0, inv_freq);
+            }
             const int first = (int) ((ring_start + keep + (off - first_row)) % cap);
             ring_write_kernel<<<(unsigned) m, kThreads, 0, stream>>>(tmp_k, ring_k[(size_t) li], kv_dim_,
                                                                      kv2, cap, first, m);
@@ -1594,16 +1632,19 @@ bool DFlash2Backend::Impl::propose(int32_t anchor_id, int64_t start_pos, const f
                                                                                    qkv_dim, eps);
         head_rmsnorm_kernel<<<dim3((unsigned) bb, (unsigned) nkv), 128, 0, stream>>>(blk_k, L.k_norm,
                                                                                     hd_, qkv_dim, eps);
-        rope_kernel<<<dim3((unsigned) bb, (unsigned) nq), (unsigned) (hd_ / 2), 0, stream>>>(
-            q, hd_, qkv_dim, start_pos, inv_freq);
-        rope_kernel<<<dim3((unsigned) bb, (unsigned) nkv), (unsigned) (hd_ / 2), 0, stream>>>(
-            blk_k, hd_, qkv_dim, start_pos, inv_freq);
+        if (!L.no_rope) {
+            rope_kernel<<<dim3((unsigned) bb, (unsigned) nq), (unsigned) (hd_ / 2), 0, stream>>>(
+                q, hd_, qkv_dim, start_pos, inv_freq);
+            rope_kernel<<<dim3((unsigned) bb, (unsigned) nkv), (unsigned) (hd_ / 2), 0, stream>>>(
+                blk_k, hd_, qkv_dim, start_pos, inv_freq);
+        }
 
         const int n_keys = (int) ctx_len + bb;
         const size_t shmem = ((size_t) n_keys + 32 + (size_t) kThreads) * sizeof(float);
         attn_kernel<<<dim3((unsigned) bb, (unsigned) nq), kThreads, shmem, stream>>>(
             q, ring_k[(size_t) li], ring_v[(size_t) li], blk_k, blk_v, attn_out, bb, nq, nkv, hd_, qkv_dim,
-            qkv_dim, ring_start, cap, (int) ctx_len, next_pos - ctx_len, start_pos, window, scale, causal);
+            qkv_dim, ring_start, cap, (int) ctx_len, next_pos - ctx_len, start_pos,
+            L.full_attn ? 0 : window, scale, causal);
         if (!gemm(L.o, hh, nq * hd_, attn_out, bb, attn_proj, "o_proj", err)) return false;
         grouped_conv_kernel<<<bb, kThreads, 0, stream>>>(attn_proj, delta, L.attn_base, attn_fin, hh, ctaps,
                                                          group, B, 1);

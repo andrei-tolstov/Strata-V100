@@ -419,4 +419,8 @@ void nc_route_down_fused(const float* streams, const float* read_param, const __
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
 void nc_rmsnorm_f32_up_fused(const float* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
 
+// DFlash2 conversion helpers: BF16 <-> FP32 elementwise copy on device
+void nc_bf16_to_f32_copy(const __nv_bfloat16* src, float* dst, int64_t n, cudaStream_t stream);
+void nc_f32_to_bf16_copy(const float* src, __nv_bfloat16* dst, int64_t n, cudaStream_t stream);
+
 }  // namespace strata::nemochonk

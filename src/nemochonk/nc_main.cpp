@@ -144,6 +144,8 @@ void print_usage() {
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
+        "  --dflash2 DIR          Enable DFlash2 block-diffusion drafter checkpoint dir (config.json + model.safetensors)\n"
+        "  --dflash2-block N      Override DFlash2 block size 2..16 (default: checkpoint block_size)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
@@ -677,7 +679,49 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                if (pl.dflash2_loaded) {
+                    std::vector<int> step_toks;
+                    const bool step_ok = temp <= 0.0f
+                        ? eng.step_dflash2_greedy(next_id, step_toks, err)
+                        : eng.step_dflash2_sample(next_id, sp, rng, step_toks, err);
+                    if (!step_ok) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        decode_err = true;
+                        break;
+                    }
+                    if (is_stopped()) {
+                        finish = "stopped";
+                        break;
+                    }
+                    bool stop_loop = false;
+                    for (size_t si = 0; si < step_toks.size(); ++si) {
+                        int tid = step_toks[si];
+                        if (si + 1 < step_toks.size()) {
+                            if (is_stopped()) {
+                                finish = "stopped";
+                                stop_loop = true;
+                                break;
+                            }
+                            std::printf("T %d\n", tid);
+                            std::fflush(stdout);
+                            gen_cnt++;
+                            if (tid == TekkenTokenizer::ID_EOS) {
+                                finish = "stop";
+                                stop_loop = true;
+                                break;
+                            }
+                            if (gen_cnt >= max_new) {
+                                finish = "length";
+                                stop_loop = true;
+                                break;
+                            }
+                        } else {
+                            next_id = tid;
+                        }
+                    }
+                    if (stop_loop) break;
+                } else if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
                     const bool step_ok = temp <= 0.0f
                         ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -846,6 +890,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--dflash2") opts.dflash2_dir = nx();
+        else if (a == "--dflash2-block") opts.dflash2_block = std::atoi(nx().c_str());
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
@@ -1011,7 +1057,15 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || opts.lookup_min_match > 0) {
+                    if (eng.has_dflash2()) {
+                        std::vector<int> step_toks;
+                        if (!eng.step_dflash2_greedy(next_id, step_toks, err)) {
+                            std::fprintf(stderr, "BENCH ERROR (dflash2): %s\n", err.c_str());
+                            return 1;
+                        }
+                        generated += (int)step_toks.size();
+                        next_id = step_toks.back();
+                    } else if (opts.load_mtp || opts.lookup_min_match > 0) {
                         std::vector<int> step_toks;
                         if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
@@ -1034,12 +1088,26 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
-                                     : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
+                const char* mode_lbl = eng.has_dflash2()
+                                     ? (opts.lookup_min_match > 0 ? "DFlash2+Lookup" : "DFlash2")
+                                     : ((opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                                        : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base")));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
+    if (st.dflash2_steps > 0) {
+        std::fprintf(stderr, "[nc] DFlash2: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
+                     100.0 * (double)st.dflash2_accepted / std::max<double>(1.0, (double)st.dflash2_drafted),
+                     (double)(st.dflash2_accepted + st.dflash2_steps) / (double)st.dflash2_steps);
+    }
+    if (st.dflash2_steps > 0) {
+        std::fprintf(stderr, "[nc] DFlash2: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
+                     100.0 * (double)st.dflash2_accepted / std::max<double>(1.0, (double)st.dflash2_drafted),
+                     (double)(st.dflash2_accepted + st.dflash2_steps) / (double)st.dflash2_steps);
+    }
     if (st.mtp_steps > 0) {
         std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
@@ -1161,7 +1229,28 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+        if (eng.has_dflash2()) {
+            std::vector<int> step_toks;
+            const bool step_ok = temp <= 0.0f
+                ? eng.step_dflash2_greedy(next_id, step_toks, err)
+                : eng.step_dflash2_sample(next_id, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                          step_toks, err);
+            if (!step_ok) {
+                std::fprintf(stderr, "\nERROR in DFlash2 decode: %s\n", err.c_str());
+                return 1;
+            }
+            for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
+                int tid = step_toks[si];
+                gen_ids.push_back(tid);
+                std::string sp = tok.decode_token(tid, false);
+                std::fwrite(sp.data(), 1, sp.size(), stdout);
+                std::fflush(stdout);
+                gen_cnt++;
+                if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
+            }
+            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
+            next_id = step_toks.back();
+        } else if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
                 ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -1201,6 +1290,12 @@ int main(int argc, char** argv) {
                  hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
+    if (st.dflash2_steps > 0) {
+        std::fprintf(stderr, "[nc] DFlash2: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
+                     100.0 * (double)st.dflash2_accepted / std::max<double>(1.0, (double)st.dflash2_drafted),
+                     (double)(st.dflash2_accepted + st.dflash2_steps) / (double)st.dflash2_steps);
+    }
     if (st.mtp_steps > 0) {
         std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,

@@ -4464,6 +4464,92 @@ static bool test_milestone6_draft_policy() {
     return ok;
 }
 
+static bool test_dflash2_spec_sampling() {
+    // 1. Verify nc_spec_accept_or_resample_q preserves exact target distribution p over 200k draws
+    const int V = 8;
+    const float target_lg[V] = {2.0f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f, -2.0f};
+    const NcSamplingParams sp{1.0f, 1.0f, 0.005f, 0};
+    NcSamplingDist d;
+    nc_sampling_dist(target_lg, V, sp, d);
+    std::vector<double> p_true(V, 0.0);
+    for (size_t i = 0; i < d.ids.size(); ++i) p_true[d.ids[i]] = d.w[i] / d.total;
+
+    // Skewed draft distribution q over 4 candidates (deliberately different from p)
+    const int32_t cand[4] = {0, 2, 3, 5};
+    const float q_probs[4] = {0.50f, 0.25f, 0.15f, 0.10f};
+
+    std::mt19937_64 rng(20261228ULL);
+    std::discrete_distribution<int> q_draw(q_probs, q_probs + 4);
+    const int N = 200000;
+    std::vector<int> counts(V, 0);
+    int acc_cnt = 0;
+    for (int i = 0; i < N; ++i) {
+        const int draft = cand[q_draw(rng)];
+        bool accepted = false;
+        const int tok = nc_spec_accept_or_resample_q(d, draft, cand, q_probs, 4, rng, accepted);
+        if (tok < 0 || tok >= V) {
+            std::printf("[FAIL] dflash2_spec_sampling: out-of-range token %d\n", tok);
+            return false;
+        }
+        counts[tok]++;
+        if (accepted) acc_cnt++;
+    }
+    double max_err = 0.0;
+    for (int v = 0; v < V; ++v) {
+        const double emp = (double)counts[v] / (double)N;
+        max_err = std::max(max_err, std::fabs(emp - p_true[v]));
+    }
+    if (max_err > 0.008) {
+        std::printf("[FAIL] dflash2_spec_sampling: distribution max_err=%.5f > 0.008\n", max_err);
+        return false;
+    }
+
+    // 2. Verify nc_spec_verify_dflash2 chain greedy + bonus token
+    const int32_t chain_drafts[3] = {0, 1, 2};
+    const int32_t chain_cand[3 * 2] = {0, 1, 1, 2, 2, 3};
+    const float chain_q[3 * 2] = {1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
+    const float lg_rows[4][4] = {
+        {5.0f, 0.0f, 0.0f, 0.0f}, // argmax 0 (accept)
+        {0.0f, 5.0f, 0.0f, 0.0f}, // argmax 1 (accept)
+        {0.0f, 0.0f, 0.0f, 5.0f}, // argmax 3 != 2 (reject -> emit 3)
+        {0.0f, 0.0f, 5.0f, 0.0f},
+    };
+    std::vector<int> out;
+    const NcSamplingParams sp_g{0.0f, 1.0f, 0.0f, 0};
+    int acc = nc_spec_verify_dflash2(chain_drafts, chain_cand, chain_q, 3, 2, 4, sp_g,
+                                     [&](int idx) { return lg_rows[idx]; }, rng, out);
+    if (acc != 2 || out.size() != 3 || out[0] != 0 || out[1] != 1 || out[2] != 3) {
+        std::printf("[FAIL] dflash2_spec_sampling greedy chain: acc=%d size=%zu\n", acc, out.size());
+        return false;
+    }
+
+    // 3. Verify nc_bf16_to_f32_copy and nc_f32_to_bf16_copy round-trip on GPU
+    const int M = 512;
+    std::vector<float> h_in(M), h_out(M, 0.0f);
+    for (int i = 0; i < M; ++i) h_in[i] = (float)(i - 256) * 0.25f;
+    float *d_in = nullptr, *d_out = nullptr;
+    __nv_bfloat16* d_bf = nullptr;
+    cudaMalloc(&d_in, M * sizeof(float));
+    cudaMalloc(&d_out, M * sizeof(float));
+    cudaMalloc(&d_bf, M * sizeof(__nv_bfloat16));
+    cudaMemcpy(d_in, h_in.data(), M * sizeof(float), cudaMemcpyHostToDevice);
+    nc_f32_to_bf16_copy(d_in, d_bf, M, nullptr);
+    nc_bf16_to_f32_copy(d_bf, d_out, M, nullptr);
+    cudaMemcpy(h_out.data(), d_out, M * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_in);
+    cudaFree(d_out);
+    cudaFree(d_bf);
+    float rt_err = 0.0f;
+    for (int i = 0; i < M; ++i) rt_err = std::max(rt_err, std::fabs(h_out[i] - h_in[i]));
+    if (rt_err > 1e-2f) {
+        std::printf("[FAIL] dflash2 bf16<->f32 round-trip max_err=%.5f\n", rt_err);
+        return false;
+    }
+    std::printf("[PASS] dflash2_spec_sampling (max_err=%.5f, acc_rate=%.1f%%, bf16_rt=%.5f)\n",
+                max_err, 100.0 * (double)acc_cnt / (double)N, rt_err);
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -4525,6 +4611,7 @@ int main(int argc, char** argv) {
     ok &= test_milestone4_fused_and_qil();
     ok &= test_milestone5_gdp_inplace_and_fast_topk();
     ok &= test_milestone6_draft_policy();
+    ok &= test_dflash2_spec_sampling();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
