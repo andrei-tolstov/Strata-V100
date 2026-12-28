@@ -901,6 +901,7 @@ int main(int argc, char** argv) {
                              opts.dflash2_q8.c_str());
                 return 2;
             }
+            if (opts.dflash2_q8 == "cb") opts.dflash2_q8 = "codebook";
             if (opts.dflash2_q8 == "off" || opts.dflash2_q8 == "none") opts.dflash2_q8.clear();
         }
         else if (a == "--hybrid-mode") { opts.hybrid_mode = nx(); opts.hybrid_mode_set = true; }

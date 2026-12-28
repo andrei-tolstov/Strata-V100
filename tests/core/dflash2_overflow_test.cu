@@ -176,7 +176,229 @@ bool write_fixture(const std::filesystem::path& dir, std::string& err) {
         "\"num_target_layers\":48,\"rms_norm_eps\":1e-06,"
         "\"rope_parameters\":{\"rope_theta\":10000,\"rope_type\":\"default\"},"
         "\"sliding_window\":2048,\"use_sliding_window\":true,\"vocab_size\":" + std::to_string(kVocab) + "}";
-    return write_file(dir / "config.json", cfg, err);
+    if (!write_file(dir / "config.json", cfg, err)) return false;
+    return true;
+}
+
+bool head_fn(void* ctx, const float* rows, int n_rows, float* logits, void* stream, std::string& err);
+
+/// Non-zero multi-block fixture exercising:
+///  - n_in = 320 > 256 (multi-block blk += 8 loop in gemm_q8_dp4a_kernel)
+///  - n_tok = 6 > kTileM = 4 (blockIdx.y > 0 tiling)
+///  - non-zero SwiGLU MLP (swiglu_q8_kernel + down_proj)
+///  - non-zero conv kernel_projection, hidden_projection, pred/succ codebooks (gather_rows_q8_kernel)
+bool test_q8_multiblock_parity() {
+    constexpr int qH = 320;
+    constexpr int qTH = 320;
+    constexpr int qHC = 1;
+    constexpr int qHeads = 5;
+    constexpr int qKv = 1;
+    constexpr int qHd = 64;
+    constexpr int qInter = 320;
+    constexpr int qVocab = 32;
+    constexpr int qRank = 256;
+    constexpr int qTopK = 16;
+    constexpr int qTaps = 1;
+    constexpr int qCtaps = 2;
+    constexpr int qGroup = 16;
+    constexpr int qGroups = qH / qGroup;
+    constexpr int qLayers = 2;
+    constexpr int qBlock = 6;
+    constexpr int qCtx = 6;
+
+    struct TempDir {
+        std::filesystem::path path;
+        ~TempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } tmp;
+    tmp.path = std::filesystem::temp_directory_path() /
+               ("strata_dflash2_q8_parity_" +
+                std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp.path, ec);
+
+    uint64_t st_rng = 0x9e3779b97f4a7c15ULL;
+    auto next_f = [&](float scale) -> float {
+        st_rng ^= st_rng >> 12;
+        st_rng ^= st_rng << 25;
+        st_rng ^= st_rng >> 27;
+        const uint32_t v = (uint32_t) ((st_rng * 0x2545F4914F6CDD1DULL) >> 40);
+        return ((float) v / (float) (1u << 24) * 2.0f - 1.0f) * scale;
+    };
+    auto add_rand = [&](std::vector<Tensor>& ts, const std::string& name, std::vector<int64_t> dims, float scale) {
+        int64_t n = 1;
+        for (int64_t d : dims) n *= d;
+        std::vector<float> v((size_t) n);
+        for (int64_t i = 0; i < n; ++i) v[(size_t) i] = next_f(scale);
+        add(ts, name.c_str(), std::move(dims), v);
+    };
+
+    std::vector<Tensor> ts;
+    add_rand(ts, "fc.weight", {qH, qTaps * qTH}, 0.08f);
+    add_ones(ts, "hidden_norm.weight", qH);
+    add_ones(ts, "norm.weight", qH);
+    add_rand(ts, "candidate_selector.hidden_projection.weight", {qRank, qH}, 0.15f);
+    add_rand(ts, "candidate_selector.predecessor_codebook", {qVocab, qRank}, 0.25f);
+    add_rand(ts, "candidate_selector.successor_codebook", {qVocab, qRank}, 0.25f);
+    for (int li = 0; li < qLayers; ++li) {
+        const std::string p = "layers." + std::to_string(li) + ".";
+        add_ones(ts, p + "input_layernorm.weight", qH);
+        add_ones(ts, p + "post_attention_layernorm.weight", qH);
+        add_ones(ts, p + "self_attn.q_norm.weight", qHd);
+        add_ones(ts, p + "self_attn.k_norm.weight", qHd);
+        add_rand(ts, p + "self_attn.q_proj.weight", {qHeads * qHd, qH}, 0.08f);
+        add_rand(ts, p + "self_attn.k_proj.weight", {qKv * qHd, qH}, 0.08f);
+        add_rand(ts, p + "self_attn.v_proj.weight", {qKv * qHd, qH}, 0.08f);
+        add_rand(ts, p + "self_attn.o_proj.weight", {qH, qHeads * qHd}, 0.08f);
+        add_rand(ts, p + "mlp.gate_proj.weight", {qInter, qH}, 0.08f);
+        add_rand(ts, p + "mlp.up_proj.weight", {qInter, qH}, 0.08f);
+        add_rand(ts, p + "mlp.down_proj.weight", {qH, qInter}, 0.08f);
+        for (const char* conv : {"attention_conv", "mlp_conv"}) {
+            const std::string c = p + conv + ".";
+            std::vector<float> base((size_t) 2 * qCtaps * qH, 0.0f);
+            for (int side = 0; side < 2; ++side)
+                for (int ch = 0; ch < qH; ++ch) base[(size_t) side * qCtaps * qH + ch] = 1.0f;
+            add(ts, (c + "base_kernel").c_str(), {2, qCtaps, qH}, base);
+            add_rand(ts, c + "kernel_projection.weight", {2 * qCtaps * qGroups, qH}, 0.05f);
+        }
+    }
+
+    std::string hdr = "{";
+    std::string blob;
+    uint64_t off = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const Tensor& t = ts[i];
+        const uint64_t bytes = (uint64_t) t.data.size() * 2;
+        if (i != 0) hdr += ",";
+        hdr += "\"" + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < t.dims.size(); ++d) hdr += (d ? "," : "") + std::to_string(t.dims[d]);
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+        off += bytes;
+        blob.append(reinterpret_cast<const char*>(t.data.data()), (size_t) bytes);
+    }
+    hdr += "}";
+    std::string file;
+    const uint64_t n = hdr.size();
+    file.append(reinterpret_cast<const char*>(&n), 8);
+    file += hdr;
+    file += blob;
+    std::string err;
+    if (!write_file(tmp.path / "model.safetensors", file, err)) {
+        std::fprintf(stderr, "q8 parity safetensors: %s\n", err.c_str());
+        return false;
+    }
+    const std::string cfg_json =
+        "{\"architectures\":[\"DFlash2DraftModel\"],\"attention_bias\":false,"
+        "\"dflash_config\":{\"block_size\":" + std::to_string(qBlock) +
+        ",\"conv_group_size\":" + std::to_string(qGroup) + ",\"conv_kernel_size\":" + std::to_string(qCtaps) +
+        ",\"mask_token_id\":1,\"selector_rank\":" + std::to_string(qRank) +
+        ",\"selector_top_k\":" + std::to_string(qTopK) + ",\"target_layer_ids\":[1]},"
+        "\"dtype\":\"bfloat16\",\"head_dim\":" + std::to_string(qHd) + ",\"hidden_act\":\"silu\","
+        "\"hidden_size\":" + std::to_string(qH) + ",\"intermediate_size\":" + std::to_string(qInter) +
+        ",\"is_causal\":false,\"layer_types\":[\"sliding_attention\",\"sliding_attention\"],"
+        "\"model_type\":\"qwen3\","
+        "\"num_attention_heads\":" + std::to_string(qHeads) + ",\"num_hidden_layers\":" +
+        std::to_string(qLayers) + ",\"num_key_value_heads\":" + std::to_string(qKv) + ","
+        "\"num_target_layers\":48,\"rms_norm_eps\":1e-06,"
+        "\"rope_parameters\":{\"rope_theta\":10000,\"rope_type\":\"default\"},"
+        "\"sliding_window\":2048,\"use_sliding_window\":true,\"vocab_size\":" + std::to_string(qVocab) + "}";
+    if (!write_file(tmp.path / "config.json", cfg_json, err)) {
+        std::fprintf(stderr, "q8 parity config: %s\n", err.c_str());
+        return false;
+    }
+
+    std::vector<float> emb((size_t) qBlock * qH);
+    for (size_t i = 0; i < emb.size(); ++i) emb[i] = next_f(0.8f);
+    std::vector<float> feats((size_t) qTaps * qCtx * qHC * qTH);
+    for (size_t i = 0; i < feats.size(); ++i) feats[i] = next_f(0.8f);
+
+    float* d_emb = nullptr;
+    float* d_feats = nullptr;
+    if (cudaMalloc(&d_emb, emb.size() * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_feats, feats.size() * sizeof(float)) != cudaSuccess) {
+        if (d_emb) cudaFree(d_emb);
+        if (d_feats) cudaFree(d_feats);
+        return false;
+    }
+    cudaMemcpy(d_emb, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_feats, feats.data(), feats.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    strata::core::DFlash2Config cfg;
+    cfg.model_dir = tmp.path.string();
+    cfg.device = 0;
+    cfg.block_size = qBlock;
+    cfg.n_taps = qTaps;
+    cfg.tap_layers = {1};
+    cfg.target_hidden = qTH;
+    cfg.hc_streams = qHC;
+    cfg.draft_hidden = qH;
+    cfg.vocab = qVocab;
+    cfg.max_context = 2047;
+    cfg.sliding_window = 2048;
+    cfg.top_k = qTopK;
+
+    auto run_arm = [&](bool q8, std::vector<float>& ph_out, std::vector<float>& q_out) -> bool {
+        strata::core::DFlash2Config c = cfg;
+        c.q8_proj = q8;
+        c.q8_codebook = q8;
+        strata::core::DFlash2Backend b;
+        if (!b.load(c, err)) { std::fprintf(stderr, "q8 parity load(%d): %s\n", (int) q8, err.c_str()); return false; }
+        b.set_target_head(head_fn, nullptr);
+        if (!b.append_features(d_feats, qCtx, 0, 0, err)) {
+            std::fprintf(stderr, "q8 parity append(%d): %s\n", (int) q8, err.c_str());
+            return false;
+        }
+        const float u[qBlock - 1] = {0.25f, 0.55f, 0.15f, 0.75f, 0.40f};
+        strata::core::DFlash2Proposal p_out;
+        if (!b.propose(3, qCtx, d_emb, 1.0f, /*greedy=*/false, u, p_out, err)) {
+            std::fprintf(stderr, "q8 parity propose(%d): %s\n", (int) q8, err.c_str());
+            return false;
+        }
+        const size_t qn = (size_t) p_out.n_slots * (size_t) p_out.n_cand;
+        q_out.assign(p_out.q, p_out.q + qn);
+        ph_out.resize((size_t) b.slots() * qH);
+        if (!b.copy_pred_hidden(ph_out.data(), err)) {
+            std::fprintf(stderr, "q8 parity copy_pred_hidden(%d): %s\n", (int) q8, err.c_str());
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<float> ph16, ph8, q16, q8;
+    bool ok = run_arm(false, ph16, q16) && run_arm(true, ph8, q8);
+    cudaFree(d_emb);
+    cudaFree(d_feats);
+    if (!ok) return false;
+
+    double dot = 0.0, n16 = 0.0, n8 = 0.0;
+    for (size_t i = 0; i < ph16.size(); ++i) {
+        if (!std::isfinite(ph8[i])) {
+            std::fprintf(stderr, "q8 parity: non-finite pred_hidden[%zu]\n", i);
+            return false;
+        }
+        dot += (double) ph16[i] * (double) ph8[i];
+        n16 += (double) ph16[i] * (double) ph16[i];
+        n8 += (double) ph8[i] * (double) ph8[i];
+    }
+    const double cos_sim = dot / (std::sqrt(n16 * n8) + 1e-12);
+    double max_q_diff = 0.0;
+    for (size_t i = 0; i < q16.size(); ++i) {
+        if (!std::isfinite(q8[i])) {
+            std::fprintf(stderr, "q8 parity: non-finite q[%zu]\n", i);
+            return false;
+        }
+        max_q_diff = std::max(max_q_diff, std::fabs((double) q16[i] - (double) q8[i]));
+    }
+    std::printf("dflash2 q8_32 multi-block parity (H=%d, B=%d, L=%d): pred_hidden cos=%.6f, max_q_diff=%.5f\n",
+                qH, qBlock, qLayers, cos_sim, max_q_diff);
+    if (cos_sim < 0.995 || max_q_diff > 0.05) {
+        std::fprintf(stderr, "q8 parity failed: cos=%.6f (<0.995) or max_q_diff=%.5f (>0.05)\n",
+                     cos_sim, max_q_diff);
+        return false;
+    }
+    return true;
 }
 
 /// The fixture's target head: logits[r][v] = (v * 13 + r) % 32 - 32 distinct values per row, so the
@@ -452,6 +674,7 @@ int main() {
 
     cudaFree(d_emb);
     cudaFree(d_feats);
+    if (rc == 0 && !test_q8_multiblock_parity()) rc = 1;
     if (rc == 0) std::puts("dflash2 overflow + q8_32 regression: ok");
     return rc;
 }

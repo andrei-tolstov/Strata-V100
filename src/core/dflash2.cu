@@ -1391,6 +1391,7 @@ struct DFlash2Backend::Impl {
 
     bool gemm_q8(const Q8Weight& W, int n_out, int n_in, const float* x, int n_tok, float* y,
                  const char* what, std::string& err) {
+        if (n_tok <= 0 || n_out <= 0) return true;
         const int64_t n_blocks = ((int64_t)n_tok * n_in) >> 5;
         if (n_blocks > 0) {
             constexpr int kWarpsPerBlock = 8;
@@ -1610,6 +1611,7 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
                 const float raw_s = amax * (1.0f / 127.0f);
                 const __half hs = __float2half_rn(raw_s);
                 const float s_eff = __half2float(hs);
+                if (!std::isfinite(s_eff)) ++bad;
                 const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
                 sbuf[(size_t)b] = (uint16_t)__half_as_ushort(hs);
                 for (int j = 0; j < 32; ++j) {
@@ -1759,8 +1761,22 @@ bool DFlash2Backend::Impl::load(const DFlash2Config& c, std::string& err) {
     if (!alloc_t(&tmp_kv, (size_t) kChunkRows * 2 * kv_dim, "ctx kv", err)) return false;
     // the largest GEMM operand: the context's fc input, or the fused SwiGLU's own output
     const size_t x16_n = std::max((size_t) kChunkRows * taps * thid, bb * inter);
-    if (!alloc_t(&x16, x16_n, "gemm operand", err)) return false;
-    if (q8_proj) {
+    bool any_fp16_proj = !fc_q8.valid() || !hproj_q8.valid();
+    bool any_q8_proj = fc_q8.valid() || hproj_q8.valid();
+    for (const Layer& L : layers) {
+        if (!L.qkv_q8.valid() || !L.o_q8.valid() || !L.gate_up_q8.valid() ||
+            !L.down_q8.valid() || !L.attn_kproj_q8.valid() || !L.mlp_kproj_q8.valid()) {
+            any_fp16_proj = true;
+        }
+        if (L.qkv_q8.valid() || L.o_q8.valid() || L.gate_up_q8.valid() ||
+            L.down_q8.valid() || L.attn_kproj_q8.valid() || L.mlp_kproj_q8.valid()) {
+            any_q8_proj = true;
+        }
+    }
+    if (any_fp16_proj) {
+        if (!alloc_t(&x16, x16_n, "gemm operand", err)) return false;
+    }
+    if (any_q8_proj) {
         if (!alloc_t(&x_q8, x16_n, "q8 operand", err)) return false;
         if (!alloc_t(&x_q8_s, (x16_n + 31) >> 5, "q8 operand scales", err)) return false;
     }

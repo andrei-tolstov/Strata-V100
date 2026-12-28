@@ -124,7 +124,8 @@ They do not change the draft algorithm or the FP32 accumulation rules.
   at load time (analogous to `--mtp-q4`), halving DFlash2 weight VRAM
   (e.g. `1.84 GiB -> ~0.98 GiB` on NemoChonk, freeing ~870 MiB for the MoE
   expert VRAM cache). `proj` quantizes all linear projections (`fc`, `qkv`,
-  `o_proj`, `gate_up`, `down_proj`, `hidden_proj`) and runs fused block-32
+  `o_proj`, `gate_up`, `down_proj`, `attn_kproj`, `mlp_kproj`, `hidden_proj`)
+  and runs fused block-32
   DP4A GEMM kernels with FP32 accumulation/output; `codebook` (or `cb`)
   quantizes the candidate selector's `predecessor_codebook` and
   `successor_codebook` with on-the-fly dequantize-gather; `all` enables both.

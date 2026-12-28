@@ -3448,6 +3448,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: --dflash2-q8 takes all, proj, codebook, or off\n");
                 return 2;
             }
+            if (o.dflash2_q8 == "cb") o.dflash2_q8 = "codebook";
             if (o.dflash2_q8 == "off" || o.dflash2_q8 == "none") o.dflash2_q8.clear();
         }
         else if (a == "--hybrid-mode") {
