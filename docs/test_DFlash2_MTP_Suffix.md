@@ -18,15 +18,20 @@
               spec_prob_test dflash2_attention_test dflash2_overflow_test spec_verify_parity
    ```
 
-2. **Чекпоинты драфтеров (для Qwen3.8-Flash-Next):**
-   - MTP: существующий каталог `--mtp /opt/models/flash_next/strata/mtp`
-   - DFlash2 (если ещё не скачан):
-     ```bash
-     hf download incoai/Qwen3.8-Flash-Next-DFlash2 \
-       config.json model.safetensors \
-       --revision a22a1744e85c17364dcc54a6a420af7135d4c7f6 \
-       --local-dir /opt/models/flash_next/dflash2
-     ```
+2. **Чекпоинты драфтеров:**
+   - **Qwen3.8-Flash-Next (`strata`):**
+     - MTP: `--mtp /opt/models/flash_next/strata/mtp`
+     - DFlash2:
+       ```bash
+       hf download incoai/Qwen3.8-Flash-Next-DFlash2 \
+         config.json model.safetensors \
+         --revision a22a1744e85c17364dcc54a6a420af7135d4c7f6 \
+         --local-dir /opt/models/flash_next/dflash2
+       ```
+   - **NemoChonk-Nano-95B (`strata-nemochonk`):**
+     - MTP: `--mtp /opt/models/mistral5_nano_95b/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
+     - DFlash2: `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`--dflash2 /opt/models/mistral5_nano_95b/dflash2`)
+     - Все ключи этого плана унифицированы между `strata` и `strata-nemochonk` (`--spec`, `--dflash2`, `--dflash2-block`, `--mtp`, `--mtp-max-t`, `--spec-min-p`, `--spec-long-ctx`, `--suffix-draft`, `--lookup-chain`, `--lookup-chain-min`, `--hybrid-mode`, `--vram-reserve-mib`, `--kv int8`, `--max-new`, `--temperature`, `STRATA_HYBRID_ALTERNATE=1`, `STRATA_DECODE_TIMING=1`). Исключение: `--mtp-q4` относится только к `strata` (в `strata-nemochonk` квантование MTP задаётся самим GGUF-файлом в `--mtp`).
 
 3. **Общие правила чистых замеров:**
    - Остановить сторонние клиенты и фоновые GPU-процессы (`nvidia-smi` должен показывать свободную карту).

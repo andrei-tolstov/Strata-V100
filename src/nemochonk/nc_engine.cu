@@ -767,6 +767,7 @@ struct NcEngine::Impl {
     strata::core::DFlash2Backend df2;
     bool df2_loaded = false;
     bool df2_defer_append = false;
+    uint64_t hybrid_alt_step = 0;
     int df2_n_taps = 0;
     int df2_tap_stride = 0;
     std::vector<int> df2_tap_for_next_block;
@@ -4406,8 +4407,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
     }
-    if (!opts.dflash2_dir.empty() && (opts.load_mtp || !opts.mtp_dir.empty())) {
-        err = "--dflash2 cannot be combined with --mtp / --mtp-dir / --mtp-gguf";
+    if (opts.hybrid_mode != "auto" && opts.hybrid_mode != "dflash2" &&
+        opts.hybrid_mode != "mtp" && opts.hybrid_mode != "long-ctx") {
+        err = "--hybrid-mode must be one of: auto, dflash2, mtp, long-ctx (got '" + opts.hybrid_mode + "')";
+        return false;
+    }
+    if (opts.hybrid_mode_set && (opts.dflash2_dir.empty() || !opts.load_mtp)) {
+        err = "--hybrid-mode requires both --dflash2 and --mtp";
+        return false;
+    }
+    if (!opts.dflash2_dir.empty() && opts.load_mtp && opts.hybrid_mode == "long-ctx" && opts.spec_long_ctx <= 0) {
+        err = "--hybrid-mode long-ctx requires --spec-long-ctx N (> 0)";
         return false;
     }
     strata::core::DFlash2Config df2_cfg;
@@ -4415,9 +4425,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (use_df2) {
         if (!nc_parse_dflash2_config(opts.dflash2_dir, opts.dflash2_block, cfg_, df2_cfg, err)) return false;
     }
-    impl_->gdp_hist_slots = use_df2
-        ? std::max(6, df2_cfg.block_size)
-        : (((opts.load_mtp && cfg_.has_mtp) || opts.lookup_min_match > 0) ? 6 : 0);
+    {
+        int max_win = 0;
+        if (use_df2) max_win = std::max(max_win, df2_cfg.block_size);
+        if (opts.load_mtp && cfg_.has_mtp) max_win = std::max(max_win, std::clamp(opts.mtp_depth + 1, 2, 6));
+        if (opts.lookup_min_match > 0) max_win = std::max(max_win, std::clamp(opts.lookup_max_t + 1, 2, 8));
+        if (opts.lookup_chain > 0 && max_win >= 2) max_win = std::min(16, max_win + opts.lookup_chain);
+        if (opts.spec >= 2 && max_win > opts.spec) max_win = opts.spec;
+        impl_->gdp_hist_slots = (opts.spec != 1 && max_win >= 2) ? std::max(6, max_win) : 0;
+    }
     if (opts.load_mtp && !opts.mtp_dir.empty()) {
         if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
             if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
@@ -5630,8 +5646,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
-    if (opts.lookup_min_match > 0) {
-        const int min_m = std::max(3, opts.lookup_min_match);
+    if (opts.lookup_min_match > 0 || opts.lookup_chain > 0) {
+        const int min_m = std::max(3, opts.lookup_min_match > 0 ? opts.lookup_min_match : opts.lookup_chain_min);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
             min_m, 32, (size_t)std::max(opts.max_ctx, 16384));
         impl_->suffix_drafter->configure_from_env();
@@ -5708,6 +5724,7 @@ void NcEngine::reset_state() {
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
     if (impl_->df2_loaded) impl_->df2.reset();
+    impl_->hybrid_alt_step = 0;
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
@@ -7063,28 +7080,38 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     return true;
 }
 
+bool NcEngine::step_spec_greedy(int last_token, std::vector<int>& out_tokens, std::string& err) {
+    return step_spec_impl(last_token, nullptr, nullptr, out_tokens, err);
+}
+
+bool NcEngine::step_spec_sample(int last_token, const NcSamplingParams& sp, std::mt19937_64& rng,
+                                std::vector<int>& out_tokens, std::string& err) {
+    return step_spec_impl(last_token, &sp, &rng, out_tokens, err);
+}
+
 bool NcEngine::step_dflash2_greedy(int last_token, std::vector<int>& out_tokens, std::string& err) {
-    return step_dflash2_impl(last_token, nullptr, nullptr, out_tokens, err);
+    return step_spec_impl(last_token, nullptr, nullptr, out_tokens, err);
 }
 
 bool NcEngine::step_dflash2_sample(int last_token, const NcSamplingParams& sp, std::mt19937_64& rng,
                                    std::vector<int>& out_tokens, std::string& err) {
-    return step_dflash2_impl(last_token, &sp, &rng, out_tokens, err);
+    return step_spec_impl(last_token, &sp, &rng, out_tokens, err);
 }
 
-bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng,
-                                 std::vector<int>& out_tokens, std::string& err) {
+bool NcEngine::step_spec_impl(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng,
+                              std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
-    if (!impl_->df2_loaded) {
-        return step_mtp_impl(last_token, 0, sp, rng, out_tokens, err);
-    }
+    const bool d2_on = impl_->df2_loaded;
+    const bool mtp_on = impl_->mtp.loaded;
+    const bool sfx_on = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
+    const bool chain_on = (impl_->suffix_drafter && opts_.lookup_chain > 0);
 
-    const int max_verify = std::min(impl_->df2.slots(),
-                                    std::min(nc_max_verify_drafts(impl_->df2.slots(), opts_.max_chunk),
-                                             std::max(0, opts_.max_ctx - cur_pos_ - 1)));
-    if (max_verify <= 0) {
+    // If --spec 1 or no drafter is active, or temp>0 with MTP-only and --mtp-sample 0, do plain decode.
+    const bool temp_pos = (sp != nullptr && sp->temp > 0.0f);
+    if (opts_.spec == 1 || (!d2_on && !mtp_on && !sfx_on) ||
+        (!d2_on && temp_pos && !opts_.mtp_sample)) {
         int nxt = 0;
-        if (sp) {
+        if (temp_pos) {
             std::vector<float> lg;
             if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
             nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
@@ -7095,59 +7122,256 @@ bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std
         return true;
     }
 
+    // Pure MTP/Lookup path without DFlash2 and without lookup_chain/spec_min_p/spec_long_ctx:
+    // delegate directly when no hybrid/DFlash2 features are needed? No — step_spec_impl handles ALL modes uniformly!
+    const auto t_round0 = std::chrono::steady_clock::now();
     const int H = cfg_.dim;
     auto& gl = impl_->gpus.back();
+    auto& m = impl_->mtp;
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+
     const int saved_pos = cur_pos_;
+    const int saved_mtp_pos = m.pos;
 
-    // Optional suffix-lookup fast path before DFlash2
-    std::vector<int> draft_ids;
-    bool used_lookup = false;
-    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
-                              nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
-    if (have_lookup) {
-        impl_->sync_suffix_and_append(active_tokens_, last_token);
-        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1,
-                                     std::min(5, max_verify));
-        int32_t lbuf[5] = {};
-        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
-        if (ln >= 2 && saved_pos + 1 + ln < opts_.max_ctx) {
-            draft_ids.reserve((size_t)ln);
-            for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
-            used_lookup = true;
-        }
-    }
-
-    strata::core::DFlash2Proposal prop;
-    if (!used_lookup) {
-        // 1. Stage anchor token embedding into row 0 of gl.d_df2_block_emb (rows 1..B-1 hold mask_token_id)
-        uint16_t* anchor_bf16 = impl_->h_emb_stage;
-        impl_->stage_token_embeddings(&last_token, 1, H, cfg_.vocab_size, anchor_bf16);
-        for (int i = 0; i < H; ++i) {
-            const uint32_t u = (uint32_t)anchor_bf16[i] << 16;
-            std::memcpy(&gl.h_df2_anchor_f32[i], &u, sizeof(float));
-        }
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        NC_CUDA_CHECK(cudaMemcpy(gl.d_df2_block_emb, gl.h_df2_anchor_f32, (size_t)H * sizeof(float),
-                                 cudaMemcpyHostToDevice));
-
-        float uniforms[strata::core::kDFlash2MaxSlots] = {};
-        const bool greedy = (sp == nullptr || sp->temp <= 0.0f);
-        if (!greedy && rng != nullptr) {
-            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
-            for (int e = 0; e < impl_->df2.slots(); ++e) uniforms[e] = udist(*rng);
-        }
-        const float prop_temp = greedy ? 1.0f : sp->temp;
-        if (!impl_->df2.propose((int32_t)last_token, (int64_t)saved_pos, gl.d_df2_block_emb,
-                                prop_temp, greedy, greedy ? nullptr : uniforms, prop, err)) {
+    int spec_cap = (opts_.spec >= 2) ? (opts_.spec - 1) : 15;
+    const int max_hist_drafts = std::max(0, impl_->gdp_hist_slots - 1);
+    const int max_verify = std::min({spec_cap, max_hist_drafts,
+                                     nc_max_verify_drafts(spec_cap, opts_.max_chunk),
+                                     std::max(0, opts_.max_ctx - cur_pos_ - 1)});
+    if (max_verify <= 0) {
+        int nxt = 0;
+        if (temp_pos) {
+            std::vector<float> lg;
+            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+        } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
             return false;
         }
-        const int n_drafts = std::min(prop.n_slots, max_verify);
-        draft_ids.reserve((size_t)n_drafts);
-        for (int e = 0; e < n_drafts; ++e) draft_ids.push_back((int)prop.tokens[e]);
+        out_tokens.push_back(nxt);
+        return true;
     }
 
-    // 2. Single batched trunk verify pass on [last_token, draft_0, ..., draft_{k-1}] with GDP history + deferred DFlash2 tap append
+    // Effective MTP depth (respecting --spec-long-ctx when MTP-only, --mtp-adaptive, and max_verify)
+    int mtp_cap = std::min({opts_.mtp_depth, 5, max_verify});
+    if (mtp_on && !d2_on && opts_.spec_long_ctx > 0 && cur_pos_ >= opts_.spec_long_ctx && mtp_cap > 1) {
+        mtp_cap = 1;
+    }
+    int req_mtp_depth = mtp_cap;
+    if (opts_.mtp_adaptive && mtp_on && !d2_on && mtp_cap > 1) {
+        req_mtp_depth = std::clamp(impl_->mtp_eff_depth, 0, mtp_cap);
+        if (req_mtp_depth == 0) {
+            if (++impl_->mtp_cooldown >= 16) { impl_->mtp_cooldown = 0; req_mtp_depth = 1; }
+        }
+    }
+    const bool mtp_avail = mtp_on && req_mtp_depth > 0 && (!temp_pos || opts_.mtp_sample);
+    const int d2_slots_cap = d2_on ? std::min(impl_->df2.slots(), max_verify) : 0;
+    const bool d2_avail = d2_on && d2_slots_cap > 0;
+
+    // 1. Choose primary neural drafter (DFlash2 vs MTP in hybrid mode)
+    static const bool hybrid_alt = []() {
+        const char* v = std::getenv("STRATA_HYBRID_ALTERNATE");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    using strata::spec::Drafter;
+    Drafter primary = Drafter::Mtp;
+    if (d2_avail && mtp_avail) {
+        if (hybrid_alt) {
+            primary = ((impl_->hybrid_alt_step++ & 1u) == 0u) ? Drafter::DFlash2 : Drafter::Mtp;
+        } else if (opts_.hybrid_mode == "dflash2") {
+            primary = Drafter::DFlash2;
+        } else if (opts_.hybrid_mode == "mtp") {
+            primary = Drafter::Mtp;
+        } else if (opts_.hybrid_mode == "long-ctx") {
+            const int64_t thresh = opts_.spec_long_ctx > 0 ? opts_.spec_long_ctx : 2048;
+            primary = (cur_pos_ >= thresh) ? Drafter::Mtp : Drafter::DFlash2;
+        } else if (impl_->draft_policy) {
+            primary = impl_->draft_policy->choose_primary(
+                std::min(d2_slots_cap + 1, strata::spec::DraftPolicy::kMaxT),
+                std::min(req_mtp_depth + 1, strata::spec::DraftPolicy::kMaxT),
+                true, true);
+        } else {
+            primary = Drafter::DFlash2;
+        }
+    } else if (d2_avail) {
+        primary = Drafter::DFlash2;
+    } else {
+        primary = Drafter::Mtp;
+    }
+
+    const int primary_t = (primary == Drafter::DFlash2 && d2_avail)
+        ? (d2_slots_cap + 1)
+        : (mtp_avail ? (req_mtp_depth + 1) : 1);
+
+    // 2. Suffix-lookup probe & policy arbitration against chosen primary
+    std::vector<int> draft_ids;
+    bool used_lookup = false;
+    bool used_dflash2 = false;
+    bool used_mtp = false;
+    int lookup_match_len = 0;
+    int n_primary = 0;
+    int n_chained = 0;
+    int chain_match_len = 0;
+    strata::core::DFlash2Proposal prop;
+
+    if (sfx_on || chain_on) {
+        impl_->sync_suffix_and_append(active_tokens_, last_token);
+    }
+    if (sfx_on) {
+        const int max_l = std::clamp(opts_.lookup_max_t, 1, std::min(7, max_verify));
+        int32_t lbuf[8] = {};
+        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
+        lookup_match_len = impl_->suffix_drafter->last_match();
+        const int min_accept_len = ((d2_avail || mtp_avail) && primary_t >= 3) ? 2 : 1;
+        if (ln >= min_accept_len && saved_pos + 1 + ln < opts_.max_ctx) {
+            int take_l = ln;
+            bool take_lookup = true;
+            if (impl_->draft_policy && (d2_avail || mtp_avail)) {
+                const auto pick = impl_->draft_policy->choose_with(
+                    primary, std::min(primary_t, strata::spec::DraftPolicy::kMaxT), ln, lookup_match_len);
+                take_lookup = pick.lookup && pick.t >= 2;
+                if (take_lookup) take_l = std::min(ln, pick.t - 1);
+            }
+            if (take_lookup) {
+                draft_ids.reserve((size_t)take_l);
+                for (int i = 0; i < take_l; ++i) draft_ids.push_back((int)lbuf[i]);
+                used_lookup = true;
+            }
+        }
+    }
+
+    // 3. Primary neural drafting (DFlash2 or MTP) if lookup didn't win
+    if (!used_lookup) {
+        if (primary == Drafter::DFlash2 && d2_avail) {
+            uint16_t* anchor_bf16 = impl_->h_emb_stage;
+            impl_->stage_token_embeddings(&last_token, 1, H, cfg_.vocab_size, anchor_bf16);
+            for (int i = 0; i < H; ++i) {
+                const uint32_t u = (uint32_t)anchor_bf16[i] << 16;
+                std::memcpy(&gl.h_df2_anchor_f32[i], &u, sizeof(float));
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            NC_CUDA_CHECK(cudaMemcpy(gl.d_df2_block_emb, gl.h_df2_anchor_f32, (size_t)H * sizeof(float),
+                                     cudaMemcpyHostToDevice));
+
+            float uniforms[strata::core::kDFlash2MaxSlots] = {};
+            const bool greedy = !temp_pos;
+            if (!greedy && rng != nullptr) {
+                std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+                for (int e = 0; e < impl_->df2.slots(); ++e) uniforms[e] = udist(*rng);
+            }
+            const float prop_temp = greedy ? 1.0f : sp->temp;
+            if (!impl_->df2.propose((int32_t)last_token, (int64_t)saved_pos, gl.d_df2_block_emb,
+                                    prop_temp, greedy, greedy ? nullptr : uniforms, prop, err)) {
+                return false;
+            }
+            int n_d2 = std::min(prop.n_slots, d2_slots_cap);
+            if (opts_.spec_min_p > 0.0) {
+                int kept = 0;
+                for (int e = 0; e < n_d2; ++e) {
+                    const int32_t tok = prop.tokens[e];
+                    double q_tok = 0.0;
+                    for (int c = 0; c < prop.n_cand; ++c) {
+                        if (prop.cand[(size_t)e * prop.n_cand + c] == tok) {
+                            q_tok += (double)prop.q[(size_t)e * prop.n_cand + c];
+                        }
+                    }
+                    if (q_tok < opts_.spec_min_p) break;
+                    ++kept;
+                }
+                n_d2 = kept;
+            }
+            draft_ids.reserve((size_t)n_d2);
+            for (int e = 0; e < n_d2; ++e) draft_ids.push_back((int)prop.tokens[e]);
+            n_primary = n_d2;
+            used_dflash2 = true;
+        } else if (mtp_avail) {
+            const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_mtp_depth + 1);
+            if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
+            draft_ids.reserve((size_t)req_mtp_depth);
+            int cur_tok = last_token;
+            __nv_bfloat16* cur_h = gl.d_saved_last_h;
+            for (int d = 0; d < req_mtp_depth; ++d) {
+                if (m.pos >= opts_.max_ctx) break;
+                impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                                    opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
+                cur_h = gl.d_final_h;
+                nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream,
+                              nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                int pred = 0;
+                float max_l = 0.0f;
+                cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                cudaMemcpyAsync(&max_l, gl.d_argmax_val, sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+                cudaStreamSynchronize(gl.stream);
+                if (opts_.spec_min_p > 0.0) {
+                    const int V = cfg_.vocab_size;
+                    impl_->h_spec_logits.resize((size_t)V);
+                    NC_CUDA_CHECK(cudaMemcpy(impl_->h_spec_logits.data(), gl.d_logits,
+                                             (size_t)V * sizeof(float), cudaMemcpyDeviceToHost));
+                    double denom = 0.0;
+                    for (int vi = 0; vi < V; ++vi) denom += std::exp((double)(impl_->h_spec_logits[(size_t)vi] - max_l));
+                    const double p_top = (denom > 0.0) ? (1.0 / denom) : 0.0;
+                    if (p_top < opts_.spec_min_p) {
+                        // Roll back the speculative MTP KV write we just did for this rejected tail step
+                        m.pos = saved_mtp_pos + d;
+                        if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > m.pos) {
+                            impl_->prefix_kv.mtp_kv_tokens.resize((size_t)m.pos);
+                        }
+                        break;
+                    }
+                }
+                draft_ids.push_back(pred);
+                cur_tok = pred;
+            }
+            n_primary = (int)draft_ids.size();
+            used_mtp = true;
+        }
+    }
+
+    // 4. Optional --lookup-chain extension after primary drafts
+    if (!used_lookup && chain_on && n_primary > 0 && n_primary < max_verify) {
+        std::vector<int32_t> extra((size_t)n_primary);
+        for (int i = 0; i < n_primary; ++i) extra[(size_t)i] = (int32_t)draft_ids[(size_t)i];
+        int32_t cbuf[8] = {};
+        int c_match = 0, c_src = 0;
+        const int max_c = std::min({opts_.lookup_chain, max_verify - n_primary, 7});
+        const int k_avail = impl_->suffix_drafter->propose_after(extra.data(), n_primary, max_c, cbuf, &c_match, &c_src);
+        if (k_avail > 0 && c_match >= opts_.lookup_chain_min) {
+            int k_take = k_avail;
+            if (impl_->draft_policy) {
+                const int tp = std::min(n_primary + 1, strata::spec::DraftPolicy::kMaxT);
+                const double p_full = impl_->draft_policy->primary_full_pass_rate(primary, tp);
+                k_take = impl_->draft_policy->chain_with(primary, tp, p_full, k_avail, c_match);
+            }
+            k_take = std::min(k_take, max_c);
+            for (int i = 0; i < k_take; ++i) draft_ids.push_back((int)cbuf[i]);
+            n_chained = k_take;
+            chain_match_len = c_match;
+        }
+    }
+
+    const auto t_draft1 = std::chrono::steady_clock::now();
+    stats_.dt_draft_ms += std::chrono::duration<double, std::milli>(t_draft1 - t_round0).count();
+
+    // If confidence gate truncated all drafts, fall back to plain 1-token decode
+    if (draft_ids.empty()) {
+        int nxt = 0;
+        if (temp_pos) {
+            std::vector<float> lg;
+            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+        } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
+            return false;
+        }
+        out_tokens.push_back(nxt);
+        return true;
+    }
+
+    // 5. Batched trunk verify pass on [last_token, draft_0, ..., draft_{k-1}]
+    if (mtp_on && !used_mtp) {
+        cudaMemcpyAsync(gl.d_mtp_x, gl.d_saved_last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+    }
+    const bool old_mtp_flag = m.loaded;
+    m.loaded = false;
     impl_->record_gdp_hist = true;
     impl_->df2_defer_append = true;
     impl_->defer_final_sync = true;
@@ -7161,15 +7385,16 @@ bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std
     impl_->defer_final_sync = false;
     impl_->df2_defer_append = false;
     impl_->record_gdp_hist = false;
+    m.loaded = old_mtp_flag;
     if (!ok) return false;
 
-    // 3. Batched lm_head + exact lossless verification (greedy or rejection sampling with selector q)
+    // 6. Batched lm_head + exact lossless verification
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     const uint8_t* v_head_q8 = (Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
 
     int accepted = 0;
-    if (!sp || sp->temp <= 0.0f) {
+    if (!temp_pos) {
         for (int i = 0; i < Vlen; ++i) {
             nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
                           gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
@@ -7202,30 +7427,52 @@ bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std
             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
             return row.data();
         };
-        if (used_lookup) {
-            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        if (used_dflash2) {
+            NcSamplingDist sd;
+            bool rejected = false;
+            for (int e = 0; e < n_primary; ++e) {
+                const float* lg = target_logits(e);
+                if (!lg) { err = "DFlash2 speculative sampling: logits copy failed: " + copy_err; return false; }
+                nc_sampling_dist(lg, V, *sp, sd);
+                bool acc_e = false;
+                out_tokens.push_back(nc_spec_accept_or_resample_q(
+                    sd, (int)prop.tokens[e],
+                    prop.cand + (size_t)e * (size_t)prop.n_cand,
+                    prop.q + (size_t)e * (size_t)prop.n_cand,
+                    prop.n_cand, *rng, acc_e));
+                if (!acc_e) { rejected = true; break; }
+                ++accepted;
+            }
+            if (!rejected) {
+                for (int e = n_primary; e < (int)draft_ids.size(); ++e) {
+                    const float* lg = target_logits(e);
+                    if (!lg) { err = "DFlash2 chain sampling: logits copy failed: " + copy_err; return false; }
+                    nc_sampling_dist(lg, V, *sp, sd);
+                    bool acc_e = false;
+                    out_tokens.push_back(nc_spec_accept_or_resample(sd, draft_ids[(size_t)e], *rng, acc_e));
+                    if (!acc_e) { rejected = true; break; }
+                    ++accepted;
+                }
+            }
+            if (!rejected) {
+                const float* lg = target_logits((int)draft_ids.size());
+                if (!lg) { err = "DFlash2 bonus sampling: logits copy failed: " + copy_err; return false; }
+                nc_sampling_dist(lg, V, *sp, sd);
+                out_tokens.push_back(nc_sample_dist(sd, *rng));
+            }
         } else {
-            accepted = nc_spec_verify_dflash2(prop.tokens, prop.cand, prop.q, (int)draft_ids.size(),
-                                              prop.n_cand, V, *sp, target_logits, *rng, out_tokens);
-        }
-        if (accepted < 0) {
-            err = "DFlash2 speculative sampling: logits copy failed: " + copy_err;
-            return false;
+            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+            if (accepted < 0) {
+                err = "Speculative sampling: logits copy failed: " + copy_err;
+                return false;
+            }
         }
     }
 
-    if (used_lookup) {
-        impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
-        stats_.lookup_drafted += (uint64_t)draft_ids.size();
-        stats_.lookup_accepted += (uint64_t)accepted;
-        stats_.lookup_steps += 1;
-    } else {
-        stats_.dflash2_drafted += (uint64_t)draft_ids.size();
-        stats_.dflash2_accepted += (uint64_t)accepted;
-        stats_.dflash2_steps += 1;
-    }
+    const auto t_run1 = std::chrono::steady_clock::now();
+    stats_.dt_run_ms += std::chrono::duration<double, std::milli>(t_run1 - t_draft1).count();
 
-    // 4. On-device GDP state rollback to `accepted` when any draft was rejected
+    // 7. GDP rollback + synchronized state update for BOTH DFlash2 and MTP
     if (accepted < (int)draft_ids.size()) {
         const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
         const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
@@ -7252,7 +7499,7 @@ bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std
                     de = cudaMemcpy(d_tmp, descs.data(), descs.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice);
                 if (de != cudaSuccess) {
                     if (d_tmp) cudaFree(d_tmp);
-                    err = std::string("DFlash2 rollback descriptors: ") + cudaGetErrorString(de);
+                    err = std::string("Spec rollback descriptors: ") + cudaGetErrorString(de);
                     return false;
                 }
                 g.d_rb_desc = d_tmp;
@@ -7269,14 +7516,116 @@ bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std
                         cudaMemcpyDeviceToDevice, gl.stream);
     }
 
-    // 5. Append ONLY the committed rows (anchor + accepted drafts = accepted + 1) to DFlash2's context ring
-    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-    if (!impl_->df2.append_features(gl.d_df2_taps, (int64_t)(accepted + 1),
-                                    impl_->df2_tap_stride, (int64_t)saved_pos, err)) {
-        return false;
+    // Sync MTP KV cache (whether MTP, DFlash2, or Lookup ran this round!)
+    if (mtp_on) {
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        if (!used_mtp) {
+            if (m.pos < opts_.max_ctx) {
+                impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
+                                    opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+            }
+            if (accepted > 0 && m.pos < opts_.max_ctx) {
+                const int catchup = std::min(accepted, opts_.max_ctx - m.pos);
+                impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
+                                     opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+            }
+        } else if (accepted < n_primary) {
+            m.pos = saved_mtp_pos + accepted + 1;
+            if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > m.pos) {
+                impl_->prefix_kv.mtp_kv_tokens.resize((size_t)m.pos);
+            }
+        } else {
+            // All n_primary MTP drafts accepted (plus optional chained drafts / bonus token)
+            m.pos = saved_mtp_pos + n_primary;
+            if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > m.pos) {
+                impl_->prefix_kv.mtp_kv_tokens.resize((size_t)m.pos);
+            }
+            const int catchup_from = n_primary - 1;
+            const int catchup_cnt = std::min(accepted - catchup_from, opts_.max_ctx - m.pos);
+            if (catchup_cnt > 0 && n_primary > 0) {
+                impl_->run_mtp_batch(gl, cfg_, draft_ids.data() + catchup_from,
+                                     gl.d_final_h + (size_t)catchup_from * H, catchup_cnt, nullptr,
+                                     false, 0, stats_);
+            }
+        }
+    }
+
+    // Sync DFlash2 context ring with ONLY the committed rows (anchor + accepted drafts = accepted + 1)
+    if (d2_on) {
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->df2.append_features(gl.d_df2_taps, (int64_t)(accepted + 1),
+                                        impl_->df2_tap_stride, (int64_t)saved_pos, err)) {
+            return false;
+        }
+    }
+
+    const auto t_round1 = std::chrono::steady_clock::now();
+    const double round_ms = std::chrono::duration<double, std::milli>(t_round1 - t_round0).count();
+    stats_.dt_commit_ms += std::chrono::duration<double, std::milli>(t_round1 - t_run1).count();
+
+    // 8. Observe outcomes in DraftPolicy & update per-drafter stats
+    if (used_lookup) {
+        impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
+        stats_.lookup_drafted += (uint64_t)draft_ids.size();
+        stats_.lookup_accepted += (uint64_t)accepted;
+        stats_.lookup_steps += 1;
+        if (impl_->draft_policy) {
+            impl_->draft_policy->observe(Drafter::Lookup,
+                std::min((int)draft_ids.size() + 1, strata::spec::DraftPolicy::kMaxT),
+                accepted, lookup_match_len, round_ms);
+        }
+    } else if (used_dflash2) {
+        const int pri_acc = std::min(accepted, n_primary);
+        stats_.dflash2_drafted += (uint64_t)n_primary;
+        stats_.dflash2_accepted += (uint64_t)pri_acc;
+        stats_.dflash2_steps += 1;
+        if (n_chained > 0) {
+            stats_.chain_drafted += (uint64_t)n_chained;
+            stats_.chain_accepted += (uint64_t)std::max(0, accepted - n_primary);
+            stats_.chain_steps += 1;
+        }
+        if (impl_->draft_policy) {
+            const int tp = std::min(n_primary + 1, strata::spec::DraftPolicy::kMaxT);
+            if (n_chained > 0) {
+                impl_->draft_policy->observe_chain(Drafter::DFlash2, tp, n_chained, accepted, chain_match_len, round_ms);
+            } else {
+                impl_->draft_policy->observe(Drafter::DFlash2, tp, accepted, 0, round_ms);
+            }
+        }
+    } else if (used_mtp) {
+        const int pri_acc = std::min(accepted, n_primary);
+        stats_.mtp_drafted += (uint64_t)n_primary;
+        stats_.mtp_accepted += (uint64_t)pri_acc;
+        stats_.mtp_steps += 1;
+        if (n_chained > 0) {
+            stats_.chain_drafted += (uint64_t)n_chained;
+            stats_.chain_accepted += (uint64_t)std::max(0, accepted - n_primary);
+            stats_.chain_steps += 1;
+        }
+        if (opts_.mtp_adaptive && !d2_on && mtp_cap > 1 && n_primary > 0) {
+            const double step_acc = (double)pri_acc / (double)n_primary;
+            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
+            if (impl_->mtp_accept_ema >= 0.65) impl_->mtp_eff_depth = mtp_cap;
+            else if (impl_->mtp_accept_ema >= 0.45) impl_->mtp_eff_depth = std::min(mtp_cap, 2);
+            else if (impl_->mtp_accept_ema >= 0.25) impl_->mtp_eff_depth = 1;
+            else impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
+        }
+        if (impl_->draft_policy) {
+            const int tp = std::min(n_primary + 1, strata::spec::DraftPolicy::kMaxT);
+            if (n_chained > 0) {
+                impl_->draft_policy->observe_chain(Drafter::Mtp, tp, n_chained, accepted, chain_match_len, round_ms);
+            } else {
+                impl_->draft_policy->observe(Drafter::Mtp, tp, accepted, 0, round_ms);
+            }
+        }
     }
     return true;
+}
+
+bool NcEngine::step_dflash2_impl(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng,
+                                 std::vector<int>& out_tokens, std::string& err) {
+    return step_spec_impl(last_token, sp, rng, out_tokens, err);
 }
 
 bool NcEngine::has_mmproj() const {

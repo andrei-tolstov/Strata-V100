@@ -110,7 +110,8 @@ void print_usage() {
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
-        "  --gen N                Max tokens to generate (default: 128)\n"
+        "  --max-new N            Max tokens to generate (default: 128; alias: --gen)\n"
+        "  --gpu ID               Primary GPU device ID (sets --gpu-ids ID)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
@@ -118,44 +119,50 @@ void print_usage() {
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
-        "  --ctx N                Max KV context length (default: 8192)\n"
+        "  --max-context N        Max KV context length (default: 8192; alias: --ctx)\n"
         "  --prefill N|auto[:N]   Prefill chunk size (default: 0 = auto 256..4096; auto[:N] borrows expert VRAM tail)\n"
         "  --no-prefill-borrow    Disable borrowing expert VRAM cache tail for prefill scratch\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
-        "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
-        "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
-        "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
-        "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --vram-reserve-mib N   VRAM headroom per GPU in MiB (default: 384; alias: --vram-reserve-gb F)\n"
+        "  --vram-elastic [0|1]   Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0; alias: --elastic)\n"
+        "  --kv-init N            Initial mapped KV tokens when --vram-elastic 1 (default: 4096)\n"
+        "  --kv bf16|q8_0|int8|q4_0 DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
-        "  --cpu-threads N        CPU cold-expert threads (default: auto)\n"
+        "  --pool-workers N       CPU cold-expert threads (default: auto; alias: --cpu-threads)\n"
         "  --numa-policy MODE     NUMA placement for CPU experts: auto | isolate | sharded | mirror (or STRATA_NUMA_POLICY)\n"
         "  --conversation-cache-mib N       Host-RAM conversation KV/state cache budget in MiB (0 = off, or STRATA_CONV_CACHE_MIB)\n"
         "  --conversation-cache-slots N     Max parked conversations in host-RAM cache (default: 12)\n"
         "  --conversation-cache-min-tokens N Min tokens before parking a conversation in host RAM (default: 1024)\n"
-        "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
+        "  --temperature F        Sampling temperature (default: 0.0 greedy; recommended: 1.0; alias: --temp)\n"
         "  --top-p F              Top-p nucleus sampling (default: 1.0)\n"
         "  --min-p F              Min-p threshold (default: 0.005)\n"
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
-        "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
+        "  --spec N               Max verify window size (0 = auto, 1 = off, 2..16 = cap)\n"
+        "  --spec-min-p F         Confidence gate truncating draft tails (default: 0.0 = off)\n"
+        "  --spec-long-ctx N      Long-context threshold for --hybrid-mode long-ctx or MTP cap (0 = off)\n"
+        "  --mtp 0|1|PATH         Enable MTP speculative head (0|1 or GGUF/Safetensors path)\n"
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
-        "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --mtp-max-t N          MTP verify window size 2..6 (default: 4 = 3 drafts; alias: --mtp-depth K)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --dflash2 DIR          Enable DFlash2 block-diffusion drafter checkpoint dir (config.json + model.safetensors)\n"
         "  --dflash2-block N      Override DFlash2 block size 2..16 (default: checkpoint block_size)\n"
+        "  --hybrid-mode MODE     Hybrid DFlash2+MTP arbitration: auto | dflash2 | mtp | long-ctx (default: auto)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
-        "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+        "  --mtp-sample 0|1       Use MTP drafts for --temperature > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --mmproj-cpu           Run vision projector on CPU (0 VRAM; or --vision-mode cpu)\n"
         "  --vision-mode M        Vision encoder device: gpu (default, auto CPU fallback) | cpu\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
-        "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
-        "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
+        "  --suffix-draft N       N-gram / suffix lookup min match (0 = off, 3 = recommended; alias: --lookup)\n"
+        "  --lookup-max-t N       Max suffix lookup draft tokens 1..7 (default: 5)\n"
+        "  --lookup-chain N       Chain up to N suffix lookup tokens after primary drafts (0..7, default: 0)\n"
+        "  --lookup-chain-min M   Min suffix match length for --lookup-chain (default: 3)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -679,53 +686,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if (pl.dflash2_loaded) {
+                if (eng.has_spec()) {
                     std::vector<int> step_toks;
                     const bool step_ok = temp <= 0.0f
-                        ? eng.step_dflash2_greedy(next_id, step_toks, err)
-                        : eng.step_dflash2_sample(next_id, sp, rng, step_toks, err);
-                    if (!step_ok) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        decode_err = true;
-                        break;
-                    }
-                    if (is_stopped()) {
-                        finish = "stopped";
-                        break;
-                    }
-                    bool stop_loop = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int tid = step_toks[si];
-                        if (si + 1 < step_toks.size()) {
-                            if (is_stopped()) {
-                                finish = "stopped";
-                                stop_loop = true;
-                                break;
-                            }
-                            std::printf("T %d\n", tid);
-                            std::fflush(stdout);
-                            gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS) {
-                                finish = "stop";
-                                stop_loop = true;
-                                break;
-                            }
-                            if (gen_cnt >= max_new) {
-                                finish = "length";
-                                stop_loop = true;
-                                break;
-                            }
-                        } else {
-                            next_id = tid;
-                        }
-                    }
-                    if (stop_loop) break;
-                } else if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
-                    std::vector<int> step_toks;
-                    const bool step_ok = temp <= 0.0f
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                        ? eng.step_spec_greedy(next_id, step_toks, err)
+                        : eng.step_spec_sample(next_id, sp, rng, step_toks, err);
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -835,14 +800,15 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
-        else if (a == "--gen") gen_n = std::atoi(nx().c_str());
+        else if (a == "--max-new" || a == "--gen") gen_n = std::atoi(nx().c_str());
+        else if (a == "--gpu") { opts.gpu_ids = {std::atoi(nx().c_str())}; explicit_gpu_ids = true; }
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
-        else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--max-context" || a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--prefill") {
             const std::string val = nx();
             if (!strata::nemochonk::nc_parse_prefill_arg(val, opts.max_chunk, opts.prefill_borrow, opts.prefill_auto_max)) {
@@ -855,17 +821,22 @@ int main(int argc, char** argv) {
             opts.prefill_auto_max = 0;
         }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
+        else if (a == "--vram-reserve-mib") opts.vram_reserve_gib = std::atof(nx().c_str()) / 1024.0;
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
-        else if (a == "--elastic") {
-            const std::string v = nx();
-            opts.elastic = (v == "1" || v == "on" || v == "true");
+        else if (a == "--vram-elastic" || a == "--elastic") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string v = nx();
+                opts.elastic = (v == "1" || v == "on" || v == "true");
+            } else {
+                opts.elastic = true;
+            }
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
             if (v == "bf16" || v == "f16" || v == "fp16") opts.kv_type = strata::nemochonk::NcKvType::BF16;
-            else if (v == "q8_0" || v == "q8") opts.kv_type = strata::nemochonk::NcKvType::Q8_0;
+            else if (v == "q8_0" || v == "q8" || v == "int8") opts.kv_type = strata::nemochonk::NcKvType::Q8_0;
             else if (v == "q4_0" || v == "q4") opts.kv_type = strata::nemochonk::NcKvType::Q4_0;
             else {
                 std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, q8_0, or q4_0)\n", v.c_str());
@@ -875,23 +846,33 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
+        else if (a == "--pool-workers" || a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--numa-policy") opts.numa_policy = nx();
         else if (a == "--numa-node") opts.numa_node = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-slots") opts.conv_cache_slots = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::atoi(nx().c_str());
-        else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
+        else if (a == "--temperature" || a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
-        else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--spec") opts.spec = std::atoi(nx().c_str());
+        else if (a == "--spec-min-p") opts.spec_min_p = std::clamp(std::atof(nx().c_str()), 0.0, 1.0);
+        else if (a == "--spec-long-ctx") opts.spec_long_ctx = std::max<int64_t>(0, std::atoll(nx().c_str()));
+        else if (a == "--mtp") {
+            const std::string mv = nx();
+            if (mv == "0" || mv == "false" || mv == "off") { opts.load_mtp = false; }
+            else if (mv == "1" || mv == "true" || mv == "on") { opts.load_mtp = true; }
+            else { opts.mtp_dir = mv; opts.load_mtp = true; }
+        }
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
-        else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-max-t") opts.mtp_depth = std::clamp(std::atoi(nx().c_str()) - 1, 1, 5);
+        else if (a == "--mtp-depth") opts.mtp_depth = std::clamp(std::atoi(nx().c_str()), 1, 5);
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dflash2") opts.dflash2_dir = nx();
         else if (a == "--dflash2-block") opts.dflash2_block = std::atoi(nx().c_str());
+        else if (a == "--hybrid-mode") { opts.hybrid_mode = nx(); opts.hybrid_mode_set = true; }
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
@@ -908,8 +889,10 @@ int main(int argc, char** argv) {
             opts.mmproj_cpu_explicit = true;
         }
         else if (a == "--image") image_path = nx();
-        else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
-        else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
+        else if (a == "--suffix-draft" || a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
+        else if (a == "--lookup-max-t") opts.lookup_max_t = std::clamp(std::atoi(nx().c_str()), 1, 7);
+        else if (a == "--lookup-chain") opts.lookup_chain = std::clamp(std::atoi(nx().c_str()), 0, 7);
+        else if (a == "--lookup-chain-min") opts.lookup_chain_min = std::max(3, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -1057,18 +1040,10 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (eng.has_dflash2()) {
+                    if (eng.has_spec()) {
                         std::vector<int> step_toks;
-                        if (!eng.step_dflash2_greedy(next_id, step_toks, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (dflash2): %s\n", err.c_str());
-                            return 1;
-                        }
-                        generated += (int)step_toks.size();
-                        next_id = step_toks.back();
-                    } else if (opts.load_mtp || opts.lookup_min_match > 0) {
-                        std::vector<int> step_toks;
-                        if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
+                        if (!eng.step_spec_greedy(next_id, step_toks, err)) {
+                            std::fprintf(stderr, "BENCH ERROR (spec): %s\n", err.c_str());
                             return 1;
                         }
                         generated += (int)step_toks.size();
@@ -1088,10 +1063,12 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = eng.has_dflash2()
-                                     ? (opts.lookup_min_match > 0 ? "DFlash2+Lookup" : "DFlash2")
-                                     : ((opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
-                                        : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base")));
+                const char* mode_lbl = (eng.has_dflash2() && eng.placement().mtp_loaded)
+                                     ? "Hybrid"
+                                     : (eng.has_dflash2()
+                                        ? (opts.lookup_min_match > 0 ? "DFlash2+Lookup" : "DFlash2")
+                                        : ((opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                                           : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"))));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
@@ -1119,6 +1096,21 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+    }
+    if (st.chain_steps > 0) {
+        std::fprintf(stderr, "[nc] Chain: accepted=%llu/%llu (%.1f%%, %llu steps)\n",
+                     (unsigned long long)st.chain_accepted, (unsigned long long)st.chain_drafted,
+                     100.0 * (double)st.chain_accepted / std::max<double>(1.0, (double)st.chain_drafted),
+                     (unsigned long long)st.chain_steps);
+    }
+    if (std::getenv("STRATA_DECODE_TIMING") != nullptr && (st.dflash2_steps + st.mtp_steps + st.lookup_steps) > 0) {
+        std::fprintf(stderr, "[nc] hybrid draft (mode=%s): dflash2=%llu(%llu/%llu) mtp=%llu(%llu/%llu) suffix=%llu(%llu/%llu) chain=%llu(%llu/%llu) | dt_draft=%.1fms dt_run=%.1fms dt_commit=%.1fms\n",
+                     opts.hybrid_mode.c_str(),
+                     (unsigned long long)st.dflash2_steps, (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
+                     (unsigned long long)st.mtp_steps, (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
+                     (unsigned long long)st.lookup_steps, (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                     (unsigned long long)st.chain_steps, (unsigned long long)st.chain_accepted, (unsigned long long)st.chain_drafted,
+                     st.dt_draft_ms, st.dt_run_ms, st.dt_commit_ms);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
@@ -1229,35 +1221,14 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if (eng.has_dflash2()) {
+        if (eng.has_spec()) {
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
-                ? eng.step_dflash2_greedy(next_id, step_toks, err)
-                : eng.step_dflash2_sample(next_id, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                          step_toks, err);
+                ? eng.step_spec_greedy(next_id, step_toks, err)
+                : eng.step_spec_sample(next_id, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                       step_toks, err);
             if (!step_ok) {
-                std::fprintf(stderr, "\nERROR in DFlash2 decode: %s\n", err.c_str());
-                return 1;
-            }
-            for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
-                int tid = step_toks[si];
-                gen_ids.push_back(tid);
-                std::string sp = tok.decode_token(tid, false);
-                std::fwrite(sp.data(), 1, sp.size(), stdout);
-                std::fflush(stdout);
-                gen_cnt++;
-                if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
-            }
-            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
-            next_id = step_toks.back();
-        } else if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
-            std::vector<int> step_toks;
-            const bool step_ok = temp <= 0.0f
-                ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                      step_toks, err);
-            if (!step_ok) {
-                std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
+                std::fprintf(stderr, "\nERROR in spec decode: %s\n", err.c_str());
                 return 1;
             }
             for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
@@ -1307,6 +1278,21 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+    }
+    if (st.chain_steps > 0) {
+        std::fprintf(stderr, "[nc] Chain: accepted=%llu/%llu (%.1f%%, %llu steps)\n",
+                     (unsigned long long)st.chain_accepted, (unsigned long long)st.chain_drafted,
+                     100.0 * (double)st.chain_accepted / std::max<double>(1.0, (double)st.chain_drafted),
+                     (unsigned long long)st.chain_steps);
+    }
+    if (std::getenv("STRATA_DECODE_TIMING") != nullptr && (st.dflash2_steps + st.mtp_steps + st.lookup_steps) > 0) {
+        std::fprintf(stderr, "[nc] hybrid draft (mode=%s): dflash2=%llu(%llu/%llu) mtp=%llu(%llu/%llu) suffix=%llu(%llu/%llu) chain=%llu(%llu/%llu) | dt_draft=%.1fms dt_run=%.1fms dt_commit=%.1fms\n",
+                     opts.hybrid_mode.c_str(),
+                     (unsigned long long)st.dflash2_steps, (unsigned long long)st.dflash2_accepted, (unsigned long long)st.dflash2_drafted,
+                     (unsigned long long)st.mtp_steps, (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
+                     (unsigned long long)st.lookup_steps, (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                     (unsigned long long)st.chain_steps, (unsigned long long)st.chain_accepted, (unsigned long long)st.chain_drafted,
+                     st.dt_draft_ms, st.dt_run_ms, st.dt_commit_ms);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
