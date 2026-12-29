@@ -2960,6 +2960,7 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(self.svc._prefill_tok_s_mean(), 1000.0)
         self.svc.status.update(first_token=time.time(), generated=1)
         self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
+        self.assertIsNone(self.metrics()["live"]["prefill_tok_s_mean"])
         self.assertEqual(list(gen), [])
         timings = request_timings(12000, 1, engine.last)
         self.assertEqual(timings["prompt_per_second"], 1000.0)
@@ -2971,6 +2972,24 @@ class LiveRate(unittest.TestCase):
         list(gen)
         self.svc.status["busy"] = False
         self.assertIsNone(self.metrics()["live"]["prefill_tok_s_mean"])
+
+    def test_progress_line_reports_prefill_speed(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        self.svc.engine = SimpleNamespace(progress=(32768, 59062), prefill_tok_s_mean=1504.3)
+        self.svc.status.update(busy=True, first_token=None, prompt_tokens=59062, started=time.time() - 16.0)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.svc._progress(0.0, every=0.0)
+        self.assertIn("32,768 of 59,062 tokens, 1504.3 tok/s,", buf.getvalue())
+
+        self.svc.engine.prefill_tok_s_mean = None
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.svc._progress(0.0, every=0.0)
+        self.assertIn("32,768 of 59,062 tokens,", buf.getvalue())
+        self.assertNotIn("tok/s", buf.getvalue())
 
     def test_the_live_number_is_a_rate(self):
         live_samples, stop = [], threading.Event()

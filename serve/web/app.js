@@ -134,6 +134,17 @@ const rate = (v, d = 1) => (v == null ? "–" : `${fmt(v, d)} t/s`);
 const pctText = (v, d = 0) => (v == null ? "–" : `${fmt(v, d)}%`);
 // the prompt reading speed of one finished request: the tokens it read, the cached prefix excluded
 const reqPrefill = (r) => (r && r.prompt_ms > 0 ? Math.max(0, (r.prompt_tokens || 0) - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
+// token-weighted prefill rate across a window of requests (avoids tiny cached turns drowning out real prefills)
+function windowPrefill(list) {
+  let read = 0, ms = 0;
+  for (const r of list || []) {
+    if (r && r.prompt_ms > 0) {
+      read += Math.max(0, (r.prompt_tokens || 0) - (r.reused || 0));
+      ms += r.prompt_ms;
+    }
+  }
+  return ms > 0 && read > 0 ? read / (ms / 1000) : null;
+}
 
 function sparkPaths(values, max) {
   const raw = values || [];
@@ -475,10 +486,11 @@ function renderMonitor(m) {
   $("state-bar").style.width = `${pct}%`;
 
   // live chips: only what the running request actually has
+  const livePrefill = live.state === "reading" ? live.prefill_tok_s_mean : null;
   const chips = [];
   if (live.state !== "idle") {
     if (live.tok_s != null) chips.push(["Decode", rate(live.tok_s)]);
-    if (live.prefill_tok_s_mean != null) chips.push(["Prefill", rate(live.prefill_tok_s_mean)]);
+    if (livePrefill != null) chips.push(["Prefill", rate(livePrefill)]);
     if (live.generated != null) chips.push(["Written", `${fmt(live.generated)}${live.max_tokens ? ` / ${fmt(live.max_tokens)}` : ""}`]);
     if (live.elapsed_s != null) chips.push(["Elapsed", `${fmt(live.elapsed_s, 1)} s`]);
   }
@@ -491,7 +503,7 @@ function renderMonitor(m) {
   const sessionPrefill = totals.prompt_ms > 0 && readTokens ? readTokens / (totals.prompt_ms / 1000) : null;
   const sessionTtft = totals.ttft_ms > 0 && totals.requests ? totals.ttft_ms / totals.requests : null;
   const winDecode = mean(win.map((r) => r.decode_tok_s));
-  const winPrefill = mean(win.map(reqPrefill));
+  const winPrefill = windowPrefill(win);
   const winTtft = mean(win.map((r) => r.ttft_ms));
   const winDuration = mean(win.map((r) => r.duration_s));
   const winHit = mean(win.map((r) => (r.hit_rate == null ? null : r.hit_rate * 100)));
@@ -500,7 +512,7 @@ function renderMonitor(m) {
   setKpi("decode", kpiValue(fmt(sessionDecode ?? winDecode, 1), "t/s"),
          `now ${rate(live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null)} · recent ${rate(winDecode)}`);
   setKpi("prefill", kpiValue(fmt(sessionPrefill ?? winPrefill, 1), "t/s"),
-         `now ${rate(live.state === "idle" ? null : live.prefill_tok_s_mean)} · recent ${rate(winPrefill)}`);
+         `now ${rate(livePrefill)} · recent ${rate(winPrefill)}`);
   setKpi("ttft", kpiValue(dur(sessionTtft), ""),
          `recent ${dur(winTtft)} · last ${dur(last ? last.ttft_ms : null)}`);
   setKpi("duration", kpiValue(winDuration == null ? "–" : fmt(winDuration, 1), "s"), `${fmt(win.length)} recent requests`);
@@ -521,7 +533,7 @@ function renderMonitor(m) {
                            {values: h.prefill_tok_s_mean || [], color: "var(--st-info)", axis: "right"}]);
   $("legend-speed").innerHTML =
     `<span style="color:var(--st-accent)"><i></i>Decode <b>${rate(live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null)}</b></span>` +
-    `<span style="color:var(--st-info)"><i></i>Prefill <b>${rate(live.state === "idle" ? null : live.prefill_tok_s_mean)}</b></span>`;
+    `<span style="color:var(--st-info)"><i></i>Prefill <b>${rate(livePrefill)}</b></span>`;
   setText("chart-note", samples ? `${fmt(samples)} s of history, one sample a second` : "waiting for the sampler");
 
   // each card of the run on its own

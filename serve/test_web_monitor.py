@@ -134,5 +134,41 @@ class WebMonitorGpuCards(unittest.TestCase):
         self.assertEqual(g1_lines, ["M0.00,30.00L100.00,4.00"])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class WebMonitorPrefill(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = APP.read_text(encoding="utf-8")
+        cls.fn = slice_between(cls.src, "function windowPrefill", "function sparkPaths")
+
+    def eval_window_prefill(self, reqs: list[dict]) -> float | None:
+        js = self.fn + f"\nconsole.log(JSON.stringify(windowPrefill({json.dumps(reqs)})));"
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_window_prefill_is_token_weighted(self):
+        reqs = [
+            {"prompt_tokens": 188863, "reused": 188778, "prompt_ms": 4059.3},   # 85 tok @ 20.9 t/s
+            {"prompt_tokens": 467481, "reused": 0, "prompt_ms": 312367.2},      # 467481 tok @ 1496.6 t/s
+            {"prompt_tokens": 188468, "reused": 188443, "prompt_ms": 721.5},    # 25 tok @ 34.7 t/s
+            {"prompt_tokens": 185222, "reused": 169972, "prompt_ms": 11095.1},  # 15250 tok @ 1374.5 t/s
+        ]
+        got = self.eval_window_prefill(reqs)
+        expected = (85 + 467481 + 25 + 15250) / ((4059.3 + 312367.2 + 721.5 + 11095.1) / 1000.0)
+        self.assertIsNotNone(got)
+        self.assertAlmostEqual(got, expected, places=4)
+        self.assertGreater(got, 1400.0)
+
+    def test_window_prefill_handles_empty_and_all_cached(self):
+        self.assertIsNone(self.eval_window_prefill([]))
+        self.assertIsNone(self.eval_window_prefill([{"prompt_tokens": 1000, "reused": 1000, "prompt_ms": 120.0}]))
+        self.assertIsNone(self.eval_window_prefill([{"prompt_tokens": 1000, "reused": 0, "prompt_ms": 0}]))
+
+    def test_live_prefill_only_shown_while_reading(self):
+        self.assertIn('const livePrefill = live.state === "reading" ? live.prefill_tok_s_mean : null;', self.src)
+        self.assertIn("const winPrefill = windowPrefill(win);", self.src)
+
+
 if __name__ == "__main__":
     unittest.main()
