@@ -141,6 +141,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .gpu-pcie b { color: var(--st-ink-soft); font-weight: var(--st-fw-bold); }
 .gpu-pcie__rates { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .gpu-pcie__dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; flex: none; }
+.gpu-pcie-chart { height: 120px; }
 
 /* machine card */
 .monitor-row { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2.2fr); gap: var(--st-s-4); }

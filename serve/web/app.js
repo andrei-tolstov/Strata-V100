@@ -161,21 +161,6 @@ function sparkSvg(cls, path, tone) {
     `<path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"` +
     ` vector-effect="non-scaling-stroke" d="${path.line}"/></svg>`;
 }
-function multiSparkSvg(cls, series, max) {
-  const finiteOf = (arr) => (arr || []).filter((x) => typeof x === "number" && Number.isFinite(x));
-  const flat = series.flatMap((s) => finiteOf(s.values));
-  const top = Math.max(typeof max === "number" && Number.isFinite(max) ? max : 0, ...flat, 1);
-  const paths = series.map((s) => {
-    if (!finiteOf(s.values).length) return "";
-    const p = sparkPaths(s.values, top);
-    if (!p.line) return "";
-    return `<g style="color:${s.color}">` +
-      `<path class="area" fill="currentColor" opacity=".10" d="${p.area}"/>` +
-      `<path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"` +
-      ` vector-effect="non-scaling-stroke" d="${p.line}"/></g>`;
-  }).join("");
-  return `<svg class="${cls}" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">${paths}</svg>`;
-}
 function spark(id, values, max) {
   const svg = $(id);
   if (!svg) return;
@@ -190,22 +175,23 @@ function axisAge(seconds) {
   if (seconds < 90) return `-${Math.round(seconds)}s`;
   return `-${fmt(seconds / 60, seconds < 300 ? 1 : 0)}m`;
 }
-function chart(svg, series, max) {
-  const W = Math.max(260, Math.round(svg.clientWidth || 720));
-  const H = Math.max(90, Math.round(svg.clientHeight || 190));
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+function chartMarkup(W, H, series, max) {
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const n = Math.max(0, ...series.map((s) => (s.values || []).length));
+  if (n < 2 || !series.some((s) => (s.values || []).filter(isNum).length >= 2)) return "";
   // a series may name the axis it scales to: "left" (default) or "right", so two
   // series on different orders of magnitude each keep a readable curve
-  const hasRight = series.some((s) => s.axis === "right");
-  const padL = 46, padR = hasRight ? 46 : 10, padT = 8, padB = 18;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
-  const n = Math.max(0, ...series.map((s) => s.values.length));
+  const hasRight = series.some((s) => s.axis === "right" && (s.values || []).some(isNum));
   const axisTop = (side) => {
     const flat = series.filter((s) => (s.axis || "left") === side)
-                       .flatMap((s) => s.values).filter((v) => typeof v === "number");
+                       .flatMap((s) => s.values || []).filter(isNum);
     return Math.max(side === "left" ? max || 0 : 0, ...flat, 1e-9) * 1.06;
   };
   const topL = axisTop("left"), topR = axisTop("right");
+  const padL = topL >= 10000 ? 52 : 46;
+  const padR = hasRight ? (topR >= 10000 ? 52 : 46) : 10;
+  const padT = 8, padB = 18;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
   const px = (i) => padL + (n <= 1 ? plotW : (i / (n - 1)) * plotW);
   const pyOn = (top) => (v) => padT + plotH - (Math.max(0, Math.min(v, top)) / top) * plotH;
   const py = pyOn(topL);
@@ -226,7 +212,7 @@ function chart(svg, series, max) {
   }
   series.forEach((s, si) => {
     const pyS = pyOn((s.axis || "left") === "right" ? topR : topL);
-    const pts = s.values.map((v, i) => (typeof v === "number" ? [px(i), pyS(v)] : null)).filter(Boolean);
+    const pts = (s.values || []).map((v, i) => (isNum(v) ? [px(i), pyS(v)] : null)).filter(Boolean);
     if (pts.length < 2) return;
     const d = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
     if (si === 0) {
@@ -239,7 +225,13 @@ function chart(svg, series, max) {
     out += `<text class="axis" x="${px(i).toFixed(1)}" y="${H - 4}" text-anchor="${f === 0 ? "start" : f === 1 ? "end" : "middle"}">` +
            `${axisAge(n - 1 - i)}</text>`;
   }
-  svg.innerHTML = out;
+  return out;
+}
+function chart(svg, series, max) {
+  const W = Math.max(260, Math.round(svg.clientWidth || 720));
+  const H = Math.max(90, Math.round(svg.clientHeight || 190));
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = chartMarkup(W, H, series, max);
 }
 
 // ---- the KPI tiles: session averages, with the recent window beside them
@@ -285,10 +277,6 @@ function gpuCards(hw, h, st) {
     const gen = g.pcie_gen_max || g.pcie_gen;
     const link = gen ? `Gen${gen}${g.pcie_width ? ` x${g.pcie_width}` : ""}${g.pcie_gen && g.pcie_gen < gen ? ` · idle Gen${g.pcie_gen}` : ""}` : "–";
     const mb = (v) => (v == null ? "–" : `${fmt(v, v < 10 ? 1 : 0)} MB/s`);
-    const pcieSpark = multiSparkSvg("gpu-spark", [
-      {values: h[`gpu${i}_pcie_rx_mb`], color: "var(--st-accent)"},
-      {values: h[`gpu${i}_pcie_tx_mb`], color: "var(--st-info)"},
-    ]);
     return `<div class="st-card gpu-card">
       <div class="gpu-card__head"><span class="gpu-card__index">GPU ${esc(i)}</span>
         <span class="gpu-card__name" title="${esc(names[i] || st.gpu_name || "")}">${esc(names[i] || st.gpu_name || "")}</span></div>
@@ -302,7 +290,7 @@ function gpuCards(hw, h, st) {
       <div class="gpu-block">
         <div class="gpu-pcie"><span>PCIe <b>${esc(link)}</b></span>
           <span class="gpu-pcie__rates"><i class="gpu-pcie__dot" style="background:var(--st-accent)"></i>rx <b>${mb(g.pcie_rx_mb)}</b> · <i class="gpu-pcie__dot" style="background:var(--st-info)"></i>tx <b>${mb(g.pcie_tx_mb)}</b></span></div>
-        ${pcieSpark}
+        <svg class="chart gpu-pcie-chart" id="chart-pcie-${esc(i)}" role="img" aria-label="PCIe rx and tx throughput"></svg>
       </div>
     </div>`;
   }).join("");
@@ -538,6 +526,13 @@ function renderMonitor(m) {
 
   // each card of the run on its own
   $("gpu-grid").innerHTML = gpuCards(hw, h, st);
+  for (const g of hw.gpus || []) {
+    const el = $(`chart-pcie-${g.index}`);
+    if (el) chart(el, [
+      {values: h[`gpu${g.index}_pcie_rx_mb`] || [], color: "var(--st-accent)", axis: "left"},
+      {values: h[`gpu${g.index}_pcie_tx_mb`] || [], color: "var(--st-info)", axis: "right"},
+    ]);
+  }
 
   // the L3 store: only a run started with --conversation-cache-disk has one, and only once its store opened
   const l3 = m.l3;
