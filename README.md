@@ -13,6 +13,7 @@ Strata is an open-source local runtime for [Qwen3.8-Flash-Next](https://huggingf
 ## Contents
 
 - [Models and quants that run here](#models-and-quants-that-run-here)
+- [Fork changes, hardware, and V100 32GB benchmarks (`andrei-tolstov/Strata-V100`)](#fork-changes-hardware-and-v100-32gb-benchmarks-andrei-tolstovstrata-v100)
 - [What this fork focuses on](#what-this-fork-focuses-on)
 - [Documentation](#documentation)
 - [Release notes](#release-notes)
@@ -50,6 +51,69 @@ The NVFP4 rows need NVIDIA cards (RTX 50 cards multiply at FP4 width; older card
 precision), and the two QAD rows are prepared on your PC from the authors' safetensors — no quantized weights of theirs
 are redistributed here. The Gyro and trellis rows need engine 0.1.45.1 or newer, the Unsloth Q5_0-down rows 0.1.45.7.
 
+## Fork changes, hardware, and V100 32GB benchmarks (`andrei-tolstov/Strata-V100`)
+
+This fork extends `Strata-V100` for **single-card Tesla V100 32GB (`sm_70`) + Dual-Socket Xeon AVX1 (pre-AVX2)** servers, adding full **Qwen4-35B-A3B (`q4_lite`)**, **NemoChonk-Nano-95B-A7B (`strata-nemochonk` / `ncx`)**, **DFlash2**, and **Adaptive Loop Adapter** support.
+
+### Hardware testbed
+
+- **GPU:** 1× NVIDIA Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.8.1)
+- **CPU:** 2× Intel Xeon E5-2696 v2 (24 physical cores total, `AVX1 + F16C`, no `AVX2`, `cpuset: 1-11,13-23`)
+- **RAM:** 251 GiB DDR3 ECC, dual-socket NUMA (`NUMA_POLICY=preferred`, `STRATA_NUMA_POLICY=mirror`)
+- **Build targets:** `strata` (`-DSTRATA_GEOMETRY=q4_lite`) and `strata-nemochonk` (`sm_70`, portable dual-ISA `AVX1/F16C` + `AVX2`)
+
+### Key changes in this fork
+
+1. **AVX1 / F16C Dual-ISA CPU Kernels & NUMA Mirroring:** Full SIMD expert kernels for pre-AVX2 Xeon E5 v1/v2 CPUs (no scalar fallback) plus per-node `mbind` NUMA mirroring (`STRATA_NUMA_POLICY=mirror`) and dynamic prefill/decode CPU worker scaling (`NC_CPU_THREADS_PREFILL`).
+2. **Qwen4-35B-A3B (`q4_lite`) Speculative & V100 Optimizations:**
+   - Hybrid speculative decoding (**DFlash2 + MTP + Suffix + Lookup-Chain**), cost-based `DraftPolicy`, and on-the-fly `--dflash2-q8` (`Q8_32`) quantization.
+   - Volta `sm_70` 2-row MMVQ GEMV, opt-in page-cache eviction (`STRATA_EVICT_VRAM_PAGE_CACHE`), batched FP16 KV append, and Volta GDN output norm (`STRATA_GDN_NORM_WARP`).
+3. **NemoChonk-Nano-95B-A7B (`strata-nemochonk`) V100 Engine:**
+   - Global expert cache pool, FP16 WMMA grouped MoE prefill for all K-quants (`Q2_K`–`Q6_K`, `Q8_0`, `MXFP4`), expanded CUDA Graphs (DSA + `lm_head` + `argmax`), interleaved `q8_1`, Milestone-3 GDP prefill, and full **DFlash2 + MTP + Suffix + Lookup-Chain** speculative decoding with unified CLI flags.
+4. **Qwen4 Loop Adapter v2 / v4 & Adaptive Early-Exit ([docs/LOOP_ADAPTER.md](docs/LOOP_ADAPTER.md)):**
+   - Supports **Open-Channel v4** (`sliderforthewin/Looped-Qwen4-35B-A3B` v2.2 & `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`), official **`strata_dual_coda_loop_v1`** (`--loop-coda universal|compact`, sticky `</think>` gating), and `alesha-v3` (GDN `vhead_reorder`, sparse mixers, zero-LoRA skip).
+   - **`commit_p1` 1× anchor cache** (saves 66.7% middle-core KV/GDN VRAM) + **zero-parameter 4-stream HC syndrome adaptive early-exit** (`--loop-adaptive`, 4-segment CUDA Graphs for `T ∈ {1, 2, 3}`), opt-in **Adaptive + MTP speculative decoding** (`--loop-adaptive-spec` / `STRATA_LOOP_ADAPTIVE_SPEC=1` with per-token freezing and coupled rejection sampling), `--loop-cd-thinking`, and `--loop-pullback b2plus`.
+
+### Measured performance on Tesla V100 32GB + 2× Xeon E5-2696 v2
+
+Workloads (`reused=0`, median of 2 runs after warmup): **W1** prose (`~605→256`), **W2** code refactoring (`~817→512`), **W3** mid-context (`~2.4–2.7K→512`), **W4** long-context (`~12.2–13.1K→256`).
+
+#### Qwen4-35B-A3B Abliterated `UD-Q8_K_XL` (`q4_lite`, `temp=0`)
+
+| Configuration | W1 prose (`tok/s` / `tok/w`) | W2 code (`tok/s` / `tok/w`) | W3 ~2.7K (`tok/s` / `tok/w`) | W4 ~13.1K (`tok/s` / `tok/w`) | Prefill 13K (`tok/s`) |
+|---|---:|---:|---:|---:|---:|
+| Plain (`T=1`, 8933 slots) | 89.5 / 1.00 | 89.3 / 1.00 | 87.4 / 1.00 | 86.9 / 1.00 | 3,259.3 |
+| MTP (`--spec 4`, 8435 slots) | 97.9 / 2.10 | 135.7 / 2.94 | 95.5 / 2.09 | 114.8 / 2.55 | 3,211.1 |
+| **MTP (`--spec 3 --spec-min-p 0.50`)** | **117.5** / 1.93 | 138.9 / 2.45 | — | 118.2 / 1.96 | — |
+| **Hybrid `DFlash2 + MTP` (`b4`, `min-p 0.50`)** | 115.4 / 2.08 | **140.4** / 2.83 | 103.5* / 2.33 | 119.0 / 2.27 | 3,222.8 |
+| `DFlash2` (`b4`, `RadixArk`, 8636 slots) | 87.8 / 2.05 | 131.6 / 3.14 | 89.6 / 2.26 | 104.3 / 2.63 | 3,250.8 |
+| `DFlash2` (`b8`, `RadixArk`) | 68.4 / 2.55 | 124.2 / **4.72** | 68.3 / 2.69 | 76.0 / 3.00 | 3,248.2 |
+
+*\* W3 measured with `A5_hybrid_auto_b4`. In sampled mode (`temp=0.7, top_p=0.95, STRATA_SPEC_COUPLED=1`), `DFlash2 b4` matches MTP on prose (**103.5 vs 103.5 tok/s**, acceptance `2.19 vs 1.92`) and reaches **129.6 tok/s** (`2.99 tok/win`) on code.*
+
+#### Qwen4-35B-A3B Adaptive Loop Adapter (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`, `commit_p1`, 128 tokens)
+
+| Mode | Decode (`tok/s`) | Speedup vs Fixed `T=3`+MTP | Expert cache (VRAM) | Pass distribution (`p1 / p2 / p3`, `avg_T`) |
+|---|---:|---:|---|---|
+| **Adaptive + MTP (`--loop-adaptive-spec --spec 3`)** | **73.57** | **+23.5%** (**+20.6%** vs `T=1`) | `8,440` slots (`26.27 GiB`, 1× KV) | `39.1% / 25.8% / 35.2%`, **`avg_T = 1.96`** |
+| Adaptive + MTP (`--loop-adaptive-spec --spec 4`) | 72.77 | +22.2% (+19.3% vs `T=1`) | `8,440` slots (`26.27 GiB`, 1× KV) | `39.8% / 25.8% / 34.4%`, `avg_T = 1.95` |
+| Adaptive + MTP (`--loop-adaptive-spec --spec 2`) | 70.98 | +19.2% (+16.4% vs `T=1`) | `8,440` slots (`26.27 GiB`, 1× KV) | `43.4% / 29.5% / 27.1%`, `avg_T = 1.84` |
+| Adaptive `T=1` (`--loop-adaptive`, no spec) | 60.98 | +2.4% (1.00× base) | `8,926` slots (`27.78 GiB`, 1× KV) | `37.5% / 32.8% / 29.7%`, `avg_T = 1.92` |
+| Fixed Max-Depth `T=3` + MTP (`--no-loop-adaptive --spec 4`) | 59.55 | 1.00× | `8,440` slots (`26.27 GiB`, 1× KV) | `0% / 0% / 100%`, `avg_T = 3.00` |
+| Sampled + Coupled (`--loop-adaptive-spec --spec 3 --temperature 0.7`, 64 tok) | 58.79 | — | `8,440` slots (`26.27 GiB`, 1× KV) | `31.2% / 20.3% / 48.4%`, `avg_T = 2.17` |
+
+#### NemoChonk-Nano-95B-A7B `UD-Q8_K_XL` (`strata-nemochonk`, `temp=0`, `48.3%` experts in VRAM)
+
+| Configuration | W1 prose (`tok/s` / `tok/w`) | W2 code (`tok/s` / `tok/w`) | W3 ~2.4K (`tok/s` / `tok/w`) | W4 ~12.2K (`tok/s` / `tok/w`) | Cold Prefill 12.2K (`tok/s`) |
+|---|---:|---:|---:|---:|---:|
+| Plain (`--spec 1`, 50.8% VRAM) | 66.2 / 1.00 | 68.2 / 1.00 | 63.9 / 1.00 | 64.0 / 1.00 | **1,110.8** |
+| MTP (`--spec 4`, 48.3% VRAM) | 74.8 / **2.70** | 106.0 / 3.33 | 68.2 / **2.44** | **80.8** / **2.59** | 1,072.4 |
+| **MTP + Suffix + Lookup-Chain** (`--spec 6 --mtp-max-t 4`) | **75.1** / 2.52 | **106.8** / 3.28 | **72.0** / 2.35 | 77.9 / 2.23 | 1,070.0 |
+| `DFlash2` (`b4`, `TensorFold`, 45.9% VRAM) | 58.6 / 1.79 | 94.1 / 2.96 | 47.4 / 1.67 | 42.5 / 1.86 | 330.1 |
+| Hybrid `DFlash2 + MTP` (`b6`, 44.1% VRAM) | 73.9 / 2.34 | 102.1 / 3.29 | 62.5 / 2.21 | 58.1 / 2.31 | 373.1 |
+
+*Cold prefill with `NC_CPU_THREADS_PREFILL=20` reaches **1,114.4 tok/s** on 12,226 tokens (`reused=0`).*
+
 ## What this fork focuses on
 
 - **Tesla V100 / Volta support (`sm_70`)**: preserve normal V100 builds and runtime support. V100 builds use a CUDA 12.x toolkit; CUDA 13 does not compile `sm_70` code.
@@ -65,6 +129,7 @@ The [documentation index](docs/README.md) lists every page and its purpose. Thes
 reference:
 
 - [Engine flags](docs/ENGINE_FLAGS.md): every command-line option, its value and its default.
+- [Loop Adapter & Adaptive Early-Exit](docs/LOOP_ADAPTER.md): Qwen4 recurrent-depth adapters (`Open-Channel v4`, `strata_dual_coda_loop_v1`, `commit_p1`, HC syndrome early-exit).
 - [Environment variables](docs/ENVIRONMENT.md): every variable that the engine, the server and the
   terminal read.
 - [Server](docs/SERVER.md): server options, the run config keys and all API endpoints.

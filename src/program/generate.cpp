@@ -1460,11 +1460,20 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    /// Looped Qwen3.8-Flash-Next / Qwen4-35B-A3B recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
-    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2, or 3 for adaptive/commit_p1)
     bool loop_passes_set = false;
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
+    std::string loop_coda = "universal";   ///< --loop-coda universal|compact (strata_dual_coda_loop_v1)
+    bool loop_cd_thinking = false;         ///< --loop-cd-thinking: gate LoopCD-Hidden to <think>...</think>
+    int loop_adaptive = -1;                ///< -1: manifest default; 0: --no-loop-adaptive; 1: --loop-adaptive
+    bool loop_adaptive_spec = false;       ///< --loop-adaptive-spec: allow MTP/Suffix/Chain with adaptive early exit
+    bool loop_tau_p1_set = false;
+    bool loop_tau_p2_set = false;
+    float loop_tau_p1 = strata::kernels::kLoopDefaultTauP1;
+    float loop_tau_p2 = strata::kernels::kLoopDefaultTauP2;
+    std::string loop_pullback;             ///< --loop-pullback b2plus|c0,c1,c2,c3
 };
 
 void usage() {
@@ -1647,9 +1656,17 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
-                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
-                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next / Qwen4 recurrent adapter (.safetensors + sibling .json)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2, or 3 with --loop-adaptive)\n"
+                 "  --loop-adaptive      enable 4-stream HC syndrome per-token early exit (commit_p1, T=3)\n"
+                 "  --loop-adaptive-spec opt-in: keep speculative drafters (MTP/Suffix/Chain) active with --loop-adaptive\n"
+                 "  --no-loop-adaptive   disable adaptive early exit (force all T passes per token)\n"
+                 "  --loop-tau-p1 F      override adaptive pass-1 syndrome threshold (default 2.536153)\n"
+                 "  --loop-tau-p2 F      override adaptive pass-2 syndrome threshold (default 2.607781)\n"
+                 "  --loop-coda SEL      dual-coda LoRA branch: universal | compact (default universal)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
+                 "  --loop-cd-thinking   gate LoopCD-Hidden to active <think>...</think> spans\n"
+                 "  --loop-pullback SPEC optional B2+ pullback extrapolation at coda entry: b2plus or c0,c1,c2,c3\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3611,6 +3628,42 @@ int main(int argc, char** argv) {
             }
             o.loop_cd_omega = v;
         }
+        else if (a == "--loop-coda") {
+            o.loop_coda = next("--loop-coda");
+            if (o.loop_coda != "universal" && o.loop_coda != "compact") {
+                std::fprintf(stderr, "--loop-coda: expected 'universal' or 'compact', got '%s'\n", o.loop_coda.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
+        else if (a == "--loop-adaptive") o.loop_adaptive = 1;
+        else if (a == "--loop-adaptive-spec") o.loop_adaptive_spec = true;
+        else if (a == "--no-loop-adaptive") o.loop_adaptive = 0;
+        else if (a == "--loop-tau-p1") {
+            const char* s = next("--loop-tau-p1");
+            char* ep = nullptr;
+            errno = 0;
+            const float v = std::strtof(s, &ep);
+            if (errno != 0 || ep == s || *ep != '\0' || !std::isfinite(v)) {
+                std::fprintf(stderr, "--loop-tau-p1: expected finite float, got '%s'\n", s);
+                return 2;
+            }
+            o.loop_tau_p1 = v;
+            o.loop_tau_p1_set = true;
+        }
+        else if (a == "--loop-tau-p2") {
+            const char* s = next("--loop-tau-p2");
+            char* ep = nullptr;
+            errno = 0;
+            const float v = std::strtof(s, &ep);
+            if (errno != 0 || ep == s || *ep != '\0' || !std::isfinite(v)) {
+                std::fprintf(stderr, "--loop-tau-p2: expected finite float, got '%s'\n", s);
+                return 2;
+            }
+            o.loop_tau_p2 = v;
+            o.loop_tau_p2_set = true;
+        }
+        else if (a == "--loop-pullback") o.loop_pullback = next("--loop-pullback");
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -4775,25 +4828,78 @@ int main(int argc, char** argv) {
     // upstream's PR #559/#639 measured the same saving on 2x MI50): auto splits keep the full tables until their
     // placement is final.
     struct LoopAdapterGuard {
-        ~LoopAdapterGuard() { strata::kernels::loop_adapter_free(); }
+        ~LoopAdapterGuard() {
+            const auto st = strata::kernels::loop_adaptive_stats();
+            if (st.total() > 0) {
+                const double n = (double) st.total();
+                std::fprintf(stderr,
+                             "strata generate: loop adaptive stats: %llu decode tokens "
+                             "(p1=%.1f%%, p2=%.1f%%, p3=%.1f%%, avg_T=%.2f)\n",
+                             (unsigned long long) st.total(), 100.0 * st.p1 / n, 100.0 * st.p2 / n,
+                             100.0 * st.p3 / n, st.avg_passes());
+            }
+            strata::kernels::loop_adapter_free();
+        }
     } loop_adapter_guard;
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;
         }
-        const int passes = o.loop_passes_set ? o.loop_passes : 2;
+        const int passes = o.loop_passes_set ? o.loop_passes : 0;
         strata::kernels::LoopModelDims loop_dims{
             g.n_layers, g.n_embd, g.hc, g.ssm_conv_channels, g.ssm_value_dim, g.ssm_v_heads,
-            g.n_head, g.n_head_kv, g.head_dim, g.n_expert, g.n_ff,
+            g.n_head, g.n_head_kv, g.head_dim, g.n_expert, g.n_ff, g.ssm_k_heads,
         };
+        strata::kernels::LoopLoadOptions loop_opts;
+        loop_opts.coda_sel = o.loop_coda;
+        loop_opts.cd_thinking = o.loop_cd_thinking;
+        loop_opts.adaptive_override = o.loop_adaptive;
+        loop_opts.adaptive_spec = o.loop_adaptive_spec;
+        loop_opts.tau_p1_set = o.loop_tau_p1_set;
+        loop_opts.tau_p2_set = o.loop_tau_p2_set;
+        loop_opts.tau_p1 = o.loop_tau_p1;
+        loop_opts.tau_p2 = o.loop_tau_p2;
+        loop_opts.pullback_spec = o.loop_pullback;
         std::string loop_sum, loop_err;
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, loop_dims,
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, loop_dims, loop_opts,
                                                 loop_sum, loop_err)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
         }
         const auto& la = strata::kernels::loop_adapter();
+        if (la.uses_adaptive()) {
+            if (!la.uses_adaptive_spec()) {
+                if (!o.mtp.empty() || !o.dflash2.empty() || o.suffix_draft || o.lookup_chain > 0) {
+                    std::fprintf(stderr,
+                                 "strata generate: --loop-adaptive disables speculative drafters (MTP/DFlash2/Suffix/Chain) "
+                                 "so decode runs at T=1 with per-token early exit (pass --loop-adaptive-spec to keep MTP)\n");
+                    o.mtp.clear();
+                    o.dflash2.clear();
+                    o.suffix_draft = false;
+                    o.lookup_chain = 0;
+                }
+            } else {
+                if (!o.dflash2.empty()) {
+                    std::fprintf(stderr,
+                                 "strata generate: --loop-adaptive-spec disables --dflash2 (fixed-pass taps are incompatible "
+                                 "with variable per-token early exit); MTP/Suffix/Chain stay active\n");
+                    o.dflash2.clear();
+                }
+                if (o.spec_split) {
+                    std::fprintf(stderr,
+                                 "strata generate: --loop-adaptive-spec disables --spec-split (adaptive windows use 1 group)\n");
+                    o.spec_split = false;
+                }
+                const int mtp_t = o.mtp_max_t > 0 ? o.mtp_max_t : o.spec;
+                if (mtp_t > 4) {
+                    std::fprintf(stderr,
+                                 "strata generate: --loop-adaptive-spec with --spec %d may suffer tail latency from "
+                                 "max-pass synchronization across the window (--spec 2..4 is recommended)\n",
+                                 mtp_t);
+                }
+            }
+        }
         for (int64_t k : split_at) {
             if (k > la.core_start && k < la.core_end) {
                 std::fprintf(stderr,

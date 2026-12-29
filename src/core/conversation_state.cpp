@@ -201,6 +201,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!strata::metal_engine::window_checkpoint_restore(c, error)) return false;
     ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
     ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
+    {
+        const auto& la = strata::kernels::loop_adapter();
+        ss.loop_think_state = la.loaded()
+                                  ? strata::kernels::loop_think_state_after(c.ids.data(), (int64_t) c.ids.size(),
+                                                                            la.think_start_id, la.think_end_id, false)
+                                  : false;
+    }
     return true;
 #endif
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
@@ -222,6 +229,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
+    {
+        const auto& la = strata::kernels::loop_adapter();
+        ss.loop_think_state = la.loaded()
+                                  ? strata::kernels::loop_think_state_after(c.ids.data(), (int64_t) tokens,
+                                                                            la.think_start_id, la.think_end_id, false)
+                                  : false;
+    }
     return sync(error);
 }
 
@@ -253,6 +267,13 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
     to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    {
+        const auto& la = strata::kernels::loop_adapter();
+        to.loop_think_state = la.loaded()
+                                  ? strata::kernels::loop_think_state_after(ids.data(), (int64_t) tokens,
+                                                                            la.think_start_id, la.think_end_id, false)
+                                  : false;
+    }
     return true;
 }
 

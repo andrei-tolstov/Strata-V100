@@ -21,6 +21,7 @@ effect.
 | Page | What it answers |
 |---|---|
 | [ENGINE_FLAGS.md](ENGINE_FLAGS.md) | Every engine command-line flag: value, default, effect. |
+| [LOOP_ADAPTER.md](LOOP_ADAPTER.md) | Qwen4 recurrent-depth loop adapters (`Open-Channel v4`, `strata_dual_coda_loop_v1`, `commit_p1`, adaptive HC syndrome). |
 | [ENVIRONMENT.md](ENVIRONMENT.md) | Every environment variable the engine, server and terminal read. |
 | [SERVER.md](SERVER.md) | How to start the API server: options, run config keys, endpoints. |
 | [TERMINAL.md](TERMINAL.md) | Every `strata` command and subcommand. |

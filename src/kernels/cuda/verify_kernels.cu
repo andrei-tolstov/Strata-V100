@@ -37,17 +37,18 @@ void check(const char* what) {
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
+                                                              const float* __restrict__ qkv_prev,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
     __shared__ float part[S / 32];
     const int t = t_begin + by;
     const int c = bx * S + threadIdx.x;
-    // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
+    // the window of token t: [hist0, hist1, hist2, x_prev_0, ..., x_prev_{t-1}, x_t], its last four entries
     float win[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-        const int src = t + j;          // index into [hist(3) | x...]
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        const int src = t + j;          // index into [hist(3) | x_prev...]
+        win[j] = src < 3 ? hist[c * 3 + src] : qkv_prev[(size_t) (src - 3) * C + c];
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
     if (commit) {
@@ -69,9 +70,10 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
 }
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
+                                                              const float* __restrict__ qkv_prev,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
-    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, qkv_prev, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -189,7 +191,7 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
                                                         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
     if ((int) blockIdx.x >= ab_blocks) {
-        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, qkv, w, h, C, qk_heads, eps, t_begin, commit);
     } else if (blockIdx.y == 0 && threadIdx.x < 64) {
         gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
     }
@@ -405,6 +407,88 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
+template <bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_cp1_multi_kernel(
+    const float* __restrict__ state, const float* __restrict__ h_cur, const float* __restrict__ h_p0, int C,
+    const float* __restrict__ gate_cur, const float* __restrict__ beta_cur,
+    const float* __restrict__ gate_p0, const float* __restrict__ beta_p0,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, int T, int t_out_begin, GdnQ81* __restrict__ xq) {
+    __shared__ float sk[S], sq[S], sk_p0[S];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    float s[RPG];
+    const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
+    for (int t = 0; t < T; ++t) {
+        const float* ht = h_cur + (size_t) t * C;
+        const float* hp = h_p0 + (size_t) t * C;
+        const bool need_out = (t >= t_out_begin);
+        if (rg == 0) sk[col] = ht[qk + qh * S + col];
+        else if (rg == 1 && need_out) sq[col] = ht[qh * S + col];
+        else if (rg == 2 && t + 1 < T) sk_p0[col] = hp[qk + qh * S + col];
+        __syncthreads();
+        if (need_out) {
+            const float g = __expf(gate_cur[(size_t) t * h_v + head]);
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+            red_kv[rg][col] = kv;
+            __syncthreads();
+            const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+            const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta_cur[(size_t) t * h_v + head];
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                const float sc = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+                o = fmaf(sc, sq[rg * RPG + r], o);
+            }
+            red_o[rg][col] = o;
+            __syncthreads();
+            float oc = 0.0f, sq_part = 0.0f;
+            if (rg == 0) {
+                oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+                sq_part = oc * oc;
+            }
+            for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+            if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+            __syncthreads();
+            if (rg == 0) {
+                const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+                const float scale = rsqrtf(ss / (float) S + eps);
+                const float zz = z[(size_t) t * value_dim + head * S + col];
+                const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+                y[(size_t) t * value_dim + head * S + col] = yv;
+                if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+            }
+        }
+        if (t + 1 < T) {
+            const float gp = __expf(gate_p0[(size_t) t * h_v + head]);
+            float kvp = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) kvp = fmaf(s[r], sk_p0[rg * RPG + r], kvp);
+            __syncthreads();
+            red_kv[rg][col] = kvp;
+            __syncthreads();
+            const float kvp_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+            const float deltap = (hp[2 * qk + head * S + col] - gp * kvp_col) * beta_p0[(size_t) t * h_v + head];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(gp, s[r], sk_p0[rg * RPG + r] * deltap);
+            __syncthreads();
+        }
     }
 }
 
@@ -1026,14 +1110,16 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
 }
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
+                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit,
+                       const float* qkv_prev) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
+    const float* prev = qkv_prev ? qkv_prev : qkv;
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+        const_cast<float*>(history), qkv, prev, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
 }
 
@@ -1190,6 +1276,29 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
     }
     check("gdn_step_norm_multi");
+}
+
+void gdn_step_norm_cp1_multi(const float* state, const float* h_cur, const float* h_p0, int conv_channels,
+                             const float* gate_cur, const float* beta_cur, const float* gate_p0, const float* beta_p0,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                             void* stream, int t_out_begin, void* xq_out) {
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    if (!state || !h_cur || !h_p0 || !gate_cur || !beta_cur || !gate_p0 || !beta_p0 || !z || !gamma || !y ||
+        h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_step_norm_cp1_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    const dim3 g1((unsigned) h_v), b1(S, RG);
+    if (xq && t_out_begin < n_tok) {
+        gdn_step_norm_cp1_multi_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h_cur, h_p0, conv_channels, gate_cur, beta_cur, gate_p0, beta_p0, z, gamma, eps, y, h_k, h_v,
+            n_tok, t_out_begin, xq);
+    } else {
+        gdn_step_norm_cp1_multi_kernel<false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h_cur, h_p0, conv_channels, gate_cur, beta_cur, gate_p0, beta_p0, z, gamma, eps, y, h_k, h_v,
+            n_tok, t_out_begin, nullptr);
+    }
+    check("gdn_step_norm_cp1_multi");
 }
 
 namespace {

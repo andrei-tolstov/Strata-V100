@@ -514,6 +514,8 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool capture_adaptive(int T, std::string& err);
+    bool run_adaptive(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -552,6 +554,19 @@ private:
     cudaEvent_t df_join_[2] = {};
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t adp_exec_[9][4] = {};     // Adaptive T=1..max_t 4-segment graphs: 0=P0+syn, 1=P1+syn, 2=P2, 3=Coda+Head
+    cudaGraphExec_t adp_exec_nr_[9][4] = {};  // Adaptive doorbell variants
+    size_t adp_bounds_[5] = {};               // loop_plan segment boundaries [0, s_p1, s_p2, s_coda, size]
+    size_t rec_sidx_lo_ = 0;
+    size_t rec_sidx_hi_ = ~size_t(0);
+    bool rec_embed_ = true;
+    bool rec_head_ = true;
+    bool rec_syn_ = false;
+    int last_adp_passes_[9] = {};          // per-token pass counts (1..3) of the last adaptive window
+    bool last_adp_ran_ = false;            // true when the last run() took the adaptive path (recorded in commit())
+    float* h_loop_syn_ = nullptr;   float* m_loop_syn_ = nullptr;    // mapped [T] HC syndrome output
+    float* h_loop_flag_ = nullptr;  float* m_loop_flag_ = nullptr;   // mapped [T] per-token loop flag / cd_omega
+    uint8_t* h_adp_mask_ = nullptr; uint8_t* m_adp_mask_ = nullptr;  // mapped [T] per-token freeze/restore mask
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
@@ -611,7 +626,14 @@ private:
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *R_adp_final_ = nullptr;                                       // Adaptive speculative per-token frozen R
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
+    float *loop_flag_d_ = nullptr;                                       // Device [T] per-token loop flag / cd_omega
+    float *qkv_tmp_ = nullptr, *h_tmp_ = nullptr, *gate_tmp_ = nullptr, *beta_tmp_ = nullptr;  // commit_p1 GDN scratch
+    float *idx_raw_tmp_ = nullptr;                                       // commit_p1 QSA indexer scratch
+    float *tail_snap_cp1_ = nullptr;                                     // commit_p1 per-token QSA indexer tail scratch
+    float *qsa_p1_k_ = nullptr, *qsa_p1_v_ = nullptr;                    // commit_p1 core QSA Pass-1 K/V snapshot
+    int64_t n_core_qsa_ = 0;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

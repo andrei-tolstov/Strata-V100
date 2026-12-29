@@ -520,6 +520,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(qsa_scores_prompt_halve_parity PROPERTIES SKIP_RETURN_CODE 77
       ENVIRONMENT "STRATA_SCORES_THREAD=0;STRATA_SCORES_PROMPT_HALVE=1")
   endif()
+  if(STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/loop_adapter_test.cpp")
+    enable_testing()
+    add_executable(loop_adapter_test tests/core/loop_adapter_test.cpp)
+    target_include_directories(loop_adapter_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(loop_adapter_test PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
+    set_tests_properties(loop_adapter_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
   # 262144-cell capacity (the top-k dispatch follows the capacity) and exits non-zero on a failed gate

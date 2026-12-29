@@ -77,6 +77,9 @@ struct SessionState {
     // DRIVER, once per token**, because the hash is a function of the sequence and not of a layer.
     int32_t ple_prev[2] = {-1, -1};
     int32_t ple_token = -1;
+    /// Per-sequence thinking / sticky-close gating state for `--loop-cd-thinking` and `strata_dual_coda_loop_v1`.
+    /// Advanced on committed tokens only (prefill, verify commit, checkpoint restore) so rejected drafts never mutate it.
+    bool loop_think_state = false;
     /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
     /// reading fails ggml's own assert (`ple_layer_xcheck.cpp` L79-83).

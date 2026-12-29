@@ -943,6 +943,14 @@ struct PinnedUpload {
         std::memcpy(p, src, bytes);
         return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
     }
+    bool upload_f32(void* dst, const float* src, size_t count, cudaStream_t s) {
+        static_assert(sizeof(float) == sizeof(int32_t), "float/int32 size mismatch");
+        const size_t bytes = count * sizeof(float);
+        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        if (cudaEventSynchronize(ev) != cudaSuccess) return false;
+        std::memcpy(p, src, bytes);
+        return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
+    }
     void release() {
         if (ev) cudaEventDestroy(ev);
         if (p) cudaFreeHost(p);
@@ -967,6 +975,14 @@ struct Prefill::Impl {
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
+    float *loop_flag = nullptr;                                       // Device [T] per-token loop flag / cd_omega
+    std::vector<float> loop_flag_host;
+    PinnedUpload loop_flag_up;
+    // commit_p1 chunk snapshot buffers (carved in Prefill::carve and accounted in bytes_needed_impl)
+    float *cp1_gdn_pre = nullptr, *cp1_gdn_p1 = nullptr;
+    float *cp1_qsa_k = nullptr, *cp1_qsa_v = nullptr, *cp1_qsa_idx = nullptr, *cp1_qsa_tail = nullptr;
+    int64_t cp1_gdn_c0 = 0, cp1_n_core_gdn = 0, cp1_n_core_qsa = 0;
+    std::vector<int64_t> cp1_qsa_layers;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -1185,6 +1201,7 @@ void Prefill::release() {
     if (impl_->cpu_gidx) cudaFree(impl_->cpu_gidx);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     impl_->steps_up.release();
+    impl_->loop_flag_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
@@ -1743,6 +1760,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);
     m.steps_up.init(T * strata::kernels::kStepCount);
+    if (strata::kernels::loop_adapter().loaded()) {
+        m.loop_flag_host.resize(T);
+        m.loop_flag_up.init(T);
+    }
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     if (pf_group_scratch()) {
         m.sub_first.reserve((size_t) (m.g->n_expert + MMQ_GROUP - 1) / MMQ_GROUP + 1);
@@ -1838,12 +1859,44 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    m.cp1_gdn_pre = m.cp1_gdn_p1 = m.cp1_qsa_k = m.cp1_qsa_v = m.cp1_qsa_idx = m.cp1_qsa_tail = nullptr;
+    m.cp1_gdn_c0 = m.cp1_n_core_gdn = m.cp1_n_core_qsa = 0;
+    m.cp1_qsa_layers.clear();
     if (strata::kernels::loop_adapter().loaded()) {
+        const auto& la = strata::kernels::loop_adapter();
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
-        m.R_m0 = o.take<float>(T * D, ok);
+        m.R_m0 = la.needs_separate_m0() ? o.take<float>(T * D, ok) : nullptr;
+        m.loop_flag = o.take<float>(T, ok);
+        const int64_t slo = ss.layer_lo;
+        const int64_t shi = ss.layer_hi > 0 ? ss.layer_hi : g.n_layers;
+        if (la.commit_p1() && slo <= la.core_start && shi >= la.core_end) {
+            const strata::kernels::QsaShapes qs = core::qsa_shapes(g);
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            m.cp1_gdn_c0 = la.core_start - la.core_start / I;
+            for (int64_t l = la.core_start; l < la.core_end; ++l) {
+                if ((l % I) == (I - 1)) m.cp1_qsa_layers.push_back(l);
+                else ++m.cp1_n_core_gdn;
+            }
+            m.cp1_n_core_qsa = (int64_t) m.cp1_qsa_layers.size();
+            const size_t gdn_fl = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                                  (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+            const size_t kv_fl = T * (size_t) (g.n_head_kv * g.head_dim);
+            const size_t idx_fl = T * (size_t) g.idx_key_dim;
+            const size_t tail_fl = (size_t) (qs.idx_block - 1) * (size_t) g.idx_key_dim;
+            if (m.cp1_n_core_gdn > 0) {
+                m.cp1_gdn_pre = o.take<float>((size_t) m.cp1_n_core_gdn * gdn_fl, ok);
+                m.cp1_gdn_p1 = o.take<float>((size_t) m.cp1_n_core_gdn * gdn_fl, ok);
+            }
+            if (m.cp1_n_core_qsa > 0) {
+                m.cp1_qsa_k = o.take<float>((size_t) m.cp1_n_core_qsa * kv_fl, ok);
+                m.cp1_qsa_v = o.take<float>((size_t) m.cp1_n_core_qsa * kv_fl, ok);
+                m.cp1_qsa_idx = o.take<float>((size_t) m.cp1_n_core_qsa * idx_fl, ok);
+                m.cp1_qsa_tail = o.take<float>((size_t) m.cp1_n_core_qsa * tail_fl, ok);
+            }
+        }
     } else {
-        m.R_anchor = m.R_mprev = m.R_m0 = nullptr;
+        m.R_anchor = m.R_mprev = m.R_m0 = m.loop_flag = nullptr;
     }
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
@@ -2841,14 +2894,41 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // `grs`.  Net over-count T*(D-HC)*4 bytes: 42 MB at a 1024-token chunk, 252 MB (48 Q8_0 slots) at 6144 - the
     // prompt path was told it had less room than it did.  Safe - the direction is over-estimating, and `take`
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
+    auto count_loop_bufs = [&]() {
+        if (!strata::kernels::loop_adapter().loaded()) return;
+        const auto& la = strata::kernels::loop_adapter();
+        f(T * D); f(T * D);
+        if (la.needs_separate_m0()) f(T * D);
+        f(T);
+        const int64_t slo = ss.layer_lo;
+        const int64_t shi = ss.layer_hi > 0 ? ss.layer_hi : g.n_layers;
+        if (la.commit_p1() && slo <= la.core_start && shi >= la.core_end) {
+            const strata::kernels::QsaShapes qs = core::qsa_shapes(g);
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            int64_t n_cg = 0, n_cq = 0;
+            for (int64_t l = la.core_start; l < la.core_end; ++l)
+                if ((l % I) == (I - 1)) ++n_cq;
+                else ++n_cg;
+            const size_t gdn_fl = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                                  (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+            const size_t kv_fl = T * (size_t) (g.n_head_kv * g.head_dim);
+            const size_t idx_fl = T * (size_t) g.idx_key_dim;
+            const size_t tail_fl = (size_t) (qs.idx_block - 1) * (size_t) g.idx_key_dim;
+            if (n_cg > 0) { f((size_t) n_cg * gdn_fl); f((size_t) n_cg * gdn_fl); }
+            if (n_cq > 0) {
+                f((size_t) n_cq * kv_fl); f((size_t) n_cq * kv_fl);
+                f((size_t) n_cq * idx_fl); f((size_t) n_cq * tail_fl);
+            }
+        }
+    };
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        count_loop_bufs();
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        count_loop_bufs();
         f(T * D);
     }
     // STRATA_PF_HC_REGION: the buffers carve takes in the shared region are counted with it, not here
@@ -3149,6 +3229,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    bool loop_think_state = (pos0 == 0) ? false : ss.loop_think_state;
     // layer split: a prompt of one chunk runs the stages one after the other, so the next stage's GPU idles while
     // this one reads; it streams and computes a share of this stage's experts then (set_stage_helper), in the
     // place of a --peer-device peer, and gives the stage back its own buffers when the run ends
@@ -3408,6 +3489,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
         const auto loop_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
+        const bool loop_cp1 = loop_on && strata::kernels::loop_adapter().commit_p1() &&
+                              LB <= strata::kernels::loop_adapter().core_start &&
+                              LE >= strata::kernels::loop_adapter().core_end &&
+                              (m.cp1_n_core_gdn == 0 || (m.cp1_gdn_pre != nullptr && m.cp1_gdn_p1 != nullptr)) &&
+                              (m.cp1_n_core_qsa == 0 ||
+                               (m.cp1_qsa_k != nullptr && m.cp1_qsa_v != nullptr && m.cp1_qsa_idx != nullptr &&
+                                m.cp1_qsa_tail != nullptr));
+        if (loop_on && m.loop_flag != nullptr) {
+            const auto& la = strata::kernels::loop_adapter();
+            if (p0 == 0) loop_think_state = false;
+            if (m.loop_flag_host.size() < (size_t) T) m.loop_flag_host.resize((size_t) T);
+            loop_think_state = strata::kernels::loop_cd_fill_omega(
+                tokens + c0, T, la.cd_omega, la.cd_thinking, la.think_start_id, la.think_end_id,
+                loop_think_state, m.loop_flag_host.data());
+            if (!m.loop_flag_up.upload_f32(m.loop_flag, m.loop_flag_host.data(), (size_t) T, m.cs)) {
+                err = "prefill: loop flag upload failed";
+                return false;
+            }
+        }
+
+        // commit_p1 chunk snapshot offsets (1x KV/GDN memory: buffers carved in Prefill::carve, zero per-chunk malloc)
+        const size_t cp1_gdn_bytes = (size_t) m.cp1_n_core_gdn * (size_t) gdn_floats * sizeof(float);
+        const size_t cp1_kv_floats = (size_t) T * (size_t) (g.n_head_kv * g.head_dim);
+        const size_t cp1_idx_floats = (size_t) T * (size_t) g.idx_key_dim;
+        const size_t cp1_tail_floats = (size_t) (s.idx_block - 1) * (size_t) g.idx_key_dim;
+        auto cp1_core_qsa_idx = [&](int64_t l) -> int64_t {
+            for (size_t i = 0; i < m.cp1_qsa_layers.size(); ++i)
+                if (m.cp1_qsa_layers[i] == l) return (int64_t) i;
+            return -1;
+        };
+        bool cp1_restored = false;
+        bool cp1_did_extra = false;
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
@@ -3674,6 +3787,63 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const strata::kernels::LoopStep& stp = loop_plan[sidx];
             const int64_t l = stp.layer;
             const int pass = stp.pass;
+            if (loop_cp1) {
+                const auto& la = strata::kernels::loop_adapter();
+                float* gdn_core_ptr = ss.gdn_state + (size_t) (m.cp1_gdn_c0 - ss.gdn_ord0) * gdn_floats;
+                if (pass == 0 && l == la.core_start && cp1_gdn_bytes > 0) {
+                    cudaMemcpyAsync(m.cp1_gdn_pre, gdn_core_ptr, cp1_gdn_bytes, cudaMemcpyDeviceToDevice, m.cs);
+                } else if (pass > 0 && l == la.core_start) {
+                    cp1_did_extra = true;
+                    if (cp1_gdn_bytes > 0) {
+                        cudaMemcpyAsync(gdn_core_ptr, m.cp1_gdn_pre, cp1_gdn_bytes, cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                } else if (pass == 0 && l == la.core_end && !cp1_restored) {
+                    cp1_restored = true;
+                    if (cp1_did_extra) {
+                        if (cp1_gdn_bytes > 0) {
+                            cudaMemcpyAsync(gdn_core_ptr, m.cp1_gdn_p1, cp1_gdn_bytes, cudaMemcpyDeviceToDevice, m.cs);
+                        }
+                        for (int64_t cqi = 0; cqi < m.cp1_n_core_qsa; ++cqi) {
+                            const int64_t ql = m.cp1_qsa_layers[(size_t) cqi];
+                            const int64_t qi_r = ql / std::max<int64_t>(g.qsa_interval, 1);
+                            const core::QsaState& st_r = ss.qsa_states[qi_r];
+                            const float* kp = m.cp1_qsa_k + (size_t) cqi * cp1_kv_floats;
+                            const float* vp = m.cp1_qsa_v + (size_t) cqi * cp1_kv_floats;
+                            const strata::kernels::KvHostPools* hw = &st_r.host;
+                            if (st_r.kv_hybrid) {
+                                const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st_r.host),
+                                                                   hv = strata::kernels::kv_hybrid_v_half(st_r.host);
+                                const bool mirror = st_r.host.present();
+                                kv_append(kp, kp, T, p0, st_r.page_table, s.page_size, nullptr, nullptr, st_r.k_q,
+                                          st_r.k_q, st_r.k_scale, st_r.k_scale, m.cs, mirror ? &hk : nullptr, nullptr);
+                                strata::kernels::kv_append_q4(st_r.v_q4, st_r.v_q4, st_r.page_table, p0, T, vp, vp, s,
+                                                              m.cs, mirror ? &hv : nullptr, nullptr);
+                            } else if (st_r.kv_tq) {
+                                strata::kernels::kv_append_tq(st_r.kv_tq_bits, st_r.k_tq, st_r.v_tq, st_r.page_table,
+                                                              p0, T, kp, vp, s, m.cs, nullptr, nullptr);
+                            } else if (st_r.kv_q4) {
+                                strata::kernels::kv_append_q4(st_r.k_q4, st_r.v_q4, st_r.page_table, p0, T, kp, vp, s,
+                                                              m.cs, hw, nullptr);
+                            } else {
+                                kv_append(kp, vp, T, p0, st_r.page_table, s.page_size,
+                                          st_r.kv_int8 ? nullptr : st_r.k_pool, st_r.kv_int8 ? nullptr : st_r.v_pool,
+                                          st_r.k_q, st_r.v_q, st_r.k_scale, st_r.v_scale, m.cs, hw, nullptr);
+                            }
+                            const core::LayerView vr(*m.wt, ql);
+                            const core::WeightRef* wikn_r = need(vr, "indexer.k_norm.weight", err);
+                            if (!wikn_r) return false;
+                            cudaMemcpyAsync(st_r.idx_tail, m.cp1_qsa_tail + (size_t) cqi * cp1_tail_floats,
+                                            cp1_tail_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                            const strata::kernels::QsaIndexerBuffers ib_r{st_r.idx_tail, st_r.idx_dead, st_r.idx_pooled,
+                                                                          st_r.idx_block_pos};
+                            strata::kernels::native_qsa_indexer_append_batch(
+                                m.cp1_qsa_idx + (size_t) cqi * cp1_idx_floats, T, p0, 0,
+                                (const float*) wikn_r->data, EPS, ib_r, s, st_r.max_cells,
+                                strata::kernels::rope_scaling(), m.cs);
+                        }
+                    }
+                }
+            }
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (sidx > 0) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", loop_plan[sidx - 1].layer);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
@@ -3868,6 +4038,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
+                    if (loop_on && strata::kernels::loop_adapter().dual_coda) {
+                        strata::kernels::loop_lora_add_gated(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                             strata::kernels::LoopTarget::kAttn, (int) T, m.cs,
+                                                             m.loop_flag);
+                    }
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================
@@ -3919,9 +4094,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = staged && kv_host_dma;
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                    const int64_t cp1_cqi = loop_cp1 ? cp1_core_qsa_idx(l) : -1;
+                    if (cp1_cqi >= 0 && pass == 0) {
+                        cudaMemcpyAsync(m.cp1_qsa_idx + (size_t) cp1_cqi * cp1_idx_floats, m.idx_raw,
+                                        cp1_idx_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                        cudaMemcpyAsync(m.cp1_qsa_tail + (size_t) cp1_cqi * cp1_tail_floats, st.idx_tail,
+                                        cp1_tail_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    } else if (cp1_cqi >= 0 && pass > 0) {
+                        cudaMemcpyAsync(st.idx_tail, m.cp1_qsa_tail + (size_t) cp1_cqi * cp1_tail_floats,
+                                        cp1_tail_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    }
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * QSA_NKV, m.cs);
+                        if (cp1_cqi >= 0 && pass == 0) {
+                            cudaMemcpyAsync(m.cp1_qsa_k + (size_t) cp1_cqi * cp1_kv_floats, m.Kc,
+                                            cp1_kv_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                            cudaMemcpyAsync(m.cp1_qsa_v + (size_t) cp1_cqi * cp1_kv_floats, m.Vc,
+                                            cp1_kv_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                        }
                         const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
                                                            hv = strata::kernels::kv_hybrid_v_half(st.host),
                                                            sk = strata::kernels::kv_hybrid_k_half(m.stage),
@@ -3936,6 +4127,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * QSA_NKV, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * QSA_NKV, m.cs);
+                        }
+                        if (cp1_cqi >= 0 && pass == 0) {
+                            cudaMemcpyAsync(m.cp1_qsa_k + (size_t) cp1_cqi * cp1_kv_floats, m.Kc,
+                                            cp1_kv_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                            cudaMemcpyAsync(m.cp1_qsa_v + (size_t) cp1_cqi * cp1_kv_floats, m.Vc,
+                                            cp1_kv_floats * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
                         if (st.kv_tq)
                             strata::kernels::kv_append_tq(st.kv_tq_bits, st.k_tq, st.v_tq, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
@@ -4115,6 +4312,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : QSA_Q), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
+                    if (loop_on && strata::kernels::loop_adapter().dual_coda) {
+                        strata::kernels::loop_lora_add_gated(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                             strata::kernels::LoopTarget::kAttn, (int) T, m.cs,
+                                                             m.loop_flag);
+                    }
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -5800,6 +6002,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
+                if (half == 1 && loop_on && strata::kernels::loop_adapter().dual_coda) {
+                    strata::kernels::loop_lora_add_gated(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                         strata::kernels::LoopTarget::kMlp, (int) T, m.cs,
+                                                         m.loop_flag);
+                }
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
@@ -5872,15 +6079,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && strata::kernels::loop_adapter().cd_omega != 0.0f) {
+                        const auto& la = strata::kernels::loop_adapter();
+                        if (pass == 0 && loop_cp1 && cp1_gdn_bytes > 0) {
+                            float* gdn_core_ptr = ss.gdn_state + (size_t) (m.cp1_gdn_c0 - ss.gdn_ord0) * gdn_floats;
+                            cudaMemcpyAsync(m.cp1_gdn_p1, gdn_core_ptr, cp1_gdn_bytes,
+                                            cudaMemcpyDeviceToDevice, m.cs);
+                        }
+                        if (pass == 0 && la.needs_separate_m0() && m.R_m0 != nullptr) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
-                        if (pass == strata::kernels::loop_adapter().num_passes - 1 &&
-                            strata::kernels::loop_adapter().cd_omega != 0.0f) {
-                            strata::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, strata::kernels::loop_adapter().cd_omega,
-                                                            (int) T, m.cs);
+                        if (pass == la.num_passes - 1) {
+                            if (la.cd_omega != 0.0f && !la.dual_coda) {
+                                const float* m_ref = (la.needs_separate_m0() && m.R_m0 != nullptr) ? m.R_m0 : m.R_mprev;
+                                if (la.cd_thinking && m.loop_flag != nullptr) {
+                                    strata::kernels::loop_cd_hidden_per_tok(m.R, m_ref, m.R, m.loop_flag, (int) T, m.cs);
+                                } else {
+                                    strata::kernels::loop_cd_hidden(m.R, m_ref, m.R, la.cd_omega, (int) T, m.cs);
+                                }
+                            }
+                            if (la.pullback) {
+                                strata::kernels::loop_pullback(m.R, m.R_mprev, m.R, (int) T, m.cs);
+                            }
                         }
-                        if (pass < strata::kernels::loop_adapter().num_passes - 1) {
+                        if (pass < la.num_passes - 1) {
                             cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
                     }
@@ -6063,6 +6284,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // stage can return while later GPUs are still processing the previous chunk.
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
+    ss.loop_think_state = loop_think_state;
 
     if (std::getenv("STRATA_DBG_NAN") != nullptr) {   // debug: the state the prompt leaves for the token path
         cudaStreamSynchronize(m.cs);

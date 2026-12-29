@@ -3427,6 +3427,48 @@ def engine_args(cfg: dict, exe: str | None = None) -> list[str]:
             if not math.isfinite(om):
                 raise ValueError(f"STRATA_LOOP_CD_OMEGA must be finite, got {loop_cd_omega!r}")
             args += ["--loop-cd-omega", loop_cd_omega]
+        loop_coda = os.environ.get("STRATA_LOOP_CODA", "").strip().lower()
+        if loop_coda and "--loop-coda" not in args:
+            if loop_coda not in ("universal", "compact"):
+                raise ValueError(f"STRATA_LOOP_CODA must be 'universal' or 'compact', got {loop_coda!r}")
+            args += ["--loop-coda", loop_coda]
+        loop_cd_thinking = os.environ.get("STRATA_LOOP_CD_THINKING", "").strip().lower()
+        if loop_cd_thinking and "--loop-cd-thinking" not in args:
+            if loop_cd_thinking in ("1", "true", "yes", "on"):
+                args += ["--loop-cd-thinking"]
+            elif loop_cd_thinking not in ("0", "false", "no", "off"):
+                raise ValueError(
+                    f"STRATA_LOOP_CD_THINKING must be boolean (1/0/true/false), got {loop_cd_thinking!r}"
+                )
+        loop_adaptive = os.environ.get("STRATA_LOOP_ADAPTIVE", "").strip().lower()
+        if loop_adaptive and "--loop-adaptive" not in args and "--no-loop-adaptive" not in args:
+            if loop_adaptive in ("1", "true", "yes", "on"):
+                args += ["--loop-adaptive"]
+            elif loop_adaptive in ("0", "false", "no", "off"):
+                args += ["--no-loop-adaptive"]
+            else:
+                raise ValueError(f"STRATA_LOOP_ADAPTIVE must be boolean (1/0/true/false), got {loop_adaptive!r}")
+        loop_adaptive_spec = os.environ.get("STRATA_LOOP_ADAPTIVE_SPEC", "").strip().lower()
+        if loop_adaptive_spec and "--loop-adaptive-spec" not in args:
+            if loop_adaptive_spec in ("1", "true", "yes", "on"):
+                args += ["--loop-adaptive-spec"]
+            elif loop_adaptive_spec not in ("0", "false", "no", "off"):
+                raise ValueError(
+                    f"STRATA_LOOP_ADAPTIVE_SPEC must be boolean (1/0/true/false), got {loop_adaptive_spec!r}"
+                )
+        for env_k, flag_k in (("STRATA_LOOP_TAU_P1", "--loop-tau-p1"), ("STRATA_LOOP_TAU_P2", "--loop-tau-p2")):
+            tv = os.environ.get(env_k, "").strip()
+            if tv and flag_k not in args:
+                try:
+                    tf = float(tv)
+                except ValueError as exc:
+                    raise ValueError(f"{env_k} must be a finite float, got {tv!r}") from exc
+                if not math.isfinite(tf):
+                    raise ValueError(f"{env_k} must be finite, got {tv!r}")
+                args += [flag_k, tv]
+        loop_pullback = os.environ.get("STRATA_LOOP_PULLBACK", "").strip()
+        if loop_pullback and "--loop-pullback" not in args:
+            args += ["--loop-pullback", loop_pullback]
     return learned_profile_args(cfg, args)
 
 
