@@ -2991,6 +2991,29 @@ class LiveRate(unittest.TestCase):
         self.assertIn("32,768 of 59,062 tokens,", buf.getvalue())
         self.assertNotIn("tok/s", buf.getvalue())
 
+    def test_short_prefill_rate_captured_for_one_telemetry_tick_and_backfills_chunk1(self):
+        from collections import deque
+        from types import SimpleNamespace
+        from serve.telemetry import Telemetry
+
+        # 1) _note() captures prefill_tok_s_mean on first_token so the 1 s sampler doesn't miss single-chunk prefills
+        self.svc.engine = SimpleNamespace(prefill_tok_s_mean=1457.2)
+        self.svc.status.update(busy=True, first_token=None, generated=0)
+        self.svc._note(1, [])
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 1457.2)
+        # Consumed after one tick: subsequent ticks while generating return 0.0
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
+
+        # 2) Telemetry._record_sample backfills trailing None samples from chunk-1 reading once the rate arrives
+        from collections import defaultdict
+        t = Telemetry.__new__(Telemetry)
+        t.lock = threading.Lock()
+        t.now = {}
+        t.hist = defaultdict(lambda: deque(maxlen=180))
+        for v in (0.0, None, None, 1457.2, 0.0):
+            t._record_sample({"prefill_tok_s_mean": v})
+        self.assertEqual(list(t.hist["prefill_tok_s_mean"]), [0.0, 1457.2, 1457.2, 1457.2, 0.0])
+
     def test_the_live_number_is_a_rate(self):
         live_samples, stop = [], threading.Event()
 

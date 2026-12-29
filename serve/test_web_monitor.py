@@ -153,6 +153,7 @@ class WebMonitorPrefill(unittest.TestCase):
     def test_live_prefill_only_shown_while_reading(self):
         self.assertIn('const livePrefill = live.state === "reading" ? live.prefill_tok_s_mean : null;', self.src)
         self.assertIn("const winPrefill = windowPrefill(win);", self.src)
+        self.assertIn("Prefill <b>${rate(livePrefill ?? (last ? reqPrefill(last) : null))}</b>", self.src)
 
 
 if __name__ == "__main__":

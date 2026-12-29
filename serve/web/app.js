@@ -521,7 +521,7 @@ function renderMonitor(m) {
                            {values: h.prefill_tok_s_mean || [], color: "var(--st-info)", axis: "right"}]);
   $("legend-speed").innerHTML =
     `<span style="color:var(--st-accent)"><i></i>Decode <b>${rate(live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null)}</b></span>` +
-    `<span style="color:var(--st-info)"><i></i>Prefill <b>${rate(livePrefill)}</b></span>`;
+    `<span style="color:var(--st-info)"><i></i>Prefill <b>${rate(livePrefill ?? (last ? reqPrefill(last) : null))}</b></span>`;
   setText("chart-note", samples ? `${fmt(samples)} s of history, one sample a second` : "waiting for the sampler");
 
   // each card of the run on its own

@@ -3990,6 +3990,7 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self._io_prev = None                             # the engine's own disk counters, for the L3 read/write rate
+        self._pending_prefill_rate = None                # last finished prefill rate, held for one 1 s telemetry tick
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -4753,7 +4754,11 @@ class Service:
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+            if reading:
+                return getattr(self.engine, "prefill_tok_s_mean", None)
+            pending = self._pending_prefill_rate
+            self._pending_prefill_rate = None
+        return pending if pending is not None else 0.0
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
@@ -5315,6 +5320,9 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                pp = getattr(self.engine, "prefill_tok_s_mean", None)
+                if isinstance(pp, (int, float)) and pp > 0:
+                    self._pending_prefill_rate = float(pp)
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -6088,6 +6096,8 @@ class Service:
                             if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                 timings = request_timings(seen, n, last)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                                if timings and timings.get("prompt_per_second") and self._pending_prefill_rate is None:
+                                    self._pending_prefill_rate = float(timings["prompt_per_second"])
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)

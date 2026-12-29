@@ -656,23 +656,33 @@ class Telemetry:
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the process."""
         self._stop.set()
 
+    def _record_sample(self, s):
+        with self.lock:
+            self.now = s
+            for k in ("gpu_util", "gpu_mem_used", "gpu_mem_total", "gpu_temp", "gpu_power", "gpu_power_limit",
+                      "gpu_pcie_rx_mb", "gpu_pcie_tx_mb", "cpu", "ram_used", "ram_total", "disk_read_mb",
+                      "disk_write_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean",
+                      # the engine's own disk I/O, only when the L3 conversation store is on (else None)
+                      "l3_read_mb", "l3_write_mb"):
+                v = s.get(k)
+                val = round(v, 2) if isinstance(v, float) else v
+                if k == "prefill_tok_s_mean" and isinstance(val, (int, float)) and val > 0:
+                    # backfill chunk-1 reading ticks (recorded as None before the first PP rate arrived)
+                    q = self.hist[k]
+                    idx = len(q) - 1
+                    while idx >= 0 and q[idx] is None:
+                        q[idx] = val
+                        idx -= 1
+                self.hist[k].append(val)
+            for gpu in s.get("gpus") or []:
+                i = gpu.get("index")
+                for k in ("util", "mem_used", "mem_total", "temp", "power", "pcie_rx_mb", "pcie_tx_mb"):
+                    v = gpu.get(k)
+                    self.hist[f"gpu{i}_{k}"].append(round(v, 2) if isinstance(v, float) else v)
+
     def _loop(self):
         while not self._stop.is_set():
-            s = self.sample()
-            with self.lock:
-                self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_mem_total", "gpu_temp", "gpu_power", "gpu_power_limit",
-                          "gpu_pcie_rx_mb", "gpu_pcie_tx_mb", "cpu", "ram_used", "ram_total", "disk_read_mb",
-                          "disk_write_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean",
-                          # the engine's own disk I/O, only when the L3 conversation store is on (else None)
-                          "l3_read_mb", "l3_write_mb"):
-                    v = s.get(k)
-                    self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
-                for gpu in s.get("gpus") or []:
-                    i = gpu.get("index")
-                    for k in ("util", "mem_used", "mem_total", "temp", "power", "pcie_rx_mb", "pcie_tx_mb"):
-                        v = gpu.get(k)
-                        self.hist[f"gpu{i}_{k}"].append(round(v, 2) if isinstance(v, float) else v)
+            self._record_sample(self.sample())
             self._stop.wait(1.0)
 
     def snapshot(self):
