@@ -126,6 +126,8 @@ void print_usage() {
         "  --vram-reserve-mib N   VRAM headroom per GPU in MiB (default: 384; alias: --vram-reserve-gb F)\n"
         "  --vram-elastic [0|1]   Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0; alias: --elastic)\n"
         "  --kv-init N            Initial mapped KV tokens when --vram-elastic 1 (default: 4096)\n"
+        "  --kv-resident N        KV streaming: resident K/V slots per DSA layer in VRAM, full K/V in pinned RAM (0 = all in VRAM)\n"
+        "  --kv-numa-node N       Linux --kv-resident: bind pinned host KV chunks to NUMA node N (-1 = auto)\n"
         "  --kv bf16|q8_0|int8|q4_0 DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
@@ -233,9 +235,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const int conv_mib = std::max(0, eng.conv_cache_mib());
     const int conv_slots = (conv_mib > 0) ? std::max(1, eng.conv_cache_slots()) : 0;
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d vram_elastic=%d "
+                "kv=%s kv_resident=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d vram_elastic=%d "
                 "conversation_cache_mib=%d conversation_cache_slots=%d mtp=%d images=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
+                strata::nemochonk::nc_kv_type_name(opts.kv_type), pl.kv_resident,
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
                 (int)opts.elastic, conv_mib, conv_slots, (int)pl.mtp_loaded, (int)eng.has_mmproj());
@@ -861,6 +864,15 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--kv-resident") {
+            const int v = std::atoi(nx().c_str());
+            if (v < 0) {
+                std::fprintf(stderr, "Invalid --kv-resident value %d (expected >= 0)\n", v);
+                return 2;
+            }
+            opts.kv_resident = v;
+        }
+        else if (a == "--kv-numa-node") opts.kv_numa_node = std::atoi(nx().c_str());
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);

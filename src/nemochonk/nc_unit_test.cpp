@@ -4559,6 +4559,517 @@ static bool test_dflash2_spec_sampling() {
     return true;
 }
 
+static bool test_kv_stream_parity() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] kv_stream_parity: canMapHostMemory=0\n");
+        return true;
+    }
+
+    const int max_ctx      = 12288;
+    const int resident_cap = 4096;
+    const int topk         = 2048;
+    const int head_dim     = 256;
+    const int n_heads      = 16;
+    const int total_toks   = 10000;
+    const int max_chunks   = (max_ctx + kNcKvHostChunkTokens - 1) / kNcKvHostChunkTokens;
+    const NcKvType types[] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+
+    std::mt19937 rng(7771);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    std::vector<uint16_t> h_k_all((size_t)total_toks * head_dim);
+    std::vector<uint16_t> h_v_all((size_t)total_toks * head_dim);
+    for (size_t i = 0; i < h_k_all.size(); ++i) {
+        h_k_all[i] = f32_to_bf16(nd(rng));
+        h_v_all[i] = f32_to_bf16(nd(rng));
+    }
+    const int T_tile = 12;
+    std::vector<uint16_t> h_q((size_t)T_tile * n_heads * head_dim);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = f32_to_bf16(nd(rng));
+
+    // Deterministic unique sparse indices across [0, total_toks) for T_tile rows
+    std::vector<int32_t> h_idx_orig((size_t)T_tile * topk);
+    for (int t = 0; t < T_tile; ++t) {
+        std::vector<int32_t> pool(total_toks);
+        for (int i = 0; i < total_toks; ++i) pool[i] = i;
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (int j = 0; j < topk; ++j) h_idx_orig[(size_t)t * topk + j] = pool[j];
+    }
+
+    __nv_bfloat16 *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr;
+    __nv_bfloat16 *d_out_ref = nullptr, *d_out_st = nullptr;
+    float *d_split_o = nullptr, *d_split_ml = nullptr;
+    int32_t *d_idx_ref = nullptr, *d_idx_st = nullptr;
+    cudaMalloc(&d_k_in, (size_t)512 * head_dim * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_v_in, (size_t)512 * head_dim * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_ref, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_st, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_split_o, (size_t)T_tile * n_heads * 32 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)T_tile * n_heads * 32 * 2 * sizeof(float));
+    cudaMalloc(&d_idx_ref, h_idx_orig.size() * sizeof(int32_t));
+    cudaMalloc(&d_idx_st, h_idx_orig.size() * sizeof(int32_t));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+    bool ok = true;
+    for (NcKvType kt : types) {
+        const size_t rb = nc_kv_row_bytes(head_dim, kt);
+        void *d_k_ref = nullptr, *d_v_ref = nullptr, *d_k_st = nullptr, *d_v_st = nullptr;
+        cudaMalloc(&d_k_ref, (size_t)max_ctx * rb);
+        cudaMalloc(&d_v_ref, (size_t)max_ctx * rb);
+        cudaMalloc(&d_k_st, (size_t)resident_cap * rb);
+        cudaMalloc(&d_v_st, (size_t)resident_cap * rb);
+
+        NcKvStreamState st;
+        st.row_bytes = rb;
+        st.map.max_ctx = max_ctx;
+        st.map.resident_cap = resident_cap;
+        st.map.max_chunks = max_chunks;
+        cudaMalloc(&st.map.pos_to_slot, (size_t)max_ctx * sizeof(int32_t));
+        cudaMalloc(&st.map.slot_to_pos, (size_t)resident_cap * sizeof(int32_t));
+        cudaMalloc(&st.map.slot_stamp, (size_t)resident_cap * sizeof(int32_t));
+        cudaMalloc(&st.map.slot_ref, (size_t)resident_cap * sizeof(int32_t));
+        cudaMalloc(&st.map.miss_pos, (size_t)resident_cap * sizeof(int32_t));
+        cudaMalloc(&st.map.miss_slot, (size_t)resident_cap * sizeof(int32_t));
+        cudaMalloc(&st.map.ctl, (size_t)kNcKvCtlInts * sizeof(int32_t));
+        cudaMalloc(&st.d_host_k_table, (size_t)max_chunks * sizeof(uint8_t*));
+        cudaMalloc(&st.d_host_v_table, (size_t)max_chunks * sizeof(uint8_t*));
+        st.map.d_host_k_chunks = st.d_host_k_table;
+        st.map.d_host_v_chunks = st.d_host_v_table;
+        st.host_k_ptrs.assign((size_t)max_chunks, nullptr);
+        st.host_v_ptrs.assign((size_t)max_chunks, nullptr);
+        st.dev_k_ptrs.assign((size_t)max_chunks, nullptr);
+        st.dev_v_ptrs.assign((size_t)max_chunks, nullptr);
+        const size_t chunk_bytes = (size_t)kNcKvHostChunkTokens * rb;
+        for (int c = 0; c < max_chunks; ++c) {
+            void *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
+            cudaHostAlloc(&hk, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+            cudaHostAlloc(&hv, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+            cudaHostGetDevicePointer(&dk, hk, 0);
+            cudaHostGetDevicePointer(&dv, hv, 0);
+            st.host_k_ptrs[(size_t)c] = hk;
+            st.host_v_ptrs[(size_t)c] = hv;
+            st.dev_k_ptrs[(size_t)c] = static_cast<uint8_t*>(dk);
+            st.dev_v_ptrs[(size_t)c] = static_cast<uint8_t*>(dv);
+            st.allocated_chunks = c + 1;
+        }
+        cudaMemcpy(st.d_host_k_table, st.dev_k_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        cudaMemcpy(st.d_host_v_table, st.dev_v_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        st.active_slots = resident_cap;
+        nc_kv_stream_reset(st.map, resident_cap, nullptr);
+
+        // Append 10,000 tokens in chunks of 512
+        for (int p = 0; p < total_toks; p += 512) {
+            const int tc = std::min(512, total_toks - p);
+            cudaMemcpy(d_k_in, h_k_all.data() + (size_t)p * head_dim, (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_v_in, h_v_all.data() + (size_t)p * head_dim, (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice);
+            nc_kv_cache_append(d_k_in, d_v_in, d_k_ref, d_v_ref, p, tc, head_dim, nullptr, kt);
+            nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, p, tc, head_dim, nullptr, kt);
+        }
+
+        // Overwrite positions [5000..5007] (rollback/re-append test)
+        std::vector<uint16_t> h_ow((size_t)8 * head_dim);
+        for (size_t i = 0; i < h_ow.size(); ++i) h_ow[i] = f32_to_bf16(nd(rng));
+        cudaMemcpy(d_k_in, h_ow.data(), h_ow.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v_in, h_ow.data(), h_ow.size() * 2, cudaMemcpyHostToDevice);
+        nc_kv_cache_append(d_k_in, d_v_in, d_k_ref, d_v_ref, 5000, 8, head_dim, nullptr, kt);
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, 5000, 8, head_dim, nullptr, kt);
+
+        // 1) T=1 decode test + repeat hit test
+        cudaMemcpy(d_idx_ref, h_idx_orig.data(), (size_t)topk * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_idx_st,  h_idx_orig.data(), (size_t)topk * sizeof(int32_t), cudaMemcpyHostToDevice);
+        nc_mqa_attention(d_q, d_k_ref, d_v_ref, d_idx_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                         total_toks - 1, 1, n_heads, head_dim, nullptr, nullptr, kt, false);
+        nc_kv_stream_resolve(st.map, d_k_st, d_v_st, d_idx_st, topk, rb, nullptr);
+        nc_mqa_attention(d_q, d_k_st, d_v_st, d_idx_st, topk, d_out_st, d_split_o, d_split_ml,
+                         total_toks - 1, 1, n_heads, head_dim, nullptr, nullptr, kt, false);
+        cudaDeviceSynchronize();
+        const NcKvStreamCounters c1 = nc_kv_stream_read_counters(st.map, 0);
+
+        // Repeat exact same T=1 indices -> must have 0 additional misses
+        cudaMemcpy(d_idx_st, h_idx_orig.data(), (size_t)topk * sizeof(int32_t), cudaMemcpyHostToDevice);
+        nc_kv_stream_resolve(st.map, d_k_st, d_v_st, d_idx_st, topk, rb, nullptr);
+        cudaDeviceSynchronize();
+        const NcKvStreamCounters c2 = nc_kv_stream_read_counters(st.map, 0);
+
+        std::vector<uint16_t> o_ref((size_t)n_heads * head_dim), o_st((size_t)n_heads * head_dim);
+        cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_st.data(),  d_out_st,  o_st.size() * 2,  cudaMemcpyDeviceToHost);
+        float max_d1 = 0.0f;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            max_d1 = std::max(max_d1, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_st[i])));
+        }
+
+        // 2) Tiled prefill T=12 (> resident_cap / topk = 2)
+        cudaMemcpy(d_idx_ref, h_idx_orig.data(), h_idx_orig.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_idx_st,  h_idx_orig.data(), h_idx_orig.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        nc_mqa_attention(d_q, d_k_ref, d_v_ref, d_idx_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                         total_toks - T_tile, T_tile, n_heads, head_dim, nullptr, nullptr, kt, false);
+        const int max_resolve_t = std::max(1, resident_cap / topk);
+        for (int t0 = 0; t0 < T_tile; t0 += max_resolve_t) {
+            const int tc = std::min(max_resolve_t, T_tile - t0);
+            int32_t* tidx = d_idx_st + (size_t)t0 * topk;
+            nc_kv_stream_resolve(st.map, d_k_st, d_v_st, tidx, tc * topk, rb, nullptr);
+            nc_mqa_attention(d_q + (size_t)t0 * n_heads * head_dim, d_k_st, d_v_st, tidx, topk,
+                             d_out_st + (size_t)t0 * n_heads * head_dim, d_split_o, d_split_ml,
+                             total_toks - T_tile + t0, tc, n_heads, head_dim, nullptr, nullptr, kt, false);
+        }
+        cudaDeviceSynchronize();
+        const NcKvStreamCounters c3 = nc_kv_stream_read_counters(st.map, 0);
+
+        std::vector<uint16_t> o_ref_t(h_q.size()), o_st_t(h_q.size());
+        cudaMemcpy(o_ref_t.data(), d_out_ref, o_ref_t.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_st_t.data(),  d_out_st,  o_st_t.size() * 2,  cudaMemcpyDeviceToHost);
+        float max_dt = 0.0f;
+        for (size_t i = 0; i < o_ref_t.size(); ++i) {
+            max_dt = std::max(max_dt, std::fabs(bf16_to_f32(o_ref_t[i]) - bf16_to_f32(o_st_t[i])));
+        }
+
+        const bool pass_kt = (max_d1 == 0.0f && max_dt <= 5e-4f && !c3.overflow && c1.misses > 0 && c2.misses == c1.misses);
+        std::printf("[%s] kv_stream_parity (%s): d1=%.1e dt=%.1e misses=%llu->%llu->%llu overflow=%d\n",
+                    pass_kt ? "PASS" : "FAIL", nc_kv_type_name(kt), max_d1, max_dt,
+                    (unsigned long long)c1.misses, (unsigned long long)c2.misses, (unsigned long long)c3.misses,
+                    (int)c3.overflow);
+        ok &= pass_kt;
+
+        cudaFree(st.map.pos_to_slot); cudaFree(st.map.slot_to_pos);
+        cudaFree(st.map.slot_stamp);  cudaFree(st.map.slot_ref);
+        cudaFree(st.map.miss_pos);    cudaFree(st.map.miss_slot);
+        cudaFree(st.map.ctl);
+        cudaFree(st.d_host_k_table);  cudaFree(st.d_host_v_table);
+        cudaFree(d_k_ref); cudaFree(d_v_ref); cudaFree(d_k_st); cudaFree(d_v_st);
+    }
+
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q);
+    cudaFree(d_out_ref); cudaFree(d_out_st);
+    cudaFree(d_split_o); cudaFree(d_split_ml);
+    cudaFree(d_idx_ref); cudaFree(d_idx_st);
+    return ok;
+}
+
+static bool test_kv_stream_elastic_growth() {
+    const uint64_t gran = nc_vmm_granularity(0);
+    cudaDeviceProp prop{};
+    if (gran == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] kv_stream_elastic_growth: VMM or canMapHostMemory unsupported\n");
+        return true;
+    }
+
+    const int max_ctx      = 20480;
+    const int resident_cap = 8192;
+    const int init_tok     = 4096;
+    const int head_dim     = 256;
+    const int idx_dim      = 128;
+    const size_t rb        = nc_kv_row_bytes(head_dim, NcKvType::BF16);
+    const size_t idx_rb    = (size_t)idx_dim * sizeof(__nv_bfloat16);
+    const int max_chunks   = (max_ctx + kNcKvHostChunkTokens - 1) / kNcKvHostChunkTokens;
+
+    NcVmmRange k_vmm, v_vmm, idx_vmm, exp_vmm;
+    if (!k_vmm.reserve(0, (uint64_t)resident_cap * rb) ||
+        !v_vmm.reserve(0, (uint64_t)resident_cap * rb) ||
+        !idx_vmm.reserve(0, (uint64_t)max_ctx * idx_rb) ||
+        !exp_vmm.reserve(0, 8ull * gran)) {
+        std::printf("[FAIL] kv_stream_elastic_growth: VMM reserve failed\n");
+        return false;
+    }
+    if (!exp_vmm.map_range(0, exp_vmm.chunks(), [&]() { return nc_vmm_chunk_new(0, gran); })) {
+        std::printf("[FAIL] kv_stream_elastic_growth: exp_vmm map failed\n");
+        return false;
+    }
+
+    auto chunks_for = [&](int tok, size_t row_b) -> int64_t {
+        return (int64_t)(((uint64_t)tok * row_b + gran - 1) / gran);
+    };
+    auto map_to = [&](int tok) -> bool {
+        const int kv_tok = std::min(tok, resident_cap);
+        auto take = [&]() -> uint64_t {
+            const int64_t n = exp_vmm.mapped_prefix();
+            if (n > 0) return exp_vmm.unmap(n - 1);
+            return nc_vmm_chunk_new(0, gran);
+        };
+        return k_vmm.map_range(0, chunks_for(kv_tok, rb), take) &&
+               v_vmm.map_range(0, chunks_for(kv_tok, rb), take) &&
+               idx_vmm.map_range(0, chunks_for(tok, idx_rb), take);
+    };
+
+    NcKvStreamState st;
+    st.row_bytes = rb;
+    st.map.max_ctx = max_ctx;
+    st.map.resident_cap = resident_cap;
+    st.map.max_chunks = max_chunks;
+    cudaMalloc(&st.map.pos_to_slot, (size_t)max_ctx * sizeof(int32_t));
+    cudaMalloc(&st.map.slot_to_pos, (size_t)resident_cap * sizeof(int32_t));
+    cudaMalloc(&st.map.slot_stamp, (size_t)resident_cap * sizeof(int32_t));
+    cudaMalloc(&st.map.slot_ref, (size_t)resident_cap * sizeof(int32_t));
+    cudaMalloc(&st.map.miss_pos, (size_t)resident_cap * sizeof(int32_t));
+    cudaMalloc(&st.map.miss_slot, (size_t)resident_cap * sizeof(int32_t));
+    cudaMalloc(&st.map.ctl, (size_t)kNcKvCtlInts * sizeof(int32_t));
+    cudaMalloc(&st.d_host_k_table, (size_t)max_chunks * sizeof(uint8_t*));
+    cudaMalloc(&st.d_host_v_table, (size_t)max_chunks * sizeof(uint8_t*));
+    cudaMemset(st.d_host_k_table, 0, (size_t)max_chunks * sizeof(uint8_t*));
+    cudaMemset(st.d_host_v_table, 0, (size_t)max_chunks * sizeof(uint8_t*));
+    st.map.d_host_k_chunks = st.d_host_k_table;
+    st.map.d_host_v_chunks = st.d_host_v_table;
+    st.host_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.host_v_ptrs.assign((size_t)max_chunks, nullptr);
+    st.dev_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.dev_v_ptrs.assign((size_t)max_chunks, nullptr);
+
+    auto ensure_host = [&](int need_tok) -> bool {
+        const int target_c = std::min(max_chunks, (need_tok + kNcKvHostChunkTokens - 1) / kNcKvHostChunkTokens);
+        const size_t cb = (size_t)kNcKvHostChunkTokens * rb;
+        for (int c = st.allocated_chunks; c < target_c; ++c) {
+            void *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
+            if (cudaHostAlloc(&hk, cb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
+            if (cudaHostAlloc(&hv, cb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { cudaFreeHost(hk); return false; }
+            cudaHostGetDevicePointer(&dk, hk, 0);
+            cudaHostGetDevicePointer(&dv, hv, 0);
+            st.host_k_ptrs[(size_t)c] = hk;
+            st.host_v_ptrs[(size_t)c] = hv;
+            st.dev_k_ptrs[(size_t)c] = static_cast<uint8_t*>(dk);
+            st.dev_v_ptrs[(size_t)c] = static_cast<uint8_t*>(dv);
+            st.allocated_chunks = c + 1;
+        }
+        cudaMemcpy(st.d_host_k_table, st.dev_k_ptrs.data(), (size_t)st.allocated_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        cudaMemcpy(st.d_host_v_table, st.dev_v_ptrs.data(), (size_t)st.allocated_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        return true;
+    };
+
+    bool ok = map_to(init_tok) && ensure_host(init_tok);
+    const uint64_t kv_init_bytes = k_vmm.mapped_bytes();
+    st.active_slots = init_tok;
+    nc_kv_stream_reset(st.map, init_tok, nullptr);
+
+    __nv_bfloat16 *d_k_in = nullptr, *d_v_in = nullptr;
+    int32_t* d_idx = nullptr;
+    cudaMalloc(&d_k_in, (size_t)1024 * head_dim * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_v_in, (size_t)1024 * head_dim * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_idx, (size_t)2048 * sizeof(int32_t));
+    std::vector<uint16_t> h_row((size_t)1024 * head_dim, f32_to_bf16(0.25f));
+    cudaMemcpy(d_k_in, h_row.data(), h_row.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_row.data(), h_row.size() * 2, cudaMemcpyHostToDevice);
+
+    // Phase 1: grow 4K -> 8K (all resident, 0 misses)
+    for (int p = 0; p < 4096; p += 1024) {
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, k_vmm.base(), v_vmm.base(), st.map, p, 1024, head_dim, nullptr, NcKvType::BF16);
+    }
+    ok &= map_to(8192) && ensure_host(8192);
+    st.active_slots = 8192;
+    nc_kv_stream_set_active_slots(st.map.ctl, 8192, nullptr);
+    for (int p = 4096; p < 8192; p += 1024) {
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, k_vmm.base(), v_vmm.base(), st.map, p, 1024, head_dim, nullptr, NcKvType::BF16);
+    }
+    std::vector<int32_t> h_idx(2048);
+    for (int i = 0; i < 2048; ++i) h_idx[i] = i * 4;
+    cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * 4, cudaMemcpyHostToDevice);
+    nc_kv_stream_resolve(st.map, k_vmm.base(), v_vmm.base(), d_idx, 2048, rb, nullptr);
+    cudaDeviceSynchronize();
+    const NcKvStreamCounters c_p1 = nc_kv_stream_read_counters(st.map, 0);
+    const uint64_t kv_cap_bytes = k_vmm.mapped_bytes();
+
+    // Phase 2: grow to 20480 -> k_vmm/v_vmm must stay capped at resident_cap (8192), idx_vmm & host chunks grow!
+    ok &= map_to(20480) && ensure_host(20480);
+    for (int p = 8192; p < 20480; p += 1024) {
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, k_vmm.base(), v_vmm.base(), st.map, p, 1024, head_dim, nullptr, NcKvType::BF16);
+    }
+    const bool kv_stayed_capped = (k_vmm.mapped_bytes() == kv_cap_bytes) && (v_vmm.mapped_bytes() == kv_cap_bytes);
+    const bool idx_grew         = (idx_vmm.mapped_bytes() >= (uint64_t)max_ctx * idx_rb);
+    const bool host_grew        = (st.allocated_chunks == max_chunks);
+
+    for (int i = 0; i < 2048; ++i) h_idx[i] = i * 10;
+    cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * 4, cudaMemcpyHostToDevice);
+    nc_kv_stream_resolve(st.map, k_vmm.base(), v_vmm.base(), d_idx, 2048, rb, nullptr);
+    cudaDeviceSynchronize();
+    const NcKvStreamCounters c_p2 = nc_kv_stream_read_counters(st.map, 0);
+
+    // Shrink back to init_tok and return VMM handles to exp_vmm + free extra host chunks
+    std::vector<uint64_t> freed;
+    auto shrink_one = [&](NcVmmRange& r, size_t row_b, int keep_tok) {
+        const int64_t keep = chunks_for(keep_tok, row_b);
+        for (int64_t c = r.chunks() - 1; c >= keep; --c) {
+            uint64_t h = r.unmap(c);
+            if (h != 0) freed.push_back(h);
+        }
+    };
+    shrink_one(k_vmm, rb, init_tok);
+    shrink_one(v_vmm, rb, init_tok);
+    shrink_one(idx_vmm, idx_rb, init_tok);
+    size_t fi = 0;
+    const int64_t cur_exp = exp_vmm.mapped_prefix();
+    exp_vmm.map_range(cur_exp, std::min<int64_t>(exp_vmm.chunks(), cur_exp + (int64_t)freed.size()),
+                      [&]() -> uint64_t { return (fi < freed.size()) ? freed[fi++] : 0; });
+    for (; fi < freed.size(); ++fi) nc_vmm_chunk_free(freed[fi]);
+    st.free_host_chunks_from(1);
+    nc_kv_stream_reset(st.map, init_tok, nullptr);
+    cudaDeviceSynchronize();
+
+    const bool shrunk_ok = (k_vmm.mapped_bytes() == kv_init_bytes) && (st.allocated_chunks == 1);
+    ok &= (c_p1.misses == 0) && kv_stayed_capped && idx_grew && host_grew && (c_p2.misses > 0) && !c_p2.overflow && shrunk_ok;
+    std::printf("[%s] kv_stream_elastic_growth: p1_misses=%llu p2_misses=%llu capped=%d idx_grew=%d host_grew=%d shrunk=%d\n",
+                ok ? "PASS" : "FAIL", (unsigned long long)c_p1.misses, (unsigned long long)c_p2.misses,
+                (int)kv_stayed_capped, (int)idx_grew, (int)host_grew, (int)shrunk_ok);
+
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_idx);
+    cudaFree(st.map.pos_to_slot); cudaFree(st.map.slot_to_pos);
+    cudaFree(st.map.slot_stamp);  cudaFree(st.map.slot_ref);
+    cudaFree(st.map.miss_pos);    cudaFree(st.map.miss_slot);
+    cudaFree(st.map.ctl);
+    cudaFree(st.d_host_k_table);  cudaFree(st.d_host_v_table);
+    return ok;
+}
+
+static bool test_kv_stream_cuda_graph() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] kv_stream_cuda_graph: canMapHostMemory=0\n");
+        return true;
+    }
+
+    const int max_ctx      = 8192;
+    const int resident_cap = 4096;
+    const int topk         = 2048;
+    const int head_dim     = 256;
+    const int n_heads      = 16;
+    const size_t rb        = nc_kv_row_bytes(head_dim, NcKvType::BF16);
+    const int max_chunks   = 2;
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    void *d_k_ref = nullptr, *d_v_ref = nullptr, *d_k_st = nullptr, *d_v_st = nullptr;
+    __nv_bfloat16 *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr, *d_out_ref = nullptr, *d_out_st = nullptr;
+    float *d_split_o = nullptr, *d_split_ml = nullptr;
+    int32_t *d_idx_ref = nullptr, *d_idx_st = nullptr, *d_pos = nullptr;
+    cudaMalloc(&d_k_ref, (size_t)max_ctx * rb);
+    cudaMalloc(&d_v_ref, (size_t)max_ctx * rb);
+    cudaMalloc(&d_k_st, (size_t)resident_cap * rb);
+    cudaMalloc(&d_v_st, (size_t)resident_cap * rb);
+    cudaMalloc(&d_k_in, (size_t)512 * head_dim * 2);
+    cudaMalloc(&d_v_in, (size_t)512 * head_dim * 2);
+    cudaMalloc(&d_q, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_out_ref, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_out_st, (size_t)n_heads * head_dim * 2);
+    cudaMalloc(&d_split_o, (size_t)n_heads * 32 * head_dim * 4);
+    cudaMalloc(&d_split_ml, (size_t)n_heads * 32 * 2 * 4);
+    cudaMalloc(&d_idx_ref, (size_t)topk * 4);
+    cudaMalloc(&d_idx_st, (size_t)topk * 4);
+    cudaMalloc(&d_pos, sizeof(int32_t));
+
+    NcKvStreamState st;
+    st.row_bytes = rb;
+    st.map.max_ctx = max_ctx;
+    st.map.resident_cap = resident_cap;
+    st.map.max_chunks = max_chunks;
+    cudaMalloc(&st.map.pos_to_slot, (size_t)max_ctx * 4);
+    cudaMalloc(&st.map.slot_to_pos, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.slot_stamp, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.slot_ref, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.miss_pos, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.miss_slot, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.ctl, (size_t)kNcKvCtlInts * 4);
+    cudaMalloc(&st.d_host_k_table, (size_t)max_chunks * sizeof(uint8_t*));
+    cudaMalloc(&st.d_host_v_table, (size_t)max_chunks * sizeof(uint8_t*));
+    st.map.d_host_k_chunks = st.d_host_k_table;
+    st.map.d_host_v_chunks = st.d_host_v_table;
+    st.host_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.host_v_ptrs.assign((size_t)max_chunks, nullptr);
+    st.dev_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.dev_v_ptrs.assign((size_t)max_chunks, nullptr);
+    for (int c = 0; c < max_chunks; ++c) {
+        void *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
+        cudaHostAlloc(&hk, (size_t)kNcKvHostChunkTokens * rb, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostAlloc(&hv, (size_t)kNcKvHostChunkTokens * rb, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostGetDevicePointer(&dk, hk, 0);
+        cudaHostGetDevicePointer(&dv, hv, 0);
+        st.host_k_ptrs[(size_t)c] = hk;
+        st.host_v_ptrs[(size_t)c] = hv;
+        st.dev_k_ptrs[(size_t)c] = static_cast<uint8_t*>(dk);
+        st.dev_v_ptrs[(size_t)c] = static_cast<uint8_t*>(dv);
+        st.allocated_chunks = c + 1;
+    }
+    cudaMemcpy(st.d_host_k_table, st.dev_k_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_host_v_table, st.dev_v_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+    nc_kv_stream_reset(st.map, resident_cap, stream);
+
+    std::mt19937 rng(9911);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+    std::vector<uint16_t> h_kv((size_t)512 * head_dim);
+    for (int p = 0; p < 6000; p += 512) {
+        const int tc = std::min(512, 6000 - p);
+        for (size_t i = 0; i < (size_t)tc * head_dim; ++i) h_kv[i] = f32_to_bf16(nd(rng));
+        cudaMemcpyAsync(d_k_in, h_kv.data(), (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_v_in, h_kv.data(), (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice, stream);
+        nc_kv_cache_append(d_k_in, d_v_in, d_k_ref, d_v_ref, p, tc, head_dim, stream, NcKvType::BF16);
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, p, tc, head_dim, stream, NcKvType::BF16);
+    }
+    std::vector<uint16_t> h_q((size_t)n_heads * head_dim);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = f32_to_bf16(nd(rng));
+    cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream);
+
+    // Capture T=1 decode step into a CUDA Graph
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    if (ce == cudaSuccess) {
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, 0, 1, head_dim, stream, NcKvType::BF16, d_pos);
+        nc_kv_stream_resolve(st.map, d_k_st, d_v_st, d_idx_st, topk, rb, stream);
+        nc_mqa_attention(d_q, d_k_st, d_v_st, d_idx_st, topk, d_out_st, d_split_o, d_split_ml,
+                         0, 1, n_heads, head_dim, stream, nullptr, NcKvType::BF16, false, d_pos);
+        ce = cudaStreamEndCapture(stream, &graph);
+    }
+    bool ok = (ce == cudaSuccess && graph != nullptr && cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+
+    float max_err = 0.0f;
+    if (ok) {
+        for (int step = 0; step < 4; ++step) {
+            const int pos = 6000 + step;
+            for (int d = 0; d < head_dim; ++d) h_kv[d] = f32_to_bf16(nd(rng));
+            std::vector<int32_t> h_idx(topk);
+            for (int j = 0; j < topk; ++j) h_idx[j] = (j * 3 + step * 701) % (pos + 1);
+            h_idx[0] = pos;  // ensure newly appended token is attended
+            cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_k_in, h_kv.data(), (size_t)head_dim * 2, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_v_in, h_kv.data(), (size_t)head_dim * 2, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_idx_st,  h_idx.data(), (size_t)topk * 4, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_idx_ref, h_idx.data(), (size_t)topk * 4, cudaMemcpyHostToDevice, stream);
+
+            nc_kv_cache_append(d_k_in, d_v_in, d_k_ref, d_v_ref, pos, 1, head_dim, stream, NcKvType::BF16);
+            nc_mqa_attention(d_q, d_k_ref, d_v_ref, d_idx_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                             pos, 1, n_heads, head_dim, stream, nullptr, NcKvType::BF16, false);
+
+            if (cudaGraphLaunch(exec, stream) != cudaSuccess) { ok = false; break; }
+            cudaStreamSynchronize(stream);
+
+            std::vector<uint16_t> o_ref((size_t)n_heads * head_dim), o_st((size_t)n_heads * head_dim);
+            cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o_st.data(),  d_out_st,  o_st.size() * 2,  cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < o_ref.size(); ++i) {
+                max_err = std::max(max_err, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_st[i])));
+            }
+        }
+    }
+    const NcKvStreamCounters cs = nc_kv_stream_read_counters(st.map, 0);
+    ok &= (max_err == 0.0f && !cs.overflow && cs.calls == 4);
+    std::printf("[%s] kv_stream_cuda_graph: max_err=%.1e calls=%llu misses=%llu overflow=%d\n",
+                ok ? "PASS" : "FAIL", max_err, (unsigned long long)cs.calls,
+                (unsigned long long)cs.misses, (int)cs.overflow);
+
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFree(d_k_ref); cudaFree(d_v_ref); cudaFree(d_k_st); cudaFree(d_v_st);
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q); cudaFree(d_out_ref); cudaFree(d_out_st);
+    cudaFree(d_split_o); cudaFree(d_split_ml); cudaFree(d_idx_ref); cudaFree(d_idx_st); cudaFree(d_pos);
+    cudaFree(st.map.pos_to_slot); cudaFree(st.map.slot_to_pos);
+    cudaFree(st.map.slot_stamp);  cudaFree(st.map.slot_ref);
+    cudaFree(st.map.miss_pos);    cudaFree(st.map.miss_slot);
+    cudaFree(st.map.ctl);
+    cudaFree(st.d_host_k_table);  cudaFree(st.d_host_v_table);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -4621,6 +5132,9 @@ int main(int argc, char** argv) {
     ok &= test_milestone5_gdp_inplace_and_fast_topk();
     ok &= test_milestone6_draft_policy();
     ok &= test_dflash2_spec_sampling();
+    ok &= test_kv_stream_parity();
+    ok &= test_kv_stream_elastic_growth();
+    ok &= test_kv_stream_cuda_graph();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

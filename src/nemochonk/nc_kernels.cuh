@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nc_gguf.hpp"
+#include "nc_kv_stream.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>

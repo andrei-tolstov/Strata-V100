@@ -3176,6 +3176,372 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
     }
 }
 
+// ---- KV Streaming (--kv-resident) Kernels ----
+
+__global__ void k_nc_kv_stream_reset(NcKvStreamMap m, int active_slots) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < m.max_ctx) {
+        m.pos_to_slot[i] = -1;
+    }
+    if (i < m.resident_cap) {
+        m.slot_to_pos[i] = -1;
+        m.slot_stamp[i]  = 0;
+        m.slot_ref[i]    = 0;
+    }
+    if (i == 0) {
+        for (int k = 0; k < kNcKvCtlInts; ++k) m.ctl[k] = 0;
+        m.ctl[kNcKvCtlActiveSlots] = active_slots;
+    }
+}
+
+void nc_kv_stream_reset(const NcKvStreamMap& m, int active_slots, cudaStream_t stream) {
+    const int n = (m.max_ctx > m.resident_cap) ? m.max_ctx : m.resident_cap;
+    const int blocks = (n + 255) / 256;
+    k_nc_kv_stream_reset<<<blocks > 0 ? blocks : 1, 256, 0, stream>>>(m, active_slots);
+}
+
+__global__ void k_nc_kv_stream_set_active_slots(int32_t* ctl, int active_slots) {
+    ctl[kNcKvCtlActiveSlots] = active_slots;
+}
+
+void nc_kv_stream_set_active_slots(int32_t* ctl, int active_slots, cudaStream_t stream) {
+    if (!ctl) return;
+    k_nc_kv_stream_set_active_slots<<<1, 1, 0, stream>>>(ctl, active_slots);
+}
+
+__global__ void k_nc_kv_stream_mark_identity(NcKvStreamMap m, int n_tokens) {
+    const int i = (int)((int64_t)blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n_tokens && i < m.max_ctx && i < m.resident_cap) {
+        m.pos_to_slot[i] = i;
+        m.slot_to_pos[i] = i;
+        m.slot_ref[i]    = 1;
+    }
+}
+
+void nc_kv_stream_mark_identity(const NcKvStreamMap& m, int n_tokens, cudaStream_t stream) {
+    if (n_tokens <= 0) return;
+    k_nc_kv_stream_mark_identity<<<(n_tokens + 255) / 256, 256, 0, stream>>>(m, n_tokens);
+}
+
+template <NcKvType KV>
+__global__ void k_nc_kv_cache_append_streamed(const __nv_bfloat16* __restrict__ k,
+                                               const __nv_bfloat16* __restrict__ v,
+                                               uint8_t* __restrict__ k_cache,
+                                               uint8_t* __restrict__ v_cache,
+                                               NcKvStreamMap m,
+                                               int pos_start, int D, int row_bytes,
+                                               const int32_t* __restrict__ d_pos_start) {
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ int      s_slot;
+    __shared__ uint8_t* s_hk;
+    __shared__ uint8_t* s_hv;
+
+    if (tid == 0) {
+        const int ps = d_pos_start ? *d_pos_start : pos_start;
+        const int p  = ps + t;
+        int sl = -1;
+        uint8_t* hk = nullptr;
+        uint8_t* hv = nullptr;
+        if (p >= 0 && p < m.max_ctx) {
+            const int active = m.ctl[kNcKvCtlActiveSlots];
+            sl = m.pos_to_slot[p];
+            if (sl < 0 && p < active && m.slot_to_pos[p] == -1) {
+                m.slot_to_pos[p] = p;
+                m.pos_to_slot[p] = p;
+                m.slot_ref[p]    = 1;
+                sl = p;
+            }
+            const int c   = p >> kNcKvHostChunkShift;
+            const int row = p & kNcKvHostChunkMask;
+            if (c < m.max_chunks && m.d_host_k_chunks[c] != nullptr) {
+                hk = m.d_host_k_chunks[c] + (int64_t)row * row_bytes;
+                hv = m.d_host_v_chunks[c] + (int64_t)row * row_bytes;
+            }
+        }
+        s_slot = sl;
+        s_hk   = hk;
+        s_hv   = hv;
+    }
+    __syncthreads();
+
+    uint8_t* hk = s_hk;
+    uint8_t* hv = s_hv;
+    if (!hk || !hv) return;
+    const int sl = s_slot;
+    uint8_t* dk = (sl >= 0) ? (k_cache + (int64_t)sl * row_bytes) : nullptr;
+    uint8_t* dv = (sl >= 0) ? (v_cache + (int64_t)sl * row_bytes) : nullptr;
+
+    if constexpr (KV == NcKvType::BF16) {
+        __nv_bfloat16* hk16 = reinterpret_cast<__nv_bfloat16*>(hk);
+        __nv_bfloat16* hv16 = reinterpret_cast<__nv_bfloat16*>(hv);
+        __nv_bfloat16* dk16 = reinterpret_cast<__nv_bfloat16*>(dk);
+        __nv_bfloat16* dv16 = reinterpret_cast<__nv_bfloat16*>(dv);
+        for (int d = tid; d < D; d += 256) {
+            const int64_t src_idx = (int64_t)t * D + d;
+            const __nv_bfloat16 kv = k[src_idx];
+            const __nv_bfloat16 vv = v[src_idx];
+            hk16[d] = kv;
+            hv16[d] = vv;
+            if (dk16) {
+                dk16[d] = kv;
+                dv16[d] = vv;
+            }
+        }
+    } else if constexpr (KV == NcKvType::Q8_0) {
+        const int blocks_per_tok = D >> 5;
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        for (int blk = wid; blk < blocks_per_tok; blk += 8) {
+            const int64_t src_idx = (int64_t)t * D + blk * 32 + lane;
+            const int off = blk * 34;
+            auto quant_one = [&](const __nv_bfloat16* src, uint8_t* hdst, uint8_t* ddst) {
+                const float xf = nc_bf16_to_f32_dev(src[src_idx]);
+                float amax = fabsf(xf);
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, sh));
+                }
+                const float d  = amax * (1.0f / 127.0f);
+                const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(xf * id);
+                q = max(-127, min(127, q));
+                const uint8_t qb = static_cast<uint8_t>(static_cast<int8_t>(q));
+                if (lane == 0) {
+                    const uint16_t ds = __half_as_ushort(__float2half(d));
+                    *reinterpret_cast<uint16_t*>(hdst + off) = ds;
+                    if (ddst) *reinterpret_cast<uint16_t*>(ddst + off) = ds;
+                }
+                hdst[off + 2 + lane] = qb;
+                if (ddst) ddst[off + 2 + lane] = qb;
+            };
+            quant_one(k, hk, dk);
+            quant_one(v, hv, dv);
+        }
+    } else {
+        const int blocks_per_tok = D >> 5;
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        for (int blk = wid; blk < blocks_per_tok; blk += 8) {
+            const int64_t src_idx = (int64_t)t * D + blk * 32 + lane;
+            const int off = blk * 18;
+            auto quant_one = [&](const __nv_bfloat16* src, uint8_t* hdst, uint8_t* ddst) {
+                const float xf = nc_bf16_to_f32_dev(src[src_idx]);
+                float vmax = xf;
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    const float o = __shfl_xor_sync(0xffffffffu, vmax, sh);
+                    if (fabsf(o) > fabsf(vmax) || (fabsf(o) == fabsf(vmax) && o > vmax)) vmax = o;
+                }
+                const float d  = vmax * (-0.125f);
+                const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                int xi = __float2int_rn(xf * id + 8.0f);
+                xi = max(0, min(15, xi));
+                const int xi_hi = __shfl_down_sync(0xffffffffu, xi, 16);
+                if (lane == 0) {
+                    const uint16_t ds = __half_as_ushort(__float2half(d));
+                    *reinterpret_cast<uint16_t*>(hdst + off) = ds;
+                    if (ddst) *reinterpret_cast<uint16_t*>(ddst + off) = ds;
+                }
+                if (lane < 16) {
+                    const uint8_t packed = static_cast<uint8_t>((xi & 0xF) | ((xi_hi & 0xF) << 4));
+                    hdst[off + 2 + lane] = packed;
+                    if (ddst) ddst[off + 2 + lane] = packed;
+                }
+            };
+            quant_one(k, hk, dk);
+            quant_one(v, hv, dv);
+        }
+    }
+}
+
+void nc_kv_cache_append_streamed(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                 void* k_cache, void* v_cache,
+                                 const NcKvStreamMap& m,
+                                 int pos_start, int T, int head_dim, cudaStream_t stream,
+                                 NcKvType kv_type, const int32_t* d_pos_start) {
+    if (T <= 0) return;
+    const int row_bytes = (int)nc_kv_row_bytes(head_dim, kv_type);
+    if (kv_type == NcKvType::BF16) {
+        k_nc_kv_cache_append_streamed<NcKvType::BF16><<<T, 256, 0, stream>>>(
+            k, v, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+            m, pos_start, head_dim, row_bytes, d_pos_start);
+    } else if (kv_type == NcKvType::Q8_0) {
+        k_nc_kv_cache_append_streamed<NcKvType::Q8_0><<<T, 256, 0, stream>>>(
+            k, v, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+            m, pos_start, head_dim, row_bytes, d_pos_start);
+    } else {
+        k_nc_kv_cache_append_streamed<NcKvType::Q4_0><<<T, 256, 0, stream>>>(
+            k, v, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+            m, pos_start, head_dim, row_bytes, d_pos_start);
+    }
+}
+
+__global__ void __launch_bounds__(1024, 1)
+k_nc_kv_resolve(NcKvStreamMap m, int32_t* __restrict__ idx_buf, int n_idx) {
+    const int tid = threadIdx.x;
+    __shared__ int s_epoch;
+    __shared__ int s_active;
+    __shared__ int s_n_miss;
+
+    if (tid == 0) {
+        int ep = m.ctl[kNcKvCtlEpoch] + 1;
+        if (ep <= 0) ep = 1;
+        m.ctl[kNcKvCtlEpoch] = ep;
+        s_epoch  = ep;
+        s_active = m.ctl[kNcKvCtlActiveSlots];
+        s_n_miss = 0;
+    }
+    __syncthreads();
+
+    const int epoch  = s_epoch;
+    const int active = s_active;
+
+    // Pass 1: mark hits with current epoch + ref bit, claim unique misses (-1 -> -2).
+    for (int i = tid; i < n_idx; i += 1024) {
+        const int p = idx_buf[i];
+        if (p < 0 || p >= m.max_ctx) continue;
+        const int sl = m.pos_to_slot[p];
+        if (sl >= 0) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl]   = 1;
+        } else if (sl == -1) {
+            if (atomicCAS(&m.pos_to_slot[p], -1, -2) == -1) {
+                const int mi = atomicAdd(&s_n_miss, 1);
+                if (mi < active) {
+                    m.miss_pos[mi] = p;
+                } else {
+                    m.pos_to_slot[p] = -1;
+                    atomicOr(&m.ctl[kNcKvCtlOverflow], 1);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: CLOCK eviction over [0, active) for each unique miss.
+    if (tid == 0) {
+        const int n_miss = (s_n_miss < active) ? s_n_miss : active;
+        int hand = m.ctl[kNcKvCtlHand];
+        if (hand < 0 || hand >= active) hand = 0;
+        int assigned = 0;
+        for (int mi = 0; mi < n_miss; ++mi) {
+            const int p = m.miss_pos[mi];
+            int victim = -1;
+            const int max_steps = 2 * active;
+            for (int step = 0; step < max_steps; ++step) {
+                const int sl = hand;
+                hand = (hand + 1 < active) ? (hand + 1) : 0;
+                if (m.slot_to_pos[sl] < 0) {
+                    victim = sl;
+                    break;
+                }
+                if (m.slot_stamp[sl] == epoch) continue;
+                if (m.slot_ref[sl] != 0) {
+                    m.slot_ref[sl] = 0;
+                    continue;
+                }
+                victim = sl;
+                break;
+            }
+            if (victim < 0) {
+                m.pos_to_slot[p] = -1;
+                m.ctl[kNcKvCtlOverflow] = 1;
+                continue;
+            }
+            const int old_p = m.slot_to_pos[victim];
+            if (old_p >= 0 && old_p < m.max_ctx) {
+                m.pos_to_slot[old_p] = -1;
+            }
+            m.slot_to_pos[victim] = p;
+            m.slot_stamp[victim]  = epoch;
+            m.slot_ref[victim]    = 1;
+            m.pos_to_slot[p]      = victim;
+            m.miss_pos[assigned]  = p;
+            m.miss_slot[assigned] = victim;
+            ++assigned;
+        }
+        m.ctl[kNcKvCtlHand]       = hand;
+        m.ctl[kNcKvCtlLastMisses] = assigned;
+        auto add_u64 = [&](int lo_idx, uint64_t delta) {
+            uint64_t v = (uint64_t)(uint32_t)m.ctl[lo_idx] |
+                         ((uint64_t)(uint32_t)m.ctl[lo_idx + 1] << 32);
+            v += delta;
+            m.ctl[lo_idx]     = (int32_t)(uint32_t)(v & 0xffffffffu);
+            m.ctl[lo_idx + 1] = (int32_t)(uint32_t)(v >> 32);
+        };
+        add_u64(kNcKvCtlTotMissLo, (uint64_t)assigned);
+        add_u64(kNcKvCtlTotLookLo, (uint64_t)n_idx);
+        add_u64(kNcKvCtlTotCallLo, 1u);
+    }
+    __syncthreads();
+
+    // Pass 3: rewrite idx_buf in-place from logical token pos to physical VRAM slot.
+    for (int i = tid; i < n_idx; i += 1024) {
+        const int p = idx_buf[i];
+        if (p >= 0 && p < m.max_ctx) {
+            idx_buf[i] = m.pos_to_slot[p];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_nc_kv_copy_misses(NcKvStreamMap m,
+                    uint8_t* __restrict__ k_cache,
+                    uint8_t* __restrict__ v_cache,
+                    int row_bytes) {
+    const int n_miss = m.ctl[kNcKvCtlLastMisses];
+    if (n_miss <= 0) return;
+
+    const int row_u4  = row_bytes >> 4;  // BF16: 32, Q8_0: 17, Q4_0: 9 (all exact multiples of 16 B)
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int n_warps = (gridDim.x * blockDim.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+
+    for (int mi = warp_id; mi < n_miss; mi += n_warps) {
+        const int p   = m.miss_pos[mi];
+        const int sl  = m.miss_slot[mi];
+        const int c   = p >> kNcKvHostChunkShift;
+        const int row = p & kNcKvHostChunkMask;
+        const uint4* src_k = reinterpret_cast<const uint4*>(m.d_host_k_chunks[c] + (int64_t)row * row_bytes);
+        const uint4* src_v = reinterpret_cast<const uint4*>(m.d_host_v_chunks[c] + (int64_t)row * row_bytes);
+        uint4* dst_k       = reinterpret_cast<uint4*>(k_cache + (int64_t)sl * row_bytes);
+        uint4* dst_v       = reinterpret_cast<uint4*>(v_cache + (int64_t)sl * row_bytes);
+        for (int i = lane; i < row_u4; i += 32) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
+    }
+}
+
+void nc_kv_stream_resolve(const NcKvStreamMap& m,
+                          void* k_cache, void* v_cache,
+                          int32_t* idx_buf, int n_idx,
+                          size_t row_bytes, cudaStream_t stream) {
+    if (n_idx <= 0) return;
+    k_nc_kv_resolve<<<1, 1024, 0, stream>>>(m, idx_buf, n_idx);
+    k_nc_kv_copy_misses<<<96, 128, 0, stream>>>(
+        m, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache), (int)row_bytes);
+}
+
+NcKvStreamCounters nc_kv_stream_read_counters(const NcKvStreamMap& m, int dev_id) {
+    NcKvStreamCounters out{};
+    if (!m.ctl) return out;
+    if (dev_id >= 0) cudaSetDevice(dev_id);
+    int32_t h_ctl[kNcKvCtlInts] = {};
+    if (cudaMemcpy(h_ctl, m.ctl, sizeof(h_ctl), cudaMemcpyDeviceToHost) != cudaSuccess) return out;
+    auto rd_u64 = [&](int lo_idx) -> uint64_t {
+        return (uint64_t)(uint32_t)h_ctl[lo_idx] |
+               ((uint64_t)(uint32_t)h_ctl[lo_idx + 1] << 32);
+    };
+    out.misses   = rd_u64(kNcKvCtlTotMissLo);
+    out.lookups  = rd_u64(kNcKvCtlTotLookLo);
+    out.calls    = rd_u64(kNcKvCtlTotCallLo);
+    out.overflow = (h_ctl[kNcKvCtlOverflow] != 0);
+    return out;
+}
+
 __global__ void k_idx_k_cache_append(const __nv_bfloat16* __restrict__ k_idx,
                                      __nv_bfloat16* __restrict__ idx_k_cache,
                                      int pos_start, int T, int D,

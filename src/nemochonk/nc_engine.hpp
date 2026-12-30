@@ -60,6 +60,8 @@ struct NcEngineOpts {
     int lookup_chain_min = 3;           // --lookup-chain-min M: min match length for lookup-chain extension (>= 3)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
+    int kv_resident = 0;                // --kv-resident N: resident K/V slots per DSA layer in VRAM (0 = all in VRAM)
+    int kv_numa_node = -1;              // --kv-numa-node N: Linux NUMA node for pinned host KV chunks (-1 = default)
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     bool   mmproj_cpu        = false;   // --mmproj-cpu / --vision-mode cpu: run vision encoder on CPU (0 VRAM)
@@ -97,6 +99,9 @@ struct NcStats {
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
     uint64_t prefill_borrows = 0;
+    uint64_t kv_stream_lookups = 0;
+    uint64_t kv_stream_misses = 0;
+    uint64_t kv_stream_overflows = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
@@ -106,6 +111,7 @@ struct NcStats {
         chain_drafted = chain_accepted = chain_steps = 0;
         dt_draft_ms = dt_run_ms = dt_commit_ms = 0.0;
         elastic_borrows = elastic_returns = prefill_borrows = 0;
+        kv_stream_lookups = kv_stream_misses = kv_stream_overflows = 0;
     }
 };
 
@@ -130,6 +136,8 @@ struct NcPlacementSummary {
     bool dflash2_loaded = false;
     int dflash2_block = 0;
     bool eprof_loaded = false;
+    int kv_resident = 0;               // effective resident K/V slots per DSA layer (0 = all in VRAM)
+    double kv_host_ram_gib = 0.0;      // max pinned host RAM for streamed K/V at max_ctx
 };
 
 
