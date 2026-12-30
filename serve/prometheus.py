@@ -203,6 +203,11 @@ def strata(m: dict, out: list, lab: str):
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
+    numa_nodes = [n for n in (hw.get("numa_ram") or []) if isinstance(n, dict) and n.get("node") is not None]
+    for name, key, help_ in (("numa_ram_used_bytes", "used", "RAM in use on NUMA node (hardware.numa_ram)."),
+                             ("numa_ram_total_bytes", "total", "Total RAM on NUMA node (hardware.numa_ram).")):
+        for n in numa_nodes:
+            metric(name, "gauge", help_, n.get(key), f',node="{_escape(n.get("node"))}"')
 
     # Export numeric facts only. Never expose prompts, request IDs, paths, or arbitrary string labels.
     # Gauges are deliberate for engine/cache snapshots: their values can fall after an engine restart.

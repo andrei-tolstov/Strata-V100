@@ -149,6 +149,12 @@ def build(metrics: dict | None) -> dict | None:
                 "numa": _num(static.get("numa_nodes"))},
         "disk": {"read": _num(hw.get("disk_read_mb")), "write": _num(hw.get("disk_write_mb")), "hist": _series(history, "disk_read_mb")},
         "ram": (_gib(hw.get("ram_used")), _gib(hw.get("ram_total"))),
+        "numa_ram": [{"node": int(n["node"]), "used": _gib(n.get("used")), "total": _gib(n.get("total"))}
+                     for n in (hw.get("numa_ram") or [])
+                     if isinstance(n, dict) and isinstance(n.get("node"), int) and not isinstance(n.get("node"), bool)],
+        "qpi": {"kind": static.get("qpi_kind") or "QPI", "links": _num(static.get("qpi_links")),
+                "rx": _num(hw.get("qpi_rx_mb")), "tx": _num(hw.get("qpi_tx_mb")),
+                "rx_hist": _series(history, "qpi_rx_mb"), "tx_hist": _series(history, "qpi_tx_mb")},
         "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None)},
         "recent": [{"time": _num(r.get("time")), "state": ("Error" if r.get("error") else
                                                            {"stop": "Done", "length": "Done", "tool_calls": "Done"}.get(r.get("finish_reason") or r.get("finish"), "Done")
@@ -419,6 +425,28 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     t.append("System RAM        ")
     t.append(f"{fmt(ram_used, 1)} / {fmt(ram_total, 0)} GB", style="dim")
     lines += [t, bar(ram_frac, left_w, glyphs, plain(RED) if ram_frac is not None and ram_frac > 0.9 else accent)]
+    numa_ram = model.get("numa_ram") or []
+    if len(numa_ram) > 1:
+        for n in numa_ram:
+            n_used, n_total = n.get("used"), n.get("total")
+            n_frac = (n_used / n_total) if n_used is not None and n_total else None
+            nt = Text(no_wrap=True, overflow="crop")
+            nt.append(f"NUMA {n['node']} RAM        ")
+            nt.append(f"{fmt(n_used, 1)} / {fmt(n_total, 0)} GB", style="dim")
+            lines += [nt, bar(n_frac, left_w, glyphs, plain(RED) if n_frac is not None and n_frac > 0.9 else accent)]
+    qpi = model.get("qpi") or {}
+    if (c.get("sockets") or 0) > 1 or qpi.get("rx") is not None or qpi.get("tx") is not None:
+        qt = Text(no_wrap=True, overflow="crop")
+        qt.append(f"{qpi.get('kind') or 'QPI'}               ")
+        qt.append(f"rx {fmt(qpi.get('rx'))} · tx {fmt(qpi.get('tx'))} MB/s", style="dim")
+        lines.append(qt)
+        q_spark = spark(qpi.get("rx_hist") or [], left_w, glyphs, lo=0)
+        if isinstance(q_spark, Text):
+            styled = Text(style=accent)
+            styled.append_text(q_spark)
+            lines.append(styled)
+        else:
+            lines.append(Text(q_spark, style=accent))
 
     req = Table(box=None, padding=(0, 1), show_header=True, header_style="dim", pad_edge=False)
     for col, just in (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"), ("TOK/S", "right"),

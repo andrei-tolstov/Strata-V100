@@ -316,16 +316,39 @@ function metricTile(label, iconName, value, sub, bar, tone, path) {
 
 function sysMetrics(hw, st, h) {
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : null;
-  return [
+  const dualSocket = (st.sockets || 0) > 1;
+  const numa = Array.isArray(hw.numa_ram) && hw.numa_ram.length > 1 ? hw.numa_ram : [];
+  const cpuSub = `${dualSocket ? `${fmt(st.sockets)} sockets · ` : ""}${st.cores ? `${fmt(st.cores)} cores · ` : ""}${st.threads ? `${fmt(st.threads)} threads` : ""}`;
+  const tiles = [
     metricTile("CPU load", "cpu", hw.cpu == null ? "–" : `${fmt(hw.cpu)}<small>%</small>`,
-               `${st.cores ? `${fmt(st.cores)} cores · ` : ""}${st.threads ? `${fmt(st.threads)} threads` : ""}`,
+               cpuSub,
                hw.cpu, hw.cpu != null && hw.cpu > 90 ? "danger" : null, sparkPaths(h.cpu, 100)),
     metricTile("System RAM", "memory", hw.ram_used == null ? "–" : `${gb(hw.ram_used)}<small>GB</small>`,
                hw.ram_total ? `of ${gb(hw.ram_total, 0)} GB` : "", ramPct,
                ramPct != null && ramPct > 92 ? "danger" : null, sparkPaths(h.ram_used, hw.ram_total)),
+    ...numa.map((n) => {
+      const p = n.total ? (100 * n.used) / n.total : null;
+      return metricTile(`NUMA ${n.node} RAM`, "memory", n.used == null ? "–" : `${gb(n.used)}<small>GB</small>`,
+                        n.total ? `of ${gb(n.total, 0)} GB` : "", p,
+                        p != null && p > 92 ? "danger" : null, sparkPaths(h[`numa${n.node}_ram_used`], n.total));
+    }),
     metricTile("Disk read", "disk", mbRate(hw.disk_read_mb), "", null, null, sparkPaths(h.disk_read_mb)),
     metricTile("Disk write", "disk", mbRate(hw.disk_write_mb), "", null, null, sparkPaths(h.disk_write_mb)),
-  ].join("");
+  ];
+  if (dualSocket || hw.qpi_rx_mb != null || hw.qpi_tx_mb != null) {
+    const kind = st.qpi_kind || "QPI";
+    const link = st.qpi_links ? plural(st.qpi_links, "link") : "–";
+    const mb = (v) => (v == null ? "–" : `${fmt(v, v < 10 ? 1 : 0)} MB/s`);
+    const note = st.qpi_note && hw.qpi_rx_mb == null && hw.qpi_tx_mb == null
+      ? `<span class="sys-metric__sub">${esc(st.qpi_note)}</span>` : "";
+    tiles.push(`<div class="gpu-block sys-qpi">
+      <div class="gpu-pcie"><span>${esc(kind)} <b>${esc(link)}</b></span>
+        <span class="gpu-pcie__rates"><i class="gpu-pcie__dot" style="background:var(--st-accent)"></i>rx <b>${mb(hw.qpi_rx_mb)}</b> · <i class="gpu-pcie__dot" style="background:var(--st-info)"></i>tx <b>${mb(hw.qpi_tx_mb)}</b></span></div>
+      <svg class="chart gpu-pcie-chart" id="chart-qpi" role="img" aria-label="${esc(kind)} rx and tx throughput"></svg>
+      ${note}
+    </div>`);
+  }
+  return tiles.join("");
 }
 
 // ---- the L3 conversation disk cache: parked conversations kept as records on disk, resumed by a later request
@@ -570,6 +593,11 @@ function renderMonitor(m) {
   // this machine
   setText("sys-sub", st.cpu_name || "");
   $("sys-metrics").innerHTML = sysMetrics(hw, st, h);
+  const qpiEl = $("chart-qpi");
+  if (qpiEl) chart(qpiEl, [
+    {values: h.qpi_rx_mb || [], color: "var(--st-accent)", axis: "left"},
+    {values: h.qpi_tx_mb || [], color: "var(--st-info)", axis: "right"},
+  ]);
 
   // the request log
   const body = $("req-body");

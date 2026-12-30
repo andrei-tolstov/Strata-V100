@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import errno
+import glob
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -476,6 +479,277 @@ def _cpu_topology(root: str = "/sys/devices/system"):
         return None, None
 
 
+def _numa_ram(root: str = "/sys/devices/system/node", ram_total: int | None = None,
+              numa_nodes: int | None = None) -> list[dict] | None:
+    """Used and total RAM per NUMA node: [{"node": 0, "used": bytes, "total": bytes}, ...], or None on single-node
+    machines or when unavailable.  Linux reads /sys/devices/system/node/node<N>/meminfo (unprivileged); Windows falls
+    back to GetNumaAvailableMemoryNodeEx with equal per-node total when ram_total is known."""
+    if os.path.isdir(root):
+        try:
+            dirs = sorted(
+                (d for d in os.listdir(root) if re.fullmatch(r"node\d+", d)),
+                key=lambda d: int(d[4:]),
+            )
+        except OSError:
+            dirs = []
+        if len(dirs) < 2:
+            return None
+        out = []
+        for d in dirs:
+            node_id = int(d[4:])
+            vals: dict[str, int] = {}
+            try:
+                with open(os.path.join(root, d, "meminfo"), encoding="utf-8") as f:
+                    for line in f:
+                        m = re.match(r"^Node\s+\d+\s+([^:]+):\s+(\d+)", line)
+                        if m:
+                            vals[m.group(1).strip()] = int(m.group(2)) * 1024
+            except OSError:
+                continue
+            total = vals.get("MemTotal")
+            if not total or total <= 0:
+                continue
+            if "MemAvailable" in vals:
+                avail = min(total, max(0, vals["MemAvailable"]))
+            else:
+                free = vals.get("MemFree", 0)
+                srecl = vals.get("SReclaimable", 0)
+                if "Active(file)" in vals or "Inactive(file)" in vals:
+                    reclaim = vals.get("Active(file)", 0) + vals.get("Inactive(file)", 0)
+                elif "FilePages" in vals:
+                    reclaim = max(0, vals["FilePages"] - vals.get("Shmem", 0))
+                else:
+                    reclaim = 0
+                avail = min(total, max(0, free + reclaim + srecl))
+            out.append({"node": node_id, "used": max(0, total - avail), "total": total})
+        return out if len(out) > 1 else None
+    if os.name == "nt" and root == "/sys/devices/system/node" and (numa_nodes or 0) > 1 and ram_total:
+        try:
+            kernel32 = ctypes.windll.kernel32
+            per_node = ram_total // int(numa_nodes)
+            if per_node <= 0:
+                return None
+            out = []
+            for n in range(int(numa_nodes)):
+                avail = ctypes.c_ulonglong(0)
+                if not kernel32.GetNumaAvailableMemoryNodeEx(ctypes.c_ushort(n), ctypes.byref(avail)):
+                    return None
+                used = max(0, per_node - min(per_node, avail.value))
+                out.append({"node": n, "used": used, "total": per_node})
+            return out if len(out) > 1 else None
+        except (AttributeError, OSError):
+            return None
+    return None
+
+
+class _PerfEventAttr(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64),
+        ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64),
+        ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+        ("_pad", ctypes.c_uint8 * 64),  # 112 bytes total (PERF_ATTR_SIZE_VER5)
+    ]
+
+
+def _parse_cpulist(text: str) -> list[int]:
+    cpus: list[int] = []
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            if a.isdigit() and b.isdigit():
+                cpus.extend(range(int(a), int(b) + 1))
+        elif part.isdigit():
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def _encode_pmu_config(pmu_dir: str, fields: dict[str, int]) -> int:
+    """Encode event/umask fields using sysfs PMU format/ bit ranges (fallback: event@0-7, umask@8-15)."""
+    config = 0
+    fmt_dir = os.path.join(pmu_dir, "format")
+    for name, val in fields.items():
+        spec = None
+        try:
+            with open(os.path.join(fmt_dir, name), encoding="utf-8") as f:
+                spec = f.read().strip()
+        except OSError:
+            pass
+        if spec and spec.startswith("config:"):
+            bit_pos = 0
+            for chunk in spec[len("config:"):].split(","):
+                if "-" in chunk:
+                    lo, hi = (int(x) for x in chunk.split("-", 1))
+                else:
+                    lo = hi = int(chunk)
+                width = hi - lo + 1
+                mask = (1 << width) - 1
+                config |= ((val >> bit_pos) & mask) << lo
+                bit_pos += width
+        elif name == "event":
+            config |= (val & 0xFF)
+        elif name == "umask":
+            config |= (val & 0xFF) << 8
+    return config
+
+
+def _read_pmu_event_fields(pmu_dir: str, candidates: tuple[str, ...]) -> dict[str, int] | None:
+    ev_dir = os.path.join(pmu_dir, "events")
+    for name in candidates:
+        path = os.path.join(ev_dir, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read().strip()
+        except OSError:
+            continue
+        fields: dict[str, int] = {}
+        for part in text.split(","):
+            k, sep, v = part.strip().partition("=")
+            if sep:
+                try:
+                    fields[k.strip()] = int(v.strip(), 0)
+                except ValueError:
+                    continue
+        if fields:
+            return fields
+    return None
+
+
+def _linux_perf_open(pmu_type: int, config: int, cpu: int) -> int:
+    """Open a system-wide Linux perf counter on x86_64 (SYS_perf_event_open = 298)."""
+    if not sys.platform.startswith("linux") or platform.machine() not in ("x86_64", "AMD64"):
+        raise OSError(errno.ENOSYS, "perf_event_open requires Linux x86_64")
+    attr = _PerfEventAttr()
+    attr.type = pmu_type
+    attr.size = ctypes.sizeof(_PerfEventAttr)
+    attr.config = config
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    fd = libc.syscall(
+        ctypes.c_long(298),            # SYS_perf_event_open on x86_64
+        ctypes.byref(attr),
+        ctypes.c_int(-1),              # pid = -1 (system-wide, required for uncore PMUs)
+        ctypes.c_int(cpu),
+        ctypes.c_int(-1),              # group_fd
+        ctypes.c_ulong(8),             # PERF_FLAG_FD_CLOEXEC
+    )
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return int(fd)
+
+
+class _QpiReader:
+    """Inter-socket QPI / UPI link throughput on multi-socket Intel servers via Linux uncore PMUs
+    (/sys/bus/event_source/devices/uncore_{qpi,upi}_*).  On a dual-socket board, socket 0's TX data flits are
+    S0 -> S1 (tx) and socket 1's TX data flits are S1 -> S0 (rx from socket 0's perspective)."""
+
+    def __init__(self, pmu_root: str = "/sys/bus/event_source/devices",
+                 opener=None, reader=None, closer=None):
+        self.kind: str | None = None
+        self.links: int = 0
+        self.note: str | None = None
+        self._bytes_per_flit: float = 8.0
+        self._tx_fds: list = []
+        self._rx_fds: list = []
+        self._prev: tuple[float, int, int] | None = None
+        self._opener = opener or _linux_perf_open
+        self._reader = reader or self._read_fd
+        self._closer = closer or os.close
+        self._init_pmus(pmu_root)
+
+    @staticmethod
+    def _read_fd(fd: int) -> int:
+        data = os.read(fd, 8)
+        if len(data) != 8:
+            raise OSError("short read from perf counter")
+        return struct.unpack("<Q", data)[0]
+
+    def _init_pmus(self, pmu_root: str) -> None:
+        if not os.path.isdir(pmu_root):
+            return
+        try:
+            entries = os.listdir(pmu_root)
+        except OSError:
+            return
+        upi = sorted((e for e in entries if re.fullmatch(r"uncore_upi_\d+", e)),
+                     key=lambda s: int(s.rsplit("_", 1)[1]))
+        qpi = sorted((e for e in entries if re.fullmatch(r"uncore_qpi_\d+", e)),
+                     key=lambda s: int(s.rsplit("_", 1)[1]))
+        pmus = upi or qpi
+        if not pmus:
+            return
+        self.kind = "UPI" if upi else "QPI"
+        self.links = len(pmus)
+        # QPI TxL_FLITS_G0.DATA: 8 B/flit; UPI TxL_FLITS.ALL_DATA: 64 B cacheline / 9 flits
+        self._bytes_per_flit = (64.0 / 9.0) if upi else 8.0
+        candidates = (
+            ("txl_flits_all_data", "txl_flits.all_data") if upi
+            else ("txl_flits_g0.data", "txl_flits_g0_data", "txl_flits_all_data", "txl_flits.all_data")
+        )
+        default_fields = {"event": 0x02, "umask": 0x0F} if upi else {"event": 0x00, "umask": 0x02}
+        for name in pmus:
+            d = os.path.join(pmu_root, name)
+            try:
+                with open(os.path.join(d, "type"), encoding="utf-8") as f:
+                    pmu_type = int(f.read().strip())
+                with open(os.path.join(d, "cpumask"), encoding="utf-8") as f:
+                    cpus = _parse_cpulist(f.read())
+            except (OSError, ValueError):
+                continue
+            if len(cpus) < 2:
+                continue
+            fields = _read_pmu_event_fields(d, candidates) or default_fields
+            config = _encode_pmu_config(d, fields)
+            try:
+                tx_fd = self._opener(pmu_type, config, cpus[0])
+                rx_fds = [self._opener(pmu_type, config, c) for c in cpus[1:]]
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EPERM):
+                    self.note = f"{self.kind} counters need root/CAP_PERFMON or kernel.perf_event_paranoid <= 0"
+                self.close()
+                return
+            self._tx_fds.append(tx_fd)
+            self._rx_fds.extend(rx_fds)
+
+    def ok(self) -> bool:
+        return bool(self._tx_fds and self._rx_fds)
+
+    def read(self, now: float | None = None) -> tuple[float | None, float | None]:
+        if not self.ok():
+            return None, None
+        try:
+            tx_flits = sum(self._reader(fd) for fd in self._tx_fds)
+            rx_flits = sum(self._reader(fd) for fd in self._rx_fds)
+        except OSError:
+            return None, None
+        t = time.monotonic() if now is None else now
+        prev, self._prev = self._prev, (t, rx_flits, tx_flits)
+        if prev is None or t <= prev[0]:
+            return None, None
+        dt = t - prev[0]
+        drx, dtx = rx_flits - prev[1], tx_flits - prev[2]
+        if drx < 0 or dtx < 0:
+            return None, None
+        scale = self._bytes_per_flit / dt / 2**20
+        return drx * scale, dtx * scale
+
+    def close(self) -> None:
+        for fd in self._tx_fds + self._rx_fds:
+            try:
+                self._closer(fd)
+            except OSError:
+                pass
+        self._tx_fds.clear()
+        self._rx_fds.clear()
+
+
 def _cpu_name():
     if os.name == "nt":
         try:
@@ -574,6 +848,8 @@ class Telemetry:
         if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
             ws = metal_working_set()
             vram_total = ws >> 20 if ws else None
+        sockets, numa_nodes = _cpu_topology()
+        self.qpi = _QpiReader() if (sockets or 0) > 1 else None
         self.static = {
             "gpu_name": gpu_name,
             "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
@@ -587,8 +863,11 @@ class Telemetry:
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
-            "sockets": _cpu_topology()[0],
-            "numa_nodes": _cpu_topology()[1],
+            "sockets": sockets,
+            "numa_nodes": numa_nodes,
+            "qpi_kind": self.qpi.kind if self.qpi and self.qpi.kind else None,
+            "qpi_links": self.qpi.links if self.qpi and self.qpi.links else None,
+            "qpi_note": self.qpi.note if self.qpi and self.qpi.note else None,
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
@@ -644,6 +923,12 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+        if (self.static.get("sockets") or 0) > 1 or (self.static.get("numa_nodes") or 0) > 1:
+            numa = _numa_ram(ram_total=s.get("ram_total"), numa_nodes=self.static.get("numa_nodes"))
+            if numa:
+                s["numa_ram"] = numa
+        if self.qpi and self.qpi.ok():
+            s["qpi_rx_mb"], s["qpi_tx_mb"] = self.qpi.read()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:
@@ -655,13 +940,15 @@ class Telemetry:
     def close(self):
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the process."""
         self._stop.set()
+        if self.qpi:
+            self.qpi.close()
 
     def _record_sample(self, s):
         with self.lock:
             self.now = s
             for k in ("gpu_util", "gpu_mem_used", "gpu_mem_total", "gpu_temp", "gpu_power", "gpu_power_limit",
                       "gpu_pcie_rx_mb", "gpu_pcie_tx_mb", "cpu", "ram_used", "ram_total", "disk_read_mb",
-                      "disk_write_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean",
+                      "disk_write_mb", "qpi_rx_mb", "qpi_tx_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean",
                       # the engine's own disk I/O, only when the L3 conversation store is on (else None)
                       "l3_read_mb", "l3_write_mb"):
                 v = s.get(k)
@@ -679,6 +966,9 @@ class Telemetry:
                 for k in ("util", "mem_used", "mem_total", "temp", "power", "pcie_rx_mb", "pcie_tx_mb"):
                     v = gpu.get(k)
                     self.hist[f"gpu{i}_{k}"].append(round(v, 2) if isinstance(v, float) else v)
+            for node in s.get("numa_ram") or []:
+                n = node.get("node")
+                self.hist[f"numa{n}_ram_used"].append(node.get("used"))
 
     def _loop(self):
         while not self._stop.is_set():
