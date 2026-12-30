@@ -693,18 +693,28 @@ class _QpiReader:
                      key=lambda s: int(s.rsplit("_", 1)[1]))
         qpi = sorted((e for e in entries if re.fullmatch(r"uncore_qpi_\d+", e)),
                      key=lambda s: int(s.rsplit("_", 1)[1]))
-        pmus = upi or qpi
+        r3qpi = sorted((e for e in entries if re.fullmatch(r"uncore_r3qpi_\d+", e)),
+                       key=lambda s: int(s.rsplit("_", 1)[1]))
+        pmus = upi or qpi or r3qpi
         if not pmus:
             return
+        is_r3 = not (upi or qpi)
         self.kind = "UPI" if upi else "QPI"
         self.links = len(pmus)
-        # QPI TxL_FLITS_G0.DATA: 8 B/flit; UPI TxL_FLITS.ALL_DATA: 64 B cacheline / 9 flits
-        self._bytes_per_flit = (64.0 / 9.0) if upi else 8.0
-        candidates = (
-            ("txl_flits_all_data", "txl_flits.all_data") if upi
-            else ("txl_flits_g0.data", "txl_flits_g0_data", "txl_flits_all_data", "txl_flits.all_data")
-        )
-        default_fields = {"event": 0x02, "umask": 0x0F} if upi else {"event": 0x00, "umask": 0x02}
+        # QPI TxL_FLITS_G0.DATA: 8 B/flit; UPI TxL_FLITS.ALL_DATA: 64 B cacheline / 9 flits;
+        # Ivy Bridge-EP / Sandy Bridge-EP R3QPI RX data counter (event=0x24, umask=0x04): 64 B/cacheline.
+        if upi:
+            self._bytes_per_flit = 64.0 / 9.0
+            candidates = ("txl_flits_all_data", "txl_flits.all_data")
+            default_fields = {"event": 0x02, "umask": 0x0F}
+        elif qpi:
+            self._bytes_per_flit = 8.0
+            candidates = ("txl_flits_g0.data", "txl_flits_g0_data", "txl_flits_all_data", "txl_flits.all_data")
+            default_fields = {"event": 0x00, "umask": 0x02}
+        else:
+            self._bytes_per_flit = 64.0
+            candidates = ()
+            default_fields = {"event": 0x24, "umask": 0x04}
         for name in pmus:
             d = os.path.join(pmu_root, name)
             try:
@@ -716,12 +726,16 @@ class _QpiReader:
                 continue
             if len(cpus) < 2:
                 continue
-            fields = _read_pmu_event_fields(d, candidates) or default_fields
+            fields = (_read_pmu_event_fields(d, candidates) if candidates else None) or default_fields
             config = _encode_pmu_config(d, fields)
             try:
-                self._tx_fds.append(self._opener(pmu_type, config, cpus[0]))
+                # For TX counters (qpi/upi), socket 0 is TX (S0->S1) and socket 1+ is RX (S1->S0).
+                # For R3QPI RX data counters, socket 0 is RX (S1->S0) and socket 1+ is TX (S0->S1).
+                s0_list = self._rx_fds if is_r3 else self._tx_fds
+                other_list = self._tx_fds if is_r3 else self._rx_fds
+                s0_list.append(self._opener(pmu_type, config, cpus[0]))
                 for c in cpus[1:]:
-                    self._rx_fds.append(self._opener(pmu_type, config, c))
+                    other_list.append(self._opener(pmu_type, config, c))
             except OSError as e:
                 if e.errno in (errno.EACCES, errno.EPERM):
                     self.note = f"{self.kind} counters need root/CAP_PERFMON or kernel.perf_event_paranoid <= 0"

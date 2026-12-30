@@ -340,6 +340,41 @@ class TelemetryNumaAndQpi(unittest.TestCase):
                 self.assertEqual(len(closed), 4)
                 self.assertFalse(q.ok())
 
+    def test_qpi_reader_r3qpi_fallback(self):
+        import tempfile
+        from serve.telemetry import _QpiReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "uncore_r3qpi_0"
+            (d / "format").mkdir(parents=True)
+            (d / "type").write_text("18\n", encoding="utf-8")
+            (d / "cpumask").write_text("0,12\n", encoding="utf-8")
+            (d / "format" / "event").write_text("config:0-7\n", encoding="utf-8")
+            (d / "format" / "umask").write_text("config:8-15\n", encoding="utf-8")
+
+            opened = []
+            counters = {}
+
+            def fake_open(pmu_type, config, cpu):
+                fd = len(opened) + 200
+                opened.append((pmu_type, config, cpu))
+                counters[fd] = 0
+                return fd
+
+            q = _QpiReader(pmu_root=str(tmp), opener=fake_open, reader=lambda fd: counters[fd], closer=lambda _: None)
+            self.assertTrue(q.ok())
+            self.assertEqual(q.kind, "QPI")
+            self.assertEqual(q.links, 1)
+            self.assertTrue(all(cfg == 0x0424 for _, cfg, _ in opened))
+            self.assertEqual(q.read(now=10.0), (None, None))
+            # R3QPI is RX on each socket: cpu 0 = RX (S1->S0), cpu 12 = TX (S0->S1); 64 B/count
+            for fd, (_, _, cpu) in zip(range(200, 200 + len(opened)), opened):
+                counters[fd] = 1_048_576 if cpu == 0 else 524_288
+            rx_mb, tx_mb = q.read(now=12.0)
+            self.assertAlmostEqual(rx_mb, (1_048_576 * 64.0) / 2.0 / 2**20, places=4)
+            self.assertAlmostEqual(tx_mb, (524_288 * 64.0) / 2.0 / 2**20, places=4)
+            q.close()
+
     def test_qpi_reader_handles_permission_denied(self):
         import errno
         import tempfile
