@@ -164,7 +164,6 @@ class WebMonitorNumaAndQpi(unittest.TestCase):
         cls.helpers = slice_between(src, "const esc =", "const store =")
         cls.pct = slice_between(src, "const pctText =", "const reqPrefill =")
         cls.sparks = slice_between(src, "function sparkPaths", "function spark(")
-        cls.chart = slice_between(src, "function axisAge", "function chart(")
         cls.sys_metrics = slice_between(src, "const lastOf =", "// ---- the L3 conversation disk cache")
 
     def render_sys(self, hw: dict, static: dict, history: dict) -> str:
@@ -227,6 +226,23 @@ class WebMonitorNumaAndQpi(unittest.TestCase):
         self.assertIn("UPI <b>3 links</b>", html)
         self.assertIn('id="chart-qpi"', html)
         self.assertIn("perf_event_paranoid", html)
+
+    def test_dual_socket_without_qpi_pmu_hides_qpi_chart(self):
+        hw = {
+            "cpu": 20.0,
+            "ram_used": 64 << 30, "ram_total": 256 << 30,
+            "numa_ram": [
+                {"node": 0, "used": 32 << 30, "total": 128 << 30},
+                {"node": 1, "used": 32 << 30, "total": 128 << 30},
+            ],
+        }
+        st = {"sockets": 2, "numa_nodes": 2}
+        html = self.render_sys(hw, st, {})
+        self.assertIn("2 sockets", html)
+        self.assertNotIn("2 sockets ·", html)
+        self.assertIn("NUMA 0 RAM", html)
+        self.assertIn("NUMA 1 RAM", html)
+        self.assertNotIn('id="chart-qpi"', html)
 
 
 class TelemetryNumaAndQpi(unittest.TestCase):
@@ -343,6 +359,59 @@ class TelemetryNumaAndQpi(unittest.TestCase):
             self.assertEqual(q.kind, "QPI")
             self.assertEqual(q.links, 1)
             self.assertIn("perf_event_paranoid", q.note or "")
+
+    def test_qpi_reader_closes_opened_fds_on_partial_open_failure(self):
+        import errno
+        import tempfile
+        from serve.telemetry import _QpiReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "uncore_qpi_0"
+            d.mkdir()
+            (d / "type").write_text("20\n", encoding="utf-8")
+            (d / "cpumask").write_text("0,14\n", encoding="utf-8")
+
+            opened = []
+            closed = []
+
+            def fail_second(pmu_type, config, cpu):
+                if opened:
+                    raise OSError(errno.EMFILE, "Too many open files")
+                fd = 200
+                opened.append(fd)
+                return fd
+
+            q = _QpiReader(pmu_root=str(tmp), opener=fail_second, closer=lambda fd: closed.append(fd))
+            self.assertFalse(q.ok())
+            self.assertEqual(opened, [200])
+            self.assertEqual(closed, [200])
+
+    def test_qpi_reader_returns_none_on_counter_reset(self):
+        import tempfile
+        from serve.telemetry import _QpiReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "uncore_qpi_0"
+            d.mkdir()
+            (d / "type").write_text("20\n", encoding="utf-8")
+            (d / "cpumask").write_text("0,14\n", encoding="utf-8")
+
+            counters = {}
+            seq = [100]
+
+            def fake_open(pmu_type, config, cpu):
+                fd = seq[0]
+                seq[0] += 1
+                counters[fd] = 1000
+                return fd
+
+            q = _QpiReader(pmu_root=str(tmp), opener=fake_open,
+                           reader=lambda fd: counters[fd], closer=lambda fd: None)
+            self.assertEqual(q.read(now=10.0), (None, None))
+            for fd in counters:
+                counters[fd] = 500
+            self.assertEqual(q.read(now=11.0), (None, None))
+            q.close()
 
     def test_prometheus_includes_numa_ram_and_qpi(self):
         from serve.prometheus import Latencies, render as prom_render

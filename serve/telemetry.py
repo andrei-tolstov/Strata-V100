@@ -581,21 +581,31 @@ def _encode_pmu_config(pmu_dir: str, fields: dict[str, int]) -> int:
                 spec = f.read().strip()
         except OSError:
             pass
+        encoded = False
         if spec and spec.startswith("config:"):
-            bit_pos = 0
-            for chunk in spec[len("config:"):].split(","):
-                if "-" in chunk:
-                    lo, hi = (int(x) for x in chunk.split("-", 1))
-                else:
-                    lo = hi = int(chunk)
-                width = hi - lo + 1
-                mask = (1 << width) - 1
-                config |= ((val >> bit_pos) & mask) << lo
-                bit_pos += width
-        elif name == "event":
-            config |= (val & 0xFF)
-        elif name == "umask":
-            config |= (val & 0xFF) << 8
+            try:
+                bit_pos = 0
+                field_cfg = 0
+                for chunk in spec[len("config:"):].split(","):
+                    if "-" in chunk:
+                        lo, hi = (int(x) for x in chunk.split("-", 1))
+                    else:
+                        lo = hi = int(chunk)
+                    if lo < 0 or hi < lo:
+                        raise ValueError("invalid bit range")
+                    width = hi - lo + 1
+                    mask = (1 << width) - 1
+                    field_cfg |= ((val >> bit_pos) & mask) << lo
+                    bit_pos += width
+                config |= field_cfg
+                encoded = True
+            except ValueError:
+                pass
+        if not encoded:
+            if name == "event":
+                config |= (val & 0xFF)
+            elif name == "umask":
+                config |= (val & 0xFF) << 8
     return config
 
 
@@ -656,6 +666,7 @@ class _QpiReader:
         self.links: int = 0
         self.note: str | None = None
         self._bytes_per_flit: float = 8.0
+        self._lock = threading.Lock()
         self._tx_fds: list = []
         self._rx_fds: list = []
         self._prev: tuple[float, int, int] | None = None
@@ -708,46 +719,48 @@ class _QpiReader:
             fields = _read_pmu_event_fields(d, candidates) or default_fields
             config = _encode_pmu_config(d, fields)
             try:
-                tx_fd = self._opener(pmu_type, config, cpus[0])
-                rx_fds = [self._opener(pmu_type, config, c) for c in cpus[1:]]
+                self._tx_fds.append(self._opener(pmu_type, config, cpus[0]))
+                for c in cpus[1:]:
+                    self._rx_fds.append(self._opener(pmu_type, config, c))
             except OSError as e:
                 if e.errno in (errno.EACCES, errno.EPERM):
                     self.note = f"{self.kind} counters need root/CAP_PERFMON or kernel.perf_event_paranoid <= 0"
                 self.close()
                 return
-            self._tx_fds.append(tx_fd)
-            self._rx_fds.extend(rx_fds)
 
     def ok(self) -> bool:
-        return bool(self._tx_fds and self._rx_fds)
+        with self._lock:
+            return bool(self._tx_fds and self._rx_fds)
 
     def read(self, now: float | None = None) -> tuple[float | None, float | None]:
-        if not self.ok():
-            return None, None
-        try:
-            tx_flits = sum(self._reader(fd) for fd in self._tx_fds)
-            rx_flits = sum(self._reader(fd) for fd in self._rx_fds)
-        except OSError:
-            return None, None
-        t = time.monotonic() if now is None else now
-        prev, self._prev = self._prev, (t, rx_flits, tx_flits)
-        if prev is None or t <= prev[0]:
-            return None, None
-        dt = t - prev[0]
-        drx, dtx = rx_flits - prev[1], tx_flits - prev[2]
-        if drx < 0 or dtx < 0:
-            return None, None
-        scale = self._bytes_per_flit / dt / 2**20
-        return drx * scale, dtx * scale
+        with self._lock:
+            if not (self._tx_fds and self._rx_fds):
+                return None, None
+            try:
+                tx_flits = sum(self._reader(fd) for fd in self._tx_fds)
+                rx_flits = sum(self._reader(fd) for fd in self._rx_fds)
+            except OSError:
+                return None, None
+            t = time.monotonic() if now is None else now
+            prev, self._prev = self._prev, (t, rx_flits, tx_flits)
+            if prev is None or t <= prev[0]:
+                return None, None
+            dt = t - prev[0]
+            drx, dtx = rx_flits - prev[1], tx_flits - prev[2]
+            if drx < 0 or dtx < 0:
+                return None, None
+            scale = self._bytes_per_flit / dt / 2**20
+            return drx * scale, dtx * scale
 
     def close(self) -> None:
-        for fd in self._tx_fds + self._rx_fds:
-            try:
-                self._closer(fd)
-            except OSError:
-                pass
-        self._tx_fds.clear()
-        self._rx_fds.clear()
+        with self._lock:
+            for fd in self._tx_fds + self._rx_fds:
+                try:
+                    self._closer(fd)
+                except OSError:
+                    pass
+            self._tx_fds.clear()
+            self._rx_fds.clear()
 
 
 def _cpu_name():

@@ -152,7 +152,7 @@ def build(metrics: dict | None) -> dict | None:
         "numa_ram": [{"node": int(n["node"]), "used": _gib(n.get("used")), "total": _gib(n.get("total"))}
                      for n in (hw.get("numa_ram") or [])
                      if isinstance(n, dict) and isinstance(n.get("node"), int) and not isinstance(n.get("node"), bool)],
-        "qpi": {"kind": static.get("qpi_kind") or "QPI", "links": _num(static.get("qpi_links")),
+        "qpi": {"kind": static.get("qpi_kind"), "links": _num(static.get("qpi_links")),
                 "rx": _num(hw.get("qpi_rx_mb")), "tx": _num(hw.get("qpi_tx_mb")),
                 "rx_hist": _series(history, "qpi_rx_mb"), "tx_hist": _series(history, "qpi_tx_mb")},
         "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None)},
@@ -431,13 +431,14 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
             n_used, n_total = n.get("used"), n.get("total")
             n_frac = (n_used / n_total) if n_used is not None and n_total else None
             nt = Text(no_wrap=True, overflow="crop")
-            nt.append(f"NUMA {n['node']} RAM        ")
+            label = f"NUMA {n['node']} RAM"
+            nt.append(f"{label:<18}")
             nt.append(f"{fmt(n_used, 1)} / {fmt(n_total, 0)} GB", style="dim")
             lines += [nt, bar(n_frac, left_w, glyphs, plain(RED) if n_frac is not None and n_frac > 0.9 else accent)]
     qpi = model.get("qpi") or {}
-    if (c.get("sockets") or 0) > 1 or qpi.get("rx") is not None or qpi.get("tx") is not None:
+    if qpi.get("kind") or qpi.get("rx") is not None or qpi.get("tx") is not None:
         qt = Text(no_wrap=True, overflow="crop")
-        qt.append(f"{qpi.get('kind') or 'QPI'}               ")
+        qt.append(f"{(qpi.get('kind') or 'QPI'):<18}")
         qt.append(f"rx {fmt(qpi.get('rx'))} · tx {fmt(qpi.get('tx'))} MB/s", style="dim")
         lines.append(qt)
         q_spark = spark(qpi.get("rx_hist") or [], left_w, glyphs, lo=0)

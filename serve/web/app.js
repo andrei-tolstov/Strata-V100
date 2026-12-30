@@ -318,7 +318,11 @@ function sysMetrics(hw, st, h) {
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : null;
   const dualSocket = (st.sockets || 0) > 1;
   const numa = Array.isArray(hw.numa_ram) && hw.numa_ram.length > 1 ? hw.numa_ram : [];
-  const cpuSub = `${dualSocket ? `${fmt(st.sockets)} sockets · ` : ""}${st.cores ? `${fmt(st.cores)} cores · ` : ""}${st.threads ? `${fmt(st.threads)} threads` : ""}`;
+  const cpuSub = [
+    dualSocket ? `${fmt(st.sockets)} sockets` : "",
+    st.cores ? `${fmt(st.cores)} cores` : "",
+    st.threads ? `${fmt(st.threads)} threads` : "",
+  ].filter(Boolean).join(" · ");
   const tiles = [
     metricTile("CPU load", "cpu", hw.cpu == null ? "–" : `${fmt(hw.cpu)}<small>%</small>`,
                cpuSub,
@@ -327,7 +331,7 @@ function sysMetrics(hw, st, h) {
                hw.ram_total ? `of ${gb(hw.ram_total, 0)} GB` : "", ramPct,
                ramPct != null && ramPct > 92 ? "danger" : null, sparkPaths(h.ram_used, hw.ram_total)),
     ...numa.map((n) => {
-      const p = n.total ? (100 * n.used) / n.total : null;
+      const p = n.total && n.used != null ? (100 * n.used) / n.total : null;
       return metricTile(`NUMA ${n.node} RAM`, "memory", n.used == null ? "–" : `${gb(n.used)}<small>GB</small>`,
                         n.total ? `of ${gb(n.total, 0)} GB` : "", p,
                         p != null && p > 92 ? "danger" : null, sparkPaths(h[`numa${n.node}_ram_used`], n.total));
@@ -335,7 +339,7 @@ function sysMetrics(hw, st, h) {
     metricTile("Disk read", "disk", mbRate(hw.disk_read_mb), "", null, null, sparkPaths(h.disk_read_mb)),
     metricTile("Disk write", "disk", mbRate(hw.disk_write_mb), "", null, null, sparkPaths(h.disk_write_mb)),
   ];
-  if (dualSocket || hw.qpi_rx_mb != null || hw.qpi_tx_mb != null) {
+  if (st.qpi_kind || st.qpi_note || hw.qpi_rx_mb != null || hw.qpi_tx_mb != null) {
     const kind = st.qpi_kind || "QPI";
     const link = st.qpi_links ? plural(st.qpi_links, "link") : "–";
     const mb = (v) => (v == null ? "–" : `${fmt(v, v < 10 ? 1 : 0)} MB/s`);
