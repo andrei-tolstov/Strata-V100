@@ -408,7 +408,8 @@ public:
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
-    void reset_stats() { stats_.reset(); }
+    void reset_stats();
+    void sync_kv_stream_stats();
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

@@ -49,6 +49,9 @@ ELASTIC_PLAIN_RE = re.compile(
 KV_STREAM_RE = re.compile(
     r"\[nc\]\s+KV streaming \(--kv-resident\):\s+(?P<res>\d+)/(?P<ctx>\d+)\s+slots/layer.*max\s+(?P<ram_gib>[0-9.]+)\s+GiB"
 )
+KV_STREAM_STATS_RE = re.compile(
+    r"\[nc\]\s+KV stream:\s+lookups=(?P<lookups>\d+)\s+misses=(?P<misses>\d+)\s+\(hit=(?P<hit>[0-9.]+)%\)\s+overflows=(?P<overflows>\d+)"
+)
 
 
 @dataclasses.dataclass
@@ -113,6 +116,7 @@ def parse_bench_output(stdout: str, stderr: str) -> dict[str, Any]:
 
     elastic_events: list[dict[str, Any]] = []
     stream_info: dict[str, Any] = {}
+    stream_stats: list[dict[str, Any]] = []
     for ln in stderr.splitlines():
         ms = KV_STREAM_RE.search(ln)
         if ms:
@@ -121,6 +125,14 @@ def parse_bench_output(stdout: str, stderr: str) -> dict[str, Any]:
                 "max_ctx": int(ms.group("ctx")),
                 "max_host_ram_gib": float(ms.group("ram_gib")),
             }
+        mst = KV_STREAM_STATS_RE.search(ln)
+        if mst:
+            stream_stats.append({
+                "lookups": int(mst.group("lookups")),
+                "misses": int(mst.group("misses")),
+                "hit_pct": float(mst.group("hit")),
+                "overflows": int(mst.group("overflows")),
+            })
         me = ELASTIC_RE.search(ln)
         if me:
             elastic_events.append({
@@ -159,6 +171,7 @@ def parse_bench_output(stdout: str, stderr: str) -> dict[str, Any]:
         "rows": rows,
         "by_pp": by_pp,
         "stream_info": stream_info,
+        "stream_stats": stream_stats,
         "elastic_events": elastic_events,
     }
 
@@ -214,7 +227,9 @@ def run_one(
         )
         elapsed = time.monotonic() - t0
         parsed = parse_bench_output(proc.stdout, proc.stderr)
-        status = "ok" if (proc.returncode == 0 and parsed["rows"]) else f"err({proc.returncode})"
+        status = "ok" if (proc.returncode == 0 and parsed["rows"]) else (
+            "no_rows" if proc.returncode == 0 else f"err({proc.returncode})"
+        )
         err_tail = ""
         if status != "ok":
             err_lines = [l for l in (proc.stderr + "\n" + proc.stdout).splitlines() if l.strip()]
@@ -241,6 +256,7 @@ def run_one(
             "rows": [],
             "by_pp": {},
             "stream_info": {},
+            "stream_stats": [],
             "elastic_events": [],
             "error": f"Timed out after {timeout_s}s",
         }
@@ -320,6 +336,9 @@ def main() -> int:
     args = ap.parse_args()
 
     pp_list = [int(x.strip()) for x in args.pp.split(",") if x.strip()]
+    if not pp_list:
+        print("Error: --pp must specify at least one prompt length", file=sys.stderr)
+        return 2
     kv_types = [x.strip() for x in args.kv_types.split(",") if x.strip()]
     kv_residents = [int(x.strip()) for x in args.kv_residents.split(",") if x.strip()]
     elastics = [int(x.strip()) for x in args.elastics.split(",") if x.strip()]

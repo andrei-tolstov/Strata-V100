@@ -21,6 +21,10 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace strata::nemochonk {
 
 enum class NcKvType : uint8_t;
@@ -68,8 +72,9 @@ struct NcKvStreamState {
     NcKvStreamMap map{};
     uint8_t** d_host_k_table = nullptr;  // mutable device pointer table backing map.d_host_k_chunks
     uint8_t** d_host_v_table = nullptr;  // mutable device pointer table backing map.d_host_v_chunks
-    std::vector<void*> host_k_ptrs;      // host pointers for cudaFreeHost / memcpy
-    std::vector<void*> host_v_ptrs;      // host pointers for cudaFreeHost / memcpy
+    std::vector<void*> host_k_ptrs;      // host pointers for cudaFreeHost / munmap / memcpy
+    std::vector<void*> host_v_ptrs;      // host pointers for cudaFreeHost / munmap / memcpy
+    std::vector<uint8_t> host_chunk_mmap;// 1 if chunk was allocated via mmap+cudaHostRegister (Linux NUMA)
     std::vector<uint8_t*> dev_k_ptrs;    // device UVA pointers mirrored into d_host_k_table
     std::vector<uint8_t*> dev_v_ptrs;    // device UVA pointers mirrored into d_host_v_table
     int active_slots     = 0;            // currently mapped VRAM slots (init_tok..resident_cap)
@@ -86,6 +91,7 @@ struct NcKvStreamState {
           d_host_v_table(o.d_host_v_table),
           host_k_ptrs(std::move(o.host_k_ptrs)),
           host_v_ptrs(std::move(o.host_v_ptrs)),
+          host_chunk_mmap(std::move(o.host_chunk_mmap)),
           dev_k_ptrs(std::move(o.dev_k_ptrs)),
           dev_v_ptrs(std::move(o.dev_v_ptrs)),
           active_slots(o.active_slots),
@@ -106,6 +112,7 @@ struct NcKvStreamState {
             d_host_v_table = o.d_host_v_table;
             host_k_ptrs = std::move(o.host_k_ptrs);
             host_v_ptrs = std::move(o.host_v_ptrs);
+            host_chunk_mmap = std::move(o.host_chunk_mmap);
             dev_k_ptrs = std::move(o.dev_k_ptrs);
             dev_v_ptrs = std::move(o.dev_v_ptrs);
             active_slots = o.active_slots;
@@ -123,15 +130,25 @@ struct NcKvStreamState {
 
     void free_host_chunks_from(int keep_chunks) {
         if (keep_chunks < 0) keep_chunks = 0;
+        const size_t chunk_bytes = (size_t)kNcKvHostChunkTokens * row_bytes;
         for (int c = keep_chunks; c < (int)host_k_ptrs.size(); ++c) {
-            if (host_k_ptrs[(size_t)c]) {
-                cudaFreeHost(host_k_ptrs[(size_t)c]);
-                host_k_ptrs[(size_t)c] = nullptr;
-            }
-            if (host_v_ptrs[(size_t)c]) {
-                cudaFreeHost(host_v_ptrs[(size_t)c]);
-                host_v_ptrs[(size_t)c] = nullptr;
-            }
+            const bool is_mmap = ((size_t)c < host_chunk_mmap.size() && host_chunk_mmap[(size_t)c] != 0);
+            auto free_one = [&](void*& p) {
+                if (!p) return;
+#if defined(__linux__)
+                if (is_mmap && chunk_bytes > 0) {
+                    (void)cudaHostUnregister(p);
+                    munmap(p, chunk_bytes);
+                } else
+#endif
+                {
+                    cudaFreeHost(p);
+                }
+                p = nullptr;
+            };
+            free_one(host_k_ptrs[(size_t)c]);
+            free_one(host_v_ptrs[(size_t)c]);
+            if ((size_t)c < host_chunk_mmap.size()) host_chunk_mmap[(size_t)c] = 0;
             if ((size_t)c < dev_k_ptrs.size()) dev_k_ptrs[(size_t)c] = nullptr;
             if ((size_t)c < dev_v_ptrs.size()) dev_v_ptrs[(size_t)c] = nullptr;
         }
@@ -142,6 +159,7 @@ struct NcKvStreamState {
         free_host_chunks_from(0);
         host_k_ptrs.clear();
         host_v_ptrs.clear();
+        host_chunk_mmap.clear();
         dev_k_ptrs.clear();
         dev_v_ptrs.clear();
         allocated_chunks = 0;
@@ -168,13 +186,25 @@ void nc_kv_cache_append_streamed(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                  NcKvType kv_type,
                                  const int32_t* d_pos_start = nullptr);
 
+/// Reset only the telemetry counters (misses/lookups/calls/overflow) without touching residency or hand/epoch.
+void nc_kv_stream_reset_counters(int32_t* ctl, cudaStream_t stream);
+
 /// Resolve logical token indices in `idx_buf[0 .. n_idx-1]` into resident VRAM slot indices in-place.
-/// Misses trigger CLOCK eviction over [0, ctl[kNcKvCtlActiveSlots]) and zero-copy UVA PCIe fetch
+/// Misses trigger parallel CLOCK eviction over [0, ctl[kNcKvCtlActiveSlots]) and zero-copy UVA PCIe fetch
 /// from pinned host chunks into k_cache / v_cache. Capturable in CUDA Graphs.
 void nc_kv_stream_resolve(const NcKvStreamMap& m,
                           void* k_cache, void* v_cache,
                           int32_t* idx_buf, int n_idx,
                           size_t row_bytes, cudaStream_t stream);
+
+/// Optimistic prefill resolve: if the total unique keys in `idx_buf[0 .. n_idx-1]` exceed
+/// `ctl[kNcKvCtlActiveSlots]`, rolls back without modifying `idx_buf` or evicting any slot
+/// and returns false so the caller can fall back to smaller tiles (`max_resolve_t`).
+/// Otherwise resolves in-place, fetches misses, and returns true.
+bool nc_kv_stream_try_resolve(const NcKvStreamMap& m,
+                              void* k_cache, void* v_cache,
+                              int32_t* idx_buf, int n_idx,
+                              size_t row_bytes, cudaStream_t stream);
 
 /// Synchronous read of streaming counters (for stats / diagnostics / tests).
 NcKvStreamCounters nc_kv_stream_read_counters(const NcKvStreamMap& m, int dev_id);

@@ -865,14 +865,25 @@ int main(int argc, char** argv) {
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv-resident") {
-            const int v = std::atoi(nx().c_str());
-            if (v < 0) {
-                std::fprintf(stderr, "Invalid --kv-resident value %d (expected >= 0)\n", v);
+            const std::string raw = nx();
+            char* endp = nullptr;
+            const long v = std::strtol(raw.c_str(), &endp, 10);
+            if (raw.empty() || !endp || *endp != '\0' || v < 0 || v > 4194304) {
+                std::fprintf(stderr, "Invalid --kv-resident value '%s' (expected integer >= 0)\n", raw.c_str());
                 return 2;
             }
-            opts.kv_resident = v;
+            opts.kv_resident = (int)v;
         }
-        else if (a == "--kv-numa-node") opts.kv_numa_node = std::atoi(nx().c_str());
+        else if (a == "--kv-numa-node") {
+            const std::string raw = nx();
+            char* endp = nullptr;
+            const long v = std::strtol(raw.c_str(), &endp, 10);
+            if (raw.empty() || !endp || *endp != '\0' || v < -1 || v > 256) {
+                std::fprintf(stderr, "Invalid --kv-numa-node value '%s' (expected integer >= -1)\n", raw.c_str());
+                return 2;
+            }
+            opts.kv_numa_node = (int)v;
+        }
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
@@ -1117,6 +1128,7 @@ int main(int argc, char** argv) {
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
                 double tg_tps = (double)generated / tg_s;
 
+                eng.sync_kv_stream_stats();
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
@@ -1166,6 +1178,18 @@ int main(int argc, char** argv) {
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+    }
+    if (st.kv_stream_lookups > 0 || st.kv_stream_overflows > 0) {
+        const double kv_hit = st.kv_stream_lookups > 0
+            ? (100.0 * (double)(st.kv_stream_lookups - std::min(st.kv_stream_misses, st.kv_stream_lookups)) / (double)st.kv_stream_lookups)
+            : 0.0;
+        std::fprintf(stderr, "[nc] KV stream: lookups=%llu misses=%llu (hit=%.2f%%) overflows=%llu\n",
+                     (unsigned long long)st.kv_stream_lookups, (unsigned long long)st.kv_stream_misses,
+                     kv_hit, (unsigned long long)st.kv_stream_overflows);
+        if (st.kv_stream_overflows > 0) {
+            std::fprintf(stderr, "[nc] warning: KV stream overflowed on %llu layer(s); increase --kv-resident\n",
+                         (unsigned long long)st.kv_stream_overflows);
+        }
     }
                 std::fflush(stdout);
             }
@@ -1309,6 +1333,7 @@ int main(int argc, char** argv) {
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
 
+    eng.sync_kv_stream_stats();
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
         ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
@@ -1354,6 +1379,18 @@ int main(int argc, char** argv) {
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+    }
+    if (st.kv_stream_lookups > 0 || st.kv_stream_overflows > 0) {
+        const double kv_hit = st.kv_stream_lookups > 0
+            ? (100.0 * (double)(st.kv_stream_lookups - std::min(st.kv_stream_misses, st.kv_stream_lookups)) / (double)st.kv_stream_lookups)
+            : 0.0;
+        std::fprintf(stderr, "[nc] KV stream: lookups=%llu misses=%llu (hit=%.2f%%) overflows=%llu\n",
+                     (unsigned long long)st.kv_stream_lookups, (unsigned long long)st.kv_stream_misses,
+                     kv_hit, (unsigned long long)st.kv_stream_overflows);
+        if (st.kv_stream_overflows > 0) {
+            std::fprintf(stderr, "[nc] warning: KV stream overflowed on %llu layer(s); increase --kv-resident\n",
+                         (unsigned long long)st.kv_stream_overflows);
+        }
     }
     return 0;
 }

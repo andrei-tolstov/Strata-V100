@@ -5070,6 +5070,178 @@ static bool test_kv_stream_cuda_graph() {
     return ok;
 }
 
+static bool test_kv_stream_optimistic_and_rewind() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] kv_stream_optimistic_and_rewind: canMapHostMemory=0\n");
+        return true;
+    }
+
+    const int max_ctx      = 12288;
+    const int resident_cap = 4096;
+    const int topk         = 2048;
+    const int head_dim     = 256;
+    const int n_heads      = 16;
+    const int total_toks   = 10000;
+    const int T_opt        = 16;  // > 8 (TC prefill threshold) and > max_resolve_t (2)
+    const size_t rb        = nc_kv_row_bytes(head_dim, NcKvType::BF16);
+    const int max_chunks   = (max_ctx + kNcKvHostChunkTokens - 1) / kNcKvHostChunkTokens;
+
+    std::mt19937 rng(8823);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint16_t> h_k((size_t)total_toks * head_dim), h_v((size_t)total_toks * head_dim);
+    for (size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i] = f32_to_bf16(nd(rng));
+        h_v[i] = f32_to_bf16(nd(rng));
+    }
+    std::vector<uint16_t> h_q((size_t)T_opt * n_heads * head_dim);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = f32_to_bf16(nd(rng));
+
+    void *d_k_ref = nullptr, *d_v_ref = nullptr, *d_k_st = nullptr, *d_v_st = nullptr;
+    __nv_bfloat16 *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr, *d_out_ref = nullptr, *d_out_st = nullptr;
+    float *d_split_o = nullptr, *d_split_ml = nullptr;
+    int32_t *d_idx_ref = nullptr, *d_idx_st = nullptr;
+    cudaMalloc(&d_k_ref, (size_t)max_ctx * rb);
+    cudaMalloc(&d_v_ref, (size_t)max_ctx * rb);
+    cudaMalloc(&d_k_st, (size_t)resident_cap * rb);
+    cudaMalloc(&d_v_st, (size_t)resident_cap * rb);
+    cudaMalloc(&d_k_in, (size_t)512 * head_dim * 2);
+    cudaMalloc(&d_v_in, (size_t)512 * head_dim * 2);
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_out_ref, h_q.size() * 2);
+    cudaMalloc(&d_out_st, h_q.size() * 2);
+    cudaMalloc(&d_split_o, (size_t)T_opt * n_heads * 32 * head_dim * 4);
+    cudaMalloc(&d_split_ml, (size_t)T_opt * n_heads * 32 * 2 * 4);
+    cudaMalloc(&d_idx_ref, (size_t)T_opt * topk * 4);
+    cudaMalloc(&d_idx_st, (size_t)T_opt * topk * 4);
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+
+    NcKvStreamState st;
+    st.row_bytes = rb;
+    st.map.max_ctx = max_ctx;
+    st.map.resident_cap = resident_cap;
+    st.map.max_chunks = max_chunks;
+    cudaMalloc(&st.map.pos_to_slot, (size_t)max_ctx * 4);
+    cudaMalloc(&st.map.slot_to_pos, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.slot_stamp, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.slot_ref, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.miss_pos, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.miss_slot, (size_t)resident_cap * 4);
+    cudaMalloc(&st.map.ctl, (size_t)kNcKvCtlInts * 4);
+    cudaMalloc(&st.d_host_k_table, (size_t)max_chunks * sizeof(uint8_t*));
+    cudaMalloc(&st.d_host_v_table, (size_t)max_chunks * sizeof(uint8_t*));
+    st.map.d_host_k_chunks = st.d_host_k_table;
+    st.map.d_host_v_chunks = st.d_host_v_table;
+    st.host_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.host_v_ptrs.assign((size_t)max_chunks, nullptr);
+    st.host_chunk_mmap.assign((size_t)max_chunks, 0u);
+    st.dev_k_ptrs.assign((size_t)max_chunks, nullptr);
+    st.dev_v_ptrs.assign((size_t)max_chunks, nullptr);
+    for (int c = 0; c < max_chunks; ++c) {
+        void *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
+        cudaHostAlloc(&hk, (size_t)kNcKvHostChunkTokens * rb, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostAlloc(&hv, (size_t)kNcKvHostChunkTokens * rb, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostGetDevicePointer(&dk, hk, 0);
+        cudaHostGetDevicePointer(&dv, hv, 0);
+        st.host_k_ptrs[(size_t)c] = hk;
+        st.host_v_ptrs[(size_t)c] = hv;
+        st.dev_k_ptrs[(size_t)c] = static_cast<uint8_t*>(dk);
+        st.dev_v_ptrs[(size_t)c] = static_cast<uint8_t*>(dv);
+        st.allocated_chunks = c + 1;
+    }
+    cudaMemcpy(st.d_host_k_table, st.dev_k_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_host_v_table, st.dev_v_ptrs.data(), (size_t)max_chunks * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+    st.active_slots = resident_cap;
+    nc_kv_stream_reset(st.map, resident_cap, nullptr);
+
+    for (int p = 0; p < total_toks; p += 512) {
+        const int tc = std::min(512, total_toks - p);
+        cudaMemcpy(d_k_in, h_k.data() + (size_t)p * head_dim, (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v_in, h_v.data() + (size_t)p * head_dim, (size_t)tc * head_dim * 2, cudaMemcpyHostToDevice);
+        nc_kv_cache_append(d_k_in, d_v_in, d_k_ref, d_v_ref, p, tc, head_dim, nullptr, NcKvType::BF16);
+        nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, p, tc, head_dim, nullptr, NcKvType::BF16);
+    }
+
+    // 1) Optimistic T=16 resolve with overlapping working set (~3000 unique keys <= 4096): must succeed!
+    std::vector<int32_t> h_idx_fit((size_t)T_opt * topk);
+    for (int t = 0; t < T_opt; ++t) {
+        for (int j = 0; j < topk; ++j) {
+            h_idx_fit[(size_t)t * topk + j] = 6000 + ((j + t * 64) % 3000);
+        }
+    }
+    cudaMemcpy(d_idx_ref, h_idx_fit.data(), h_idx_fit.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_idx_st,  h_idx_fit.data(), h_idx_fit.size() * 4, cudaMemcpyHostToDevice);
+    const bool fit_ok = nc_kv_stream_try_resolve(st.map, d_k_st, d_v_st, d_idx_st, T_opt * topk, rb, nullptr);
+    nc_mqa_attention(d_q, d_k_ref, d_v_ref, d_idx_ref, topk, d_out_ref, d_split_o, d_split_ml,
+                     total_toks - T_opt, T_opt, n_heads, head_dim, nullptr, nullptr, NcKvType::BF16, true);
+    nc_mqa_attention(d_q, d_k_st, d_v_st, d_idx_st, topk, d_out_st, d_split_o, d_split_ml,
+                     total_toks - T_opt, T_opt, n_heads, head_dim, nullptr, nullptr, NcKvType::BF16, true);
+    cudaDeviceSynchronize();
+    std::vector<uint16_t> o_ref(h_q.size()), o_st(h_q.size());
+    cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o_st.data(),  d_out_st,  o_st.size() * 2,  cudaMemcpyDeviceToHost);
+    float err_fit = 0.0f;
+    for (size_t i = 0; i < o_ref.size(); ++i) {
+        err_fit = std::max(err_fit, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_st[i])));
+    }
+
+    // 2) Counter reset preserves residency (re-resolving same keys must incur 0 misses)
+    nc_kv_stream_reset_counters(st.map.ctl, nullptr);
+    cudaMemcpy(d_idx_st, h_idx_fit.data(), h_idx_fit.size() * 4, cudaMemcpyHostToDevice);
+    const bool re_ok = nc_kv_stream_try_resolve(st.map, d_k_st, d_v_st, d_idx_st, T_opt * topk, rb, nullptr);
+    const NcKvStreamCounters c_re = nc_kv_stream_read_counters(st.map, 0);
+
+    // 3) Optimistic T=16 resolve with >4096 unique keys: must return false and leave idx_buf untouched!
+    std::vector<int32_t> h_idx_ovf((size_t)T_opt * topk);
+    for (int t = 0; t < T_opt; ++t) {
+        for (int j = 0; j < topk; ++j) {
+            h_idx_ovf[(size_t)t * topk + j] = (t * 500 + j) % total_toks;
+        }
+    }
+    cudaMemcpy(d_idx_st, h_idx_ovf.data(), h_idx_ovf.size() * 4, cudaMemcpyHostToDevice);
+    const bool ovf_ret = nc_kv_stream_try_resolve(st.map, d_k_st, d_v_st, d_idx_st, T_opt * topk, rb, nullptr);
+    std::vector<int32_t> h_idx_after(h_idx_ovf.size());
+    cudaMemcpy(h_idx_after.data(), d_idx_st, h_idx_after.size() * 4, cudaMemcpyDeviceToHost);
+    const bool idx_untouched = (h_idx_after == h_idx_ovf);
+    const NcKvStreamCounters c_ovf = nc_kv_stream_read_counters(st.map, 0);
+
+    // 4) Rewind below dsa_topk after evicting [0..2047): re-hydrate [0..500) + append [500..515] + dense attention
+    nc_kv_stream_reset(st.map, resident_cap, nullptr);
+    cudaMemcpy(d_k_st, st.host_k_ptrs[0], (size_t)500 * rb, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_st, st.host_v_ptrs[0], (size_t)500 * rb, cudaMemcpyHostToDevice);
+    nc_kv_stream_mark_identity(st.map, 500, nullptr);
+    cudaMemcpy(d_k_in, h_k.data() + (size_t)500 * head_dim, (size_t)16 * head_dim * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v.data() + (size_t)500 * head_dim, (size_t)16 * head_dim * 2, cudaMemcpyHostToDevice);
+    nc_kv_cache_append_streamed(d_k_in, d_v_in, d_k_st, d_v_st, st.map, 500, 16, head_dim, nullptr, NcKvType::BF16);
+    nc_mqa_attention(d_q, d_k_ref, d_v_ref, nullptr, topk, d_out_ref, d_split_o, d_split_ml,
+                     500, 16, n_heads, head_dim, nullptr, nullptr, NcKvType::BF16, false);
+    nc_mqa_attention(d_q, d_k_st, d_v_st, nullptr, topk, d_out_st, d_split_o, d_split_ml,
+                     500, 16, n_heads, head_dim, nullptr, nullptr, NcKvType::BF16, false);
+    cudaDeviceSynchronize();
+    cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o_st.data(),  d_out_st,  o_st.size() * 2,  cudaMemcpyDeviceToHost);
+    float err_rewind = 0.0f;
+    for (size_t i = 0; i < o_ref.size(); ++i) {
+        err_rewind = std::max(err_rewind, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_st[i])));
+    }
+
+    const bool ok = fit_ok && (err_fit <= 5e-4f) && re_ok && (c_re.misses == 0) &&
+                    !ovf_ret && idx_untouched && !c_ovf.overflow && (err_rewind == 0.0f);
+    std::printf("[%s] kv_stream_optimistic_and_rewind: fit=%d err_fit=%.1e re_miss=%llu ovf_ret=%d untouched=%d err_rewind=%.1e\n",
+                ok ? "PASS" : "FAIL", (int)fit_ok, err_fit, (unsigned long long)c_re.misses,
+                (int)ovf_ret, (int)idx_untouched, err_rewind);
+
+    cudaFree(d_k_ref); cudaFree(d_v_ref); cudaFree(d_k_st); cudaFree(d_v_st);
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q); cudaFree(d_out_ref); cudaFree(d_out_st);
+    cudaFree(d_split_o); cudaFree(d_split_ml); cudaFree(d_idx_ref); cudaFree(d_idx_st);
+    cudaFree(st.map.pos_to_slot); cudaFree(st.map.slot_to_pos);
+    cudaFree(st.map.slot_stamp);  cudaFree(st.map.slot_ref);
+    cudaFree(st.map.miss_pos);    cudaFree(st.map.miss_slot);
+    cudaFree(st.map.ctl);
+    cudaFree(st.d_host_k_table);  cudaFree(st.d_host_v_table);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && std::string(argv[1]) == "--q8-cpu-only") {
@@ -5135,6 +5307,7 @@ int main(int argc, char** argv) {
     ok &= test_kv_stream_parity();
     ok &= test_kv_stream_elastic_growth();
     ok &= test_kv_stream_cuda_graph();
+    ok &= test_kv_stream_optimistic_and_rewind();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

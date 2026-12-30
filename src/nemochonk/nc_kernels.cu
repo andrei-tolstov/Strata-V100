@@ -3209,6 +3209,21 @@ void nc_kv_stream_set_active_slots(int32_t* ctl, int active_slots, cudaStream_t 
     k_nc_kv_stream_set_active_slots<<<1, 1, 0, stream>>>(ctl, active_slots);
 }
 
+__global__ void k_nc_kv_stream_reset_counters(int32_t* ctl) {
+    ctl[kNcKvCtlOverflow]      = 0;
+    ctl[kNcKvCtlTotMissLo]     = 0;
+    ctl[kNcKvCtlTotMissLo + 1] = 0;
+    ctl[kNcKvCtlTotLookLo]     = 0;
+    ctl[kNcKvCtlTotLookLo + 1] = 0;
+    ctl[kNcKvCtlTotCallLo]     = 0;
+    ctl[kNcKvCtlTotCallLo + 1] = 0;
+}
+
+void nc_kv_stream_reset_counters(int32_t* ctl, cudaStream_t stream) {
+    if (!ctl) return;
+    k_nc_kv_stream_reset_counters<<<1, 1, 0, stream>>>(ctl);
+}
+
 __global__ void k_nc_kv_stream_mark_identity(NcKvStreamMap m, int n_tokens) {
     const int i = (int)((int64_t)blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n_tokens && i < m.max_ctx && i < m.resident_cap) {
@@ -3379,39 +3394,54 @@ void nc_kv_cache_append_streamed(const __nv_bfloat16* k, const __nv_bfloat16* v,
 }
 
 __global__ void __launch_bounds__(1024, 1)
-k_nc_kv_resolve(NcKvStreamMap m, int32_t* __restrict__ idx_buf, int n_idx) {
+k_nc_kv_resolve(NcKvStreamMap m, int32_t* __restrict__ idx_buf, int n_idx, int abort_on_overflow) {
     const int tid = threadIdx.x;
     __shared__ int s_epoch;
     __shared__ int s_active;
+    __shared__ int s_n_hits;
     __shared__ int s_n_miss;
+    __shared__ int s_assigned;
+    __shared__ int s_hand;
+    __shared__ int s_new_hand;
 
     if (tid == 0) {
         int ep = m.ctl[kNcKvCtlEpoch] + 1;
         if (ep <= 0) ep = 1;
         m.ctl[kNcKvCtlEpoch] = ep;
-        s_epoch  = ep;
-        s_active = m.ctl[kNcKvCtlActiveSlots];
-        s_n_miss = 0;
+        int act = m.ctl[kNcKvCtlActiveSlots];
+        if (act < 0) act = 0;
+        if (act > m.resident_cap) act = m.resident_cap;
+        int h = m.ctl[kNcKvCtlHand];
+        if (act <= 0 || h < 0 || h >= act) h = 0;
+        s_epoch    = ep;
+        s_active   = act;
+        s_n_hits   = 0;
+        s_n_miss   = 0;
+        s_assigned = 0;
+        s_hand     = h;
+        s_new_hand = h;
     }
     __syncthreads();
 
     const int epoch  = s_epoch;
     const int active = s_active;
 
-    // Pass 1: mark hits with current epoch + ref bit, claim unique misses (-1 -> -2).
+    // Pass 1: mark unique hits with current epoch + ref bit, claim unique misses (-1 -> -2).
     for (int i = tid; i < n_idx; i += 1024) {
         const int p = idx_buf[i];
         if (p < 0 || p >= m.max_ctx) continue;
         const int sl = m.pos_to_slot[p];
         if (sl >= 0) {
-            m.slot_stamp[sl] = epoch;
-            m.slot_ref[sl]   = 1;
+            if (atomicExch(&m.slot_stamp[sl], epoch) != epoch) {
+                atomicAdd(&s_n_hits, 1);
+            }
+            m.slot_ref[sl] = 1;
         } else if (sl == -1) {
             if (atomicCAS(&m.pos_to_slot[p], -1, -2) == -1) {
                 const int mi = atomicAdd(&s_n_miss, 1);
                 if (mi < active) {
                     m.miss_pos[mi] = p;
-                } else {
+                } else if (!abort_on_overflow) {
                     m.pos_to_slot[p] = -1;
                     atomicOr(&m.ctl[kNcKvCtlOverflow], 1);
                 }
@@ -3420,49 +3450,98 @@ k_nc_kv_resolve(NcKvStreamMap m, int32_t* __restrict__ idx_buf, int n_idx) {
     }
     __syncthreads();
 
-    // Pass 2: CLOCK eviction over [0, active) for each unique miss.
-    if (tid == 0) {
-        const int n_miss = (s_n_miss < active) ? s_n_miss : active;
-        int hand = m.ctl[kNcKvCtlHand];
-        if (hand < 0 || hand >= active) hand = 0;
-        int assigned = 0;
-        for (int mi = 0; mi < n_miss; ++mi) {
-            const int p = m.miss_pos[mi];
-            int victim = -1;
-            const int max_steps = 2 * active;
-            for (int step = 0; step < max_steps; ++step) {
-                const int sl = hand;
-                hand = (hand + 1 < active) ? (hand + 1) : 0;
-                if (m.slot_to_pos[sl] < 0) {
-                    victim = sl;
+    // Optimistic prefill guard: if unique working set exceeds active slots, roll back -2 -> -1
+    // without touching idx_buf or evicting any slot, and signal LastMisses = -1.
+    if (abort_on_overflow && (s_n_hits + s_n_miss > active)) {
+        for (int i = tid; i < n_idx; i += 1024) {
+            const int p = idx_buf[i];
+            if (p >= 0 && p < m.max_ctx && m.pos_to_slot[p] == -2) {
+                m.pos_to_slot[p] = -1;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            m.ctl[kNcKvCtlLastMisses] = -1;
+        }
+        return;
+    }
+
+    const int n_miss = (s_n_miss < active) ? s_n_miss : active;
+
+    // Pass 2: Parallel batched CLOCK eviction across all 1024 threads.
+    // Scans circular 1024-slot waves starting at `s_hand` with coalesced global loads:
+    // round 0 takes free / ref==0 non-epoch slots and clears ref 1->0;
+    // round 1 evicts any remaining non-epoch slots.
+    if (n_miss > 0 && active > 0) {
+        const int base = s_hand;
+        for (int round = 0; round < 2; ++round) {
+            for (int scanned = 0; scanned < active; scanned += 1024) {
+                if (s_assigned >= n_miss) break;
+                const int step = scanned + tid;
+                int my_victim = -1;
+                if (step < active) {
+                    int sl = base + step;
+                    if (sl >= active) sl -= active;
+                    const int old_p = m.slot_to_pos[sl];
+                    if (old_p < 0) {
+                        my_victim = sl;
+                    } else if (m.slot_stamp[sl] != epoch) {
+                        if (m.slot_ref[sl] == 0) {
+                            my_victim = sl;
+                        } else if (round == 0) {
+                            m.slot_ref[sl] = 0;
+                        }
+                    }
+                }
+                if (my_victim >= 0) {
+                    const int my_mi = atomicAdd(&s_assigned, 1);
+                    if (my_mi < n_miss) {
+                        const int p = m.miss_pos[my_mi];
+                        const int old_p = m.slot_to_pos[my_victim];
+                        if (old_p >= 0 && old_p < m.max_ctx) {
+                            m.pos_to_slot[old_p] = -1;
+                        }
+                        m.slot_to_pos[my_victim] = p;
+                        m.slot_stamp[my_victim]  = epoch;
+                        m.slot_ref[my_victim]    = 1;
+                        m.pos_to_slot[p]         = my_victim;
+                        m.miss_slot[my_mi]       = my_victim;
+                    }
+                }
+                __syncthreads();
+                if (s_assigned >= n_miss) {
+                    if (tid == 0) {
+                        int adv = scanned + 1024;
+                        if (adv > active) adv = active;
+                        int nh = base + adv;
+                        if (nh >= active) nh -= active;
+                        s_new_hand = nh;
+                    }
+                    __syncthreads();
                     break;
                 }
-                if (m.slot_stamp[sl] == epoch) continue;
-                if (m.slot_ref[sl] != 0) {
-                    m.slot_ref[sl] = 0;
-                    continue;
-                }
-                victim = sl;
-                break;
             }
-            if (victim < 0) {
-                m.pos_to_slot[p] = -1;
-                m.ctl[kNcKvCtlOverflow] = 1;
-                continue;
-            }
-            const int old_p = m.slot_to_pos[victim];
-            if (old_p >= 0 && old_p < m.max_ctx) {
-                m.pos_to_slot[old_p] = -1;
-            }
-            m.slot_to_pos[victim] = p;
-            m.slot_stamp[victim]  = epoch;
-            m.slot_ref[victim]    = 1;
-            m.pos_to_slot[p]      = victim;
-            m.miss_pos[assigned]  = p;
-            m.miss_slot[assigned] = victim;
-            ++assigned;
+            if (s_assigned >= n_miss) break;
         }
-        m.ctl[kNcKvCtlHand]       = hand;
+    }
+
+    const int assigned = (s_assigned < n_miss) ? s_assigned : n_miss;
+
+    // Clean up any unassigned misses on overflow (only possible when abort_on_overflow == 0).
+    if (assigned < n_miss) {
+        for (int mi = assigned + tid; mi < n_miss; mi += 1024) {
+            const int p = m.miss_pos[mi];
+            if (p >= 0 && p < m.max_ctx && m.pos_to_slot[p] == -2) {
+                m.pos_to_slot[p] = -1;
+            }
+        }
+        if (tid == 0) {
+            m.ctl[kNcKvCtlOverflow] = 1;
+        }
+    }
+
+    if (tid == 0) {
+        m.ctl[kNcKvCtlHand]       = s_new_hand;
         m.ctl[kNcKvCtlLastMisses] = assigned;
         auto add_u64 = [&](int lo_idx, uint64_t delta) {
             uint64_t v = (uint64_t)(uint32_t)m.ctl[lo_idx] |
@@ -3494,7 +3573,8 @@ k_nc_kv_copy_misses(NcKvStreamMap m,
     const int n_miss = m.ctl[kNcKvCtlLastMisses];
     if (n_miss <= 0) return;
 
-    const int row_u4  = row_bytes >> 4;  // BF16: 32, Q8_0: 17, Q4_0: 9 (all exact multiples of 16 B)
+    const int row_u4  = row_bytes >> 4;  // BF16: 32, Q8_0: 17, Q4_0: 9 (for head_dim=256)
+    const int tail_b  = row_bytes & 15;
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int n_warps = (gridDim.x * blockDim.x) >> 5;
     const int lane    = threadIdx.x & 31;
@@ -3502,15 +3582,31 @@ k_nc_kv_copy_misses(NcKvStreamMap m,
     for (int mi = warp_id; mi < n_miss; mi += n_warps) {
         const int p   = m.miss_pos[mi];
         const int sl  = m.miss_slot[mi];
+        if (p < 0 || p >= m.max_ctx || sl < 0 || sl >= m.resident_cap) continue;
         const int c   = p >> kNcKvHostChunkShift;
         const int row = p & kNcKvHostChunkMask;
-        const uint4* src_k = reinterpret_cast<const uint4*>(m.d_host_k_chunks[c] + (int64_t)row * row_bytes);
-        const uint4* src_v = reinterpret_cast<const uint4*>(m.d_host_v_chunks[c] + (int64_t)row * row_bytes);
-        uint4* dst_k       = reinterpret_cast<uint4*>(k_cache + (int64_t)sl * row_bytes);
-        uint4* dst_v       = reinterpret_cast<uint4*>(v_cache + (int64_t)sl * row_bytes);
-        for (int i = lane; i < row_u4; i += 32) {
-            dst_k[i] = src_k[i];
-            dst_v[i] = src_v[i];
+        if (c < 0 || c >= m.max_chunks) continue;
+        const uint8_t* base_k = m.d_host_k_chunks[c];
+        const uint8_t* base_v = m.d_host_v_chunks[c];
+        if (!base_k || !base_v) continue;
+        const uint8_t* sk_b = base_k + (int64_t)row * row_bytes;
+        const uint8_t* sv_b = base_v + (int64_t)row * row_bytes;
+        uint8_t* dk_b       = k_cache + (int64_t)sl * row_bytes;
+        uint8_t* dv_b       = v_cache + (int64_t)sl * row_bytes;
+        if (tail_b == 0) {
+            const uint4* src_k = reinterpret_cast<const uint4*>(sk_b);
+            const uint4* src_v = reinterpret_cast<const uint4*>(sv_b);
+            uint4* dst_k       = reinterpret_cast<uint4*>(dk_b);
+            uint4* dst_v       = reinterpret_cast<uint4*>(dv_b);
+            for (int i = lane; i < row_u4; i += 32) {
+                dst_k[i] = src_k[i];
+                dst_v[i] = src_v[i];
+            }
+        } else {
+            for (int i = lane; i < row_bytes; i += 32) {
+                dk_b[i] = sk_b[i];
+                dv_b[i] = sv_b[i];
+            }
         }
     }
 }
@@ -3520,9 +3616,26 @@ void nc_kv_stream_resolve(const NcKvStreamMap& m,
                           int32_t* idx_buf, int n_idx,
                           size_t row_bytes, cudaStream_t stream) {
     if (n_idx <= 0) return;
-    k_nc_kv_resolve<<<1, 1024, 0, stream>>>(m, idx_buf, n_idx);
+    k_nc_kv_resolve<<<1, 1024, 0, stream>>>(m, idx_buf, n_idx, 0);
     k_nc_kv_copy_misses<<<96, 128, 0, stream>>>(
         m, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache), (int)row_bytes);
+}
+
+bool nc_kv_stream_try_resolve(const NcKvStreamMap& m,
+                              void* k_cache, void* v_cache,
+                              int32_t* idx_buf, int n_idx,
+                              size_t row_bytes, cudaStream_t stream) {
+    if (n_idx <= 0) return true;
+    k_nc_kv_resolve<<<1, 1024, 0, stream>>>(m, idx_buf, n_idx, 1);
+    k_nc_kv_copy_misses<<<96, 128, 0, stream>>>(
+        m, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache), (int)row_bytes);
+    int32_t last_misses = -1;
+    if (cudaMemcpyAsync(&last_misses, m.ctl + kNcKvCtlLastMisses, sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return false;
+    }
+    return last_misses >= 0;
 }
 
 NcKvStreamCounters nc_kv_stream_read_counters(const NcKvStreamMap& m, int dev_id) {
